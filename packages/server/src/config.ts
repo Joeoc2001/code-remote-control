@@ -1,15 +1,64 @@
 import { readFile } from "node:fs/promises";
+import { z } from "zod";
 import { configFileSchema, resolveConfigFile, type ResolvedConfigFile } from "./types.js";
+
+type Env = Record<string, string | undefined>;
 
 let configCache: ResolvedConfigFile | null = null;
 
 export const CRC_CONFIG_PATH = process.env.CRC_CONFIG_PATH || "/configs/environments.json";
 
+const DEFAULT_SECRETS_PATH = "/configs/secrets.json";
+const SECRET_REFERENCE = /\$\{secret:([^}]+)\}/g;
+
+const secretsFileSchema = z.record(z.string(), z.string());
+
+export type Secrets = z.infer<typeof secretsFileSchema>;
+
+function isMissingFile(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+export async function loadSecrets(env: Env = process.env): Promise<Secrets> {
+  const explicitPath = env.CRC_SECRETS_PATH;
+  let raw: string;
+  try {
+    raw = await readFile(explicitPath || DEFAULT_SECRETS_PATH, "utf-8");
+  } catch (error) {
+    if (!explicitPath && isMissingFile(error)) return {};
+    throw error;
+  }
+  return secretsFileSchema.parse(JSON.parse(raw));
+}
+
+export function substituteSecrets<T>(value: T, secrets: Secrets): T {
+  const missing = new Set<string>();
+  const substitute = (node: unknown): unknown => {
+    if (typeof node === "string") {
+      return node.replace(SECRET_REFERENCE, (_reference, name: string) => {
+        if (Object.hasOwn(secrets, name)) return secrets[name];
+        missing.add(name);
+        return "";
+      });
+    }
+    if (Array.isArray(node)) return node.map(substitute);
+    if (node !== null && typeof node === "object") {
+      return Object.fromEntries(Object.entries(node).map(([key, child]) => [key, substitute(child)]));
+    }
+    return node;
+  };
+  const substituted = substitute(value) as T;
+  for (const name of missing) {
+    console.warn(`Secret "${name}" is referenced in the configuration but is not defined: using an empty string.`);
+  }
+  return substituted;
+}
+
 export async function loadConfigurations(): Promise<ResolvedConfigFile> {
   if (configCache) return configCache;
   const raw = await readFile(CRC_CONFIG_PATH, "utf-8");
-  const parsed: unknown = JSON.parse(raw);
-  configCache = resolveConfigFile(configFileSchema.parse(parsed));
+  const parsed = configFileSchema.parse(JSON.parse(raw));
+  configCache = resolveConfigFile(substituteSecrets(parsed, await loadSecrets()));
   return configCache;
 }
 
@@ -17,8 +66,6 @@ export interface ForgeToken {
   envName: string;
   value: string;
 }
-
-type Env = Record<string, string | undefined>;
 
 export function agentToken(env: Env, envName: string): ForgeToken {
   return { envName, value: env[envName] || "" };

@@ -228,6 +228,7 @@ services:
       CRC_ACCESS_TOKEN: choose-a-long-random-secret
     volumes:
       - ./environments.json:/configs/environments.json:ro
+      - ./secrets.json:/configs/secrets.json:ro
       - ./data:/data
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
@@ -237,6 +238,29 @@ services:
 ```
 
 The configuration is read from `/configs/environments.json`; override the path with `CRC_CONFIG_PATH`.
+
+Secrets can be kept out of `environments.json` in a separate JSON file of
+name/value string pairs, read from `/configs/secrets.json` (override the path
+with `CRC_SECRETS_PATH`):
+
+```json
+{
+  "CLAUDE_ACCESS_TOKEN": "sk-ant-oat01-...",
+  "NPM_TOKEN": "npm_..."
+}
+```
+
+Any string value in `environments.json` can then refer to a secret as
+`${secret:NAME}`, on its own or inside a longer string:
+
+```json
+"oauth": { "accessToken": "${secret:CLAUDE_ACCESS_TOKEN}" },
+"env": { "NPM_TOKEN": "${secret:NPM_TOKEN}" }
+```
+
+A reference to a secret that is not defined logs a warning at startup and is
+replaced with an empty string. The secrets file is optional at its default
+path; if `CRC_SECRETS_PATH` is set, the file must exist.
 
 Note that the runners must be accessible from the CRC server, so must share at least one docker network.
 
