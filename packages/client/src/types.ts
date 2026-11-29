@@ -28,7 +28,7 @@ export type {
   UpdateTaskRequest,
 } from "@crc/shared";
 
-export { AGENT_DISPLAY_NAMES, currentStageFirstAttemptIndex, TASK_STEPS } from "@crc/shared";
+export { AGENT_DISPLAY_NAMES, currentStageFirstAttemptIndex, releaseCandidateStack, TASK_STEPS } from "@crc/shared";
 
 export type {
   ContainerCodeStatus,

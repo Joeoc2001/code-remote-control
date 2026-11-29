@@ -303,6 +303,7 @@ export interface GitLabMergeRequestDetail {
   description: string | null;
   state: string;
   source_branch: string;
+  target_branch: string;
   source_project_id: number;
   target_project_id: number;
   sha: string;
@@ -370,6 +371,7 @@ export function mapMergeRequestDetail(
     kind: "merge_request",
     state: mapGitLabState(detail.state),
     sourceBranch: detail.source_branch,
+    targetBranch: detail.target_branch,
     fromFork: detail.source_project_id !== detail.target_project_id,
     headSha: detail.sha,
     ciState: mapGitLabCiState(detail.head_pipeline?.status ?? null),
@@ -543,6 +545,37 @@ export async function rebaseMergeRequest(repoFullName: string, id: string): Prom
   await gitlabRequest("PUT", `${apiBase}/api/v4/projects/${encodedProject}/merge_requests/${id}/rebase`);
 }
 
+export async function retargetMergeRequest(repoFullName: string, id: string, branch: string): Promise<void> {
+  const apiBase = await gitlabApiBase();
+  const encodedProject = encodeURIComponent(repoFullName);
+  await gitlabRequest("PUT", `${apiBase}/api/v4/projects/${encodedProject}/merge_requests/${id}`, {
+    target_branch: branch,
+  });
+}
+
+export async function fetchGitLabDefaultBranch(repoFullName: string): Promise<string> {
+  const apiBase = await gitlabApiBase();
+  const response = await gitlabRequest("GET", `${apiBase}/api/v4/projects/${encodeURIComponent(repoFullName)}`);
+  const { default_branch: defaultBranch } = (await response.json()) as { default_branch?: unknown };
+  if (typeof defaultBranch !== "string" || defaultBranch === "") {
+    throw new Error(`GitLab project ${repoFullName} reported no default branch`);
+  }
+  return defaultBranch;
+}
+
+export async function fetchGitLabBranchSha(repoFullName: string, branch: string): Promise<string> {
+  const apiBase = await gitlabApiBase();
+  const response = await gitlabRequest(
+    "GET",
+    `${apiBase}/api/v4/projects/${encodeURIComponent(repoFullName)}/repository/branches/${encodeURIComponent(branch)}`,
+  );
+  const { commit } = (await response.json()) as { commit?: { id?: unknown } };
+  if (typeof commit?.id !== "string" || commit.id === "") {
+    throw new Error(`GitLab branch ${repoFullName}@${branch} reported no commit sha`);
+  }
+  return commit.id;
+}
+
 export async function approveMergeRequest(repoFullName: string, id: string, headSha: string): Promise<void> {
   const apiBase = await gitlabApiBase();
   const encodedProject = encodeURIComponent(repoFullName);
@@ -570,14 +603,24 @@ export async function unapproveMergeRequest(repoFullName: string, id: string): P
   );
 }
 
-export async function mergeMergeRequest(repoFullName: string, id: string): Promise<void> {
+export async function mergeMergeRequest(repoFullName: string, id: string): Promise<string> {
   const config = await loadConfigurations();
   const apiBase = await gitlabApiBase();
   const encodedProject = encodeURIComponent(repoFullName);
-  await gitlabRequest(
+  const response = await gitlabRequest(
     "PUT",
     `${apiBase}/api/v4/projects/${encodedProject}/merge_requests/${id}/merge`,
     config.merge_method === "squash" ? { squash: true } : undefined,
     GITLAB_MERGE_TOKEN,
   );
+  const merged = (await response.json()) as {
+    merge_commit_sha?: string | null;
+    squash_commit_sha?: string | null;
+    sha?: string | null;
+  };
+  const sha = merged.merge_commit_sha ?? merged.squash_commit_sha ?? merged.sha;
+  if (typeof sha !== "string" || sha === "") {
+    throw new Error(`GitLab merged ${repoFullName}!${id} without reporting the resulting commit sha`);
+  }
+  return sha;
 }

@@ -4,6 +4,7 @@ import type { Task } from "../types";
 import { deleteTask, updateTask } from "../api";
 import TaskPhaseBadge from "./TaskPhaseBadge";
 import QuickPromptBadge from "./QuickPromptBadge";
+import ReleaseCandidateBadge from "./ReleaseCandidateBadge";
 import ReviewRequestBadge from "./ReviewRequestBadge";
 import WorkItemBadge from "./WorkItemBadge";
 import { TASK_STEP_LABELS } from "./taskStepLabels";
@@ -12,11 +13,12 @@ import { taskWorkItemBadge } from "./taskWorkItemBadge";
 
 interface TaskCardProps {
   task: Task;
+  releasePosition?: number;
   onChanged: (task: Task) => void;
   onRemoved: (id: string) => void;
 }
 
-export default function TaskCard({ task, onChanged, onRemoved }: TaskCardProps) {
+export default function TaskCard({ task, releasePosition, onChanged, onRemoved }: TaskCardProps) {
   const [busy, setBusy] = useState(false);
   const navigate = useNavigate();
 
@@ -47,6 +49,12 @@ export default function TaskCard({ task, onChanged, onRemoved }: TaskCardProps) 
   const handleDiscardAndRetry = () =>
     runAction(async () => {
       onChanged(await updateTask(task.id, { phase: "resume", discardContainer: true }));
+    });
+
+  const handleRemoveFromRelease = () =>
+    runAction(async () => {
+      if (!confirm(`Remove "${taskTitle(task)}" from the release candidates? Its approval is withdrawn and its PR/MR goes back onto the main branch.`)) return;
+      onChanged(await updateTask(task.id, { releaseCandidate: "remove" }));
     });
 
   const handleDelete = () =>
@@ -88,6 +96,7 @@ export default function TaskCard({ task, onChanged, onRemoved }: TaskCardProps) 
 
       <div className="flex flex-wrap items-center gap-2">
         <TaskPhaseBadge phase={task.phase} />
+        {task.releaseCandidate && <ReleaseCandidateBadge position={releasePosition} />}
         {task.quickPromptId && <QuickPromptBadge quickPromptId={task.quickPromptId} />}
         {task.completedStages.length > 0 && (
           <span className="inline-flex items-center rounded-full border border-slate-700/80 bg-slate-800/60 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-slate-300">
@@ -111,7 +120,7 @@ export default function TaskCard({ task, onChanged, onRemoved }: TaskCardProps) 
         </p>
       )}
 
-      <div className="flex items-center gap-2" onClick={(event) => event.stopPropagation()}>
+      <div className="flex flex-wrap items-center gap-2" onClick={(event) => event.stopPropagation()}>
         {task.activeContainerId && (
           <Link to={`/view/${task.activeContainerId}`} className={actionButtonClass}>
             Terminal
@@ -135,6 +144,11 @@ export default function TaskCard({ task, onChanged, onRemoved }: TaskCardProps) 
         {hasHeldContainer && (
           <button onClick={handleDiscardAndRetry} disabled={busy} className={actionButtonClass}>
             Discard &amp; retry
+          </button>
+        )}
+        {task.releaseCandidate && (
+          <button onClick={handleRemoveFromRelease} disabled={busy} className={actionButtonClass}>
+            Remove from release
           </button>
         )}
         <button

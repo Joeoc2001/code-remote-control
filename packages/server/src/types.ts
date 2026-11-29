@@ -34,6 +34,7 @@ export type {
   RepoWorkItem,
   RepoReviewRequest,
   RepoSource,
+  ReleaseCandidate,
   ReviewRequestCiState,
   ReviewRequestState,
   SSEEvent,
@@ -42,6 +43,7 @@ export type {
   TaskAttempt,
   TaskPhase,
   TaskReviewRequestRef,
+  TaskRestack,
   TaskStage,
   TaskStep,
   UpdateQuickPromptRequest,
@@ -55,6 +57,7 @@ export {
   currentStageFirstAttemptIndex,
   environmentConfigSchema,
   gitConfigSchema,
+  releaseCandidateStack,
   resolveConfigFile,
   TASK_STEPS,
 } from "@crc/shared";

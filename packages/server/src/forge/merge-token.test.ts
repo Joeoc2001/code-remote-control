@@ -52,7 +52,7 @@ function githubRoutes(approvers: string[], mergeStatus = 200): Route[] {
     },
     (request) =>
       request.url.endsWith("/pulls/12/merge")
-        ? mergeStatus === 200 ? { json: { merged: true } } : { status: mergeStatus, text: "protected branch" }
+        ? mergeStatus === 200 ? { json: { merged: true, sha: "merge-sha" } } : { status: mergeStatus, text: "protected branch" }
         : null,
     (request) => (request.url.endsWith("/pulls/12/update-branch") ? { json: {} } : null),
     (request) => (request.url.endsWith("/pulls/12") ? { text: "diff --git a/x b/x\n" } : null),
@@ -74,7 +74,7 @@ function gitlabRoutes(approvers: string[], mergeStatus = 200): Route[] {
     (request) => (request.url.startsWith(`${mr}/diffs`) ? { json: [] } : null),
     (request) =>
       request.url === `${mr}/merge`
-        ? mergeStatus === 200 ? { json: {} } : { status: mergeStatus, text: "protected branch" }
+        ? mergeStatus === 200 ? { json: { merge_commit_sha: "merge-sha" } } : { status: mergeStatus, text: "protected branch" }
         : null,
     (request) => (request.url === `${mr}/rebase` ? { json: {} } : null),
     (request) =>

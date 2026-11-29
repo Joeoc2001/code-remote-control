@@ -331,6 +331,7 @@ export interface RepoReviewRequest {
   kind: "pull_request" | "merge_request";
   state: ReviewRequestState;
   sourceBranch: string;
+  targetBranch: string;
   fromFork: boolean;
   headSha: string;
   ciState: ReviewRequestCiState;
@@ -351,6 +352,7 @@ export type TaskPhase =
   | "agent_running"
   | "waiting_ci"
   | "waiting_approval"
+  | "waiting_release"
   | "merging"
   | "checking_closure"
   | "merged"
@@ -391,6 +393,27 @@ export interface TaskApproval {
   rebasingFrom: string | null;
 }
 
+export interface ReleaseCandidateVerification {
+  headSha: string;
+  parentHeadSha: string | null;
+}
+
+export interface ReleaseCandidateLanding {
+  mainSha: string;
+  headSha: string;
+}
+
+export interface ReleaseCandidate {
+  enteredAt: string;
+  verified: ReleaseCandidateVerification | null;
+  landing: ReleaseCandidateLanding | null;
+}
+
+export interface TaskRestack {
+  excludeBranches: string[];
+  requestedAt: string;
+}
+
 export interface TaskReviewRequestRef {
   id: string;
   url: string;
@@ -425,6 +448,8 @@ export interface Task {
   lastReviewedDiffHash: string | null;
   approval: TaskApproval | null;
   approvalCancelledAt: string | null;
+  releaseCandidate: ReleaseCandidate | null;
+  restack: TaskRestack | null;
   activeContainerId: string | null;
   activeStep: TaskStep | null;
   attemptsByStep: Record<TaskStep, number>;
@@ -509,6 +534,28 @@ export interface UpdateTaskRequest {
   discardContainer?: boolean;
   configByStep?: Partial<Record<TaskStep, string>>;
   approval?: "revoke";
+  releaseCandidate?: "remove";
+}
+
+type StackableTask = Pick<Task, "id" | "repoSource" | "repoFullName" | "releaseCandidate" | "createdAt">;
+
+export function releaseCandidateStack<T extends StackableTask>(
+  tasks: T[],
+  repo: Pick<Task, "repoSource" | "repoFullName">,
+): T[] {
+  return tasks
+    .filter(
+      (task) =>
+        task.releaseCandidate !== null &&
+        task.repoSource === repo.repoSource &&
+        task.repoFullName === repo.repoFullName,
+    )
+    .sort(
+      (a, b) =>
+        a.releaseCandidate!.enteredAt.localeCompare(b.releaseCandidate!.enteredAt) ||
+        a.createdAt.localeCompare(b.createdAt) ||
+        a.id.localeCompare(b.id),
+    );
 }
 
 export type SSEEvent =

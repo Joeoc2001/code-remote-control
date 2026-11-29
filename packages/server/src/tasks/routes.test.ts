@@ -133,6 +133,6 @@ describe("PATCH /api/tasks/:id approval", () => {
     taskStore.save(makeLinkedTask({ id: "empty" }));
     const res = await patch("empty", {});
     assert.equal(res.status, 400);
-    assert.deepEqual(await res.json(), { error: "Provide phase, configByStep or approval" });
+    assert.deepEqual(await res.json(), { error: "Provide phase, configByStep, approval or releaseCandidate" });
   });
 });

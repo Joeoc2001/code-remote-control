@@ -82,6 +82,38 @@ function ClosureNoticeChip({ notice }: { notice: ClosureNotice | null }) {
   );
 }
 
+function ReleaseCandidateSummary({
+  task,
+  onRemove,
+  busy,
+}: {
+  task: Task;
+  onRemove: () => void;
+  busy: boolean;
+}) {
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-teal-800/80 bg-teal-500/10 px-3 py-2">
+      <p className="text-sm text-teal-300">
+        Release candidate since {formatTimestamp(task.releaseCandidate!.enteredAt)}: stacked with the repository's
+        other approved PRs/MRs and released base-up into the main branch.
+        {task.restack && (
+          <span className="text-teal-300/80">
+            {" "}
+            Waiting for an agent to rebuild its branch without {task.restack.excludeBranches.join(", ")}.
+          </span>
+        )}
+      </p>
+      <button
+        onClick={onRemove}
+        disabled={busy}
+        className="ml-auto px-2.5 py-1 text-xs text-slate-300 hover:text-slate-100 border border-slate-700 hover:bg-slate-800 rounded-md transition-colors disabled:opacity-50"
+      >
+        Remove from release
+      </button>
+    </div>
+  );
+}
+
 function ApprovalSummary({ approval, onRevoke, busy }: { approval: TaskApproval; onRevoke: () => void; busy: boolean }) {
   return (
     <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-emerald-800/80 bg-emerald-500/10 px-3 py-2">
@@ -434,6 +466,15 @@ export default function TaskView() {
                   busy={busy}
                   onRevoke={() =>
                     runAction(async () => setTask(await updateTask(task.id, { approval: "revoke" })))
+                  }
+                />
+              )}
+              {task.releaseCandidate && (
+                <ReleaseCandidateSummary
+                  task={task}
+                  busy={busy}
+                  onRemove={() =>
+                    runAction(async () => setTask(await updateTask(task.id, { releaseCandidate: "remove" })))
                   }
                 />
               )}

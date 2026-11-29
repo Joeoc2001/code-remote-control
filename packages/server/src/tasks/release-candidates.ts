@@ -1,0 +1,45 @@
+import { releaseCandidateStack } from "../types.js";
+import type { Task } from "../types.js";
+
+function sourceBranch(task: Task): string {
+  if (!task.reviewRequest) {
+    throw new Error(`Release candidate ${task.id} has no linked PR/MR`);
+  }
+  return task.reviewRequest.sourceBranch;
+}
+
+export function enterReleaseCandidates(task: Task, now: Date): void {
+  if (task.releaseCandidate !== null) return;
+  sourceBranch(task);
+  task.releaseCandidate = { enteredAt: now.toISOString(), verified: null, landing: null };
+}
+
+export function requireRestack(task: Task, excludeBranches: string[], now: Date): void {
+  if (excludeBranches.length === 0) return;
+  task.restack = {
+    excludeBranches: [...new Set([...(task.restack?.excludeBranches ?? []), ...excludeBranches])],
+    requestedAt: now.toISOString(),
+  };
+}
+
+export function leaveReleaseCandidates(allTasks: Task[], task: Task, now: Date): Task[] {
+  if (task.releaseCandidate === null) {
+    throw new Error(`Task ${task.id} is not a release candidate`);
+  }
+  const stack = releaseCandidateStack(allTasks, task);
+  const index = stack.findIndex((candidate) => candidate.id === task.id);
+  if (index === -1) {
+    throw new Error(`Release candidate ${task.id} is missing from its repository's stack`);
+  }
+  const below = stack.slice(0, index);
+  const above = stack.slice(index + 1);
+
+  for (const dependant of above) {
+    requireRestack(dependant, [sourceBranch(task)], now);
+    dependant.releaseCandidate!.verified = null;
+    dependant.releaseCandidate!.landing = null;
+  }
+  task.releaseCandidate = null;
+  requireRestack(task, below.map(sourceBranch), now);
+  return above;
+}

@@ -126,6 +126,7 @@ export interface GitHubPullRequestNode {
   body: string;
   state: "OPEN" | "CLOSED" | "MERGED";
   headRefName: string;
+  baseRefName: string;
   isCrossRepository: boolean;
   headRefOid: string;
   mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
@@ -155,6 +156,7 @@ const PULL_REQUEST_FIELDS = `
   body
   state
   headRefName
+  baseRefName
   isCrossRepository
   headRefOid
   mergeable
@@ -305,6 +307,7 @@ export function mapPullRequestNode(node: GitHubPullRequestNode, viewerLogin: str
     kind: "pull_request",
     state: mapGitHubState(node.state),
     sourceBranch: node.headRefName,
+    targetBranch: node.baseRefName,
     fromFork: node.isCrossRepository,
     headSha: node.headRefOid,
     ciState: mapGitHubCiState(rollupState),
@@ -469,6 +472,32 @@ export async function rebasePullRequest(repoFullName: string, id: string): Promi
   await githubRest(GITHUB_AGENT_TOKEN, "PUT", `/repos/${repoFullName}/pulls/${id}/update-branch`);
 }
 
+export async function retargetPullRequest(repoFullName: string, id: string, branch: string): Promise<void> {
+  await githubRest(GITHUB_AGENT_TOKEN, "PATCH", `/repos/${repoFullName}/pulls/${id}`, { base: branch });
+}
+
+export async function fetchGitHubDefaultBranch(repoFullName: string): Promise<string> {
+  const response = await githubRest(GITHUB_AGENT_TOKEN, "GET", `/repos/${repoFullName}`);
+  const { default_branch: defaultBranch } = (await response.json()) as { default_branch?: unknown };
+  if (typeof defaultBranch !== "string" || defaultBranch === "") {
+    throw new Error(`GitHub repository ${repoFullName} reported no default branch`);
+  }
+  return defaultBranch;
+}
+
+export async function fetchGitHubBranchSha(repoFullName: string, branch: string): Promise<string> {
+  const response = await githubRest(
+    GITHUB_AGENT_TOKEN,
+    "GET",
+    `/repos/${repoFullName}/branches/${encodeURIComponent(branch)}`,
+  );
+  const { commit } = (await response.json()) as { commit?: { sha?: unknown } };
+  if (typeof commit?.sha !== "string" || commit.sha === "") {
+    throw new Error(`GitHub branch ${repoFullName}@${branch} reported no commit sha`);
+  }
+  return commit.sha;
+}
+
 export async function approvePullRequest(repoFullName: string, id: string, headSha: string): Promise<void> {
   await githubRest(GITHUB_MERGE_TOKEN, "POST", `/repos/${repoFullName}/pulls/${id}/reviews`, {
     commit_id: headSha,
@@ -520,9 +549,14 @@ export async function unapprovePullRequest(repoFullName: string, id: string): Pr
   }
 }
 
-export async function mergePullRequest(repoFullName: string, id: string): Promise<void> {
+export async function mergePullRequest(repoFullName: string, id: string): Promise<string> {
   const config = await loadConfigurations();
-  await githubRest(GITHUB_MERGE_TOKEN, "PUT", `/repos/${repoFullName}/pulls/${id}/merge`, {
+  const response = await githubRest(GITHUB_MERGE_TOKEN, "PUT", `/repos/${repoFullName}/pulls/${id}/merge`, {
     merge_method: config.merge_method ?? "merge",
   });
+  const { sha } = (await response.json()) as { sha?: unknown };
+  if (typeof sha !== "string" || sha === "") {
+    throw new Error(`GitHub merged ${repoFullName}#${id} without reporting the resulting commit sha`);
+  }
+  return sha;
 }
