@@ -335,7 +335,8 @@ seconds and spawns exactly the agent the current state calls for:
    instead of waiting for a CI result the rebase would invalidate anyway.
 3. Behind the target branch without conflicts → a fast-forward rebase via the
    forge API on GitLab, or a **rebase** agent on GitHub (where the API
-   equivalent would create a merge commit). A rebase agent also addresses any
+   equivalent would create a merge commit; release candidates are the
+   exception and do use it, see below). A rebase agent also addresses any
    nits or minor non-blocking suggestions left by earlier reviews, in separate
    commits on top of the rebase.
 4. Merge conflicts → a **rebase** agent, which likewise folds in any review

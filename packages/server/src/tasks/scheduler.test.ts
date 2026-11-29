@@ -3949,6 +3949,42 @@ describe("scheduler: release-candidate stack", () => {
     assert.ok(tasks[1].approval && tasks[2].approval);
   });
 
+  it("carries three tasks approved together all the way to merged with one forge rebase each and no agents", async () => {
+    const tasks = ["12", "13", "14"].map((id, index) =>
+      reviewedTask(id, { createdAt: `2026-08-20T09:0${index}:00.000Z` }),
+    );
+    const snapshot = [pullRequest("12"), pullRequest("13"), pullRequest("14")];
+    const harness = makeHarness({ tasks, snapshot, forgeApprovedIds: ["12", "13", "14"] });
+    const tick = () => runTaskSchedulerTick(harness.deps);
+    const replace = (id: string, overrides: Partial<RepoReviewRequest>) => {
+      snapshot.splice(0, snapshot.length, ...snapshot.filter((item) => item.id !== "12" && !harness.merged.includes(item.id)));
+      snapshot[snapshot.findIndex((item) => item.id === id)] = pullRequest(id, overrides);
+    };
+
+    await tick();
+    assert.deepEqual(harness.merged, ["12"]);
+
+    replace("13", { needsRebase: true });
+    replace("14", { needsRebase: true });
+    await tick();
+    assert.deepEqual(harness.rebased, ["13"]);
+    assert.deepEqual(harness.retargeted, []);
+
+    replace("13", { headSha: "head-13-on-main" });
+    await tick();
+    await tick();
+    assert.deepEqual(harness.merged, ["12", "13"]);
+    assert.deepEqual(harness.rebased, ["13", "14"]);
+
+    replace("14", { headSha: "head-14-on-main" });
+    await tick();
+    await tick();
+    assert.deepEqual(harness.merged, ["12", "13", "14"]);
+    assert.deepEqual(harness.created, []);
+    assert.deepEqual(harness.retargeted, []);
+    assert.deepEqual(tasks.map((task) => task.error), [null, null, null]);
+  });
+
   it("stacks an approved task on a blocked one below it: retargets, then rebases through the forge", async () => {
     const bottom = candidateTask("12", 0, { approvalCancelledAt: "2026-08-20T12:00:00.000Z" });
     const upper = candidateTask("13", 1, { approval: approvalAt("13") });
