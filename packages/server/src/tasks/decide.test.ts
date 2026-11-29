@@ -1,12 +1,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import type { Task, TaskAttempt } from "../types.js";
+import type { RepoReviewRequest, Task, TaskAttempt } from "../types.js";
 import {
   completedReviews,
   decide,
   NIT_THREAD_REVIEW_LIMIT,
   PER_STEP_SPAWN_CAP,
+  reachedApprovalStage,
   REVIEW_CYCLE_CAP,
+  type StackContext,
   TOTAL_SPAWN_CAP,
 } from "./decide.js";
 import { makeAttempt, makeLinkedTask, makeReviewRequest, makeTask, makeTextTask } from "../testing/fixtures.js";
@@ -1094,5 +1096,153 @@ describe("decide: a task attached to an existing PR/MR", () => {
         `${JSON.stringify(state)} led to ${JSON.stringify(decision)}`,
       );
     }
+  });
+});
+
+describe("decide: release-candidate stack", () => {
+  const APPROVED_AT = "2026-08-20T11:00:00.000Z";
+  const candidate = { enteredAt: "2026-08-20T11:00:00.000Z", verified: null, landing: null };
+
+  function stackContext(overrides: Partial<StackContext> = {}): StackContext {
+    return {
+      position: "stacked",
+      desiredBase: "parent-branch",
+      parentSettled: true,
+      mainTipSha: async () => "main-tip",
+      ...overrides,
+    };
+  }
+
+  function reviewed(overrides: Partial<Task> = {}): Task {
+    return makeLinkedTask({
+      lastReviewedSha: "abc123",
+      lastReviewedDiffHash: REVIEWED_DIFF,
+      releaseCandidate: candidate,
+      ...overrides,
+    });
+  }
+
+  it("retargets a stacked PR/MR onto its parent's branch once the parent has settled", async () => {
+    assert.deepEqual(await decide(reviewed(), makeReviewRequest(), noDiffFetch, stackContext()), {
+      kind: "retarget",
+      branch: "parent-branch",
+    });
+  });
+
+  it("waits to retarget while the parent is still changing", async () => {
+    assert.deepEqual(
+      await decide(reviewed(), makeReviewRequest(), noDiffFetch, stackContext({ parentSettled: false })),
+      { kind: "noop", phase: "waiting_release" },
+    );
+  });
+
+  it("rebases a stacked GitHub PR through the forge instead of an agent", async () => {
+    const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch", needsRebase: true });
+    assert.deepEqual(await decide(reviewed(), reviewRequest, noDiffFetch, stackContext()), {
+      kind: "forge_rebase",
+      headSha: "abc123",
+    });
+  });
+
+  it("holds a stale stacked PR/MR back until its parent has settled", async () => {
+    const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch", needsRebase: true });
+    assert.deepEqual(
+      await decide(reviewed(), reviewRequest, noDiffFetch, stackContext({ parentSettled: false })),
+      { kind: "noop", phase: "waiting_release" },
+    );
+  });
+
+  it("still fixes a stacked PR/MR's own failing CI while its parent is unsettled", async () => {
+    const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch", ciState: "failed" });
+    const decision = await decide(reviewed(), reviewRequest, noDiffFetch, stackContext({ parentSettled: false }));
+    assert.deepEqual(decision, { kind: "spawn", step: "fix_ci", headShaBefore: "abc123", diffHashBefore: null });
+  });
+
+  it("spawns a rebase agent on conflicts with the parent's branch", async () => {
+    const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch", hasConflicts: true });
+    const decision = await decide(reviewed(), reviewRequest, noDiffFetch, stackContext());
+    assert.deepEqual(decision, { kind: "spawn", step: "rebase", headShaBefore: "abc123", diffHashBefore: null });
+  });
+
+  it("spawns a rebase agent for a pending restack even when the forge reports the branch as current", async () => {
+    const task = reviewed({ restack: { excludeBranches: ["removed-branch"], requestedAt: "2026-08-20T09:00:00.000Z" } });
+    const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch" });
+    const decision = await decide(task, reviewRequest, noDiffFetch, stackContext());
+    assert.deepEqual(decision, { kind: "spawn", step: "rebase", headShaBefore: "abc123", diffHashBefore: null });
+  });
+
+  it("retargets a task removed from the stack back onto the main branch", async () => {
+    const task = reviewed({ releaseCandidate: null, restack: { excludeBranches: ["parent-branch"], requestedAt: "2026-08-20T09:00:00.000Z" } });
+    const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch" });
+    const decision = await decide(
+      task,
+      reviewRequest,
+      noDiffFetch,
+      stackContext({ position: "standalone", desiredBase: "main" }),
+    );
+    assert.deepEqual(decision, { kind: "retarget", branch: "main" });
+  });
+
+  describe("landing straight after the parent merged", () => {
+    const landed = (overrides: Partial<Task> = {}) =>
+      reviewed({
+        releaseCandidate: { ...candidate, landing: { mainSha: "main-tip", headSha: "abc123" } },
+        approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: REVIEWED_DIFF, carriesTo: null, rebasingFrom: null },
+        ...overrides,
+      });
+    const bottom = (overrides: Partial<StackContext> = {}) =>
+      stackContext({ position: "bottom", desiredBase: "main", ...overrides });
+    const stale = (overrides: Partial<RepoReviewRequest> = {}) =>
+      makeReviewRequest({ needsRebase: true, ciState: "running", humanApprovedAt: APPROVED_AT, ...overrides });
+
+    it("merges without rebasing or waiting for CI while main is still the parent's merge", async () => {
+      assert.deepEqual(await decide(landed(), stale(), noDiffFetch, bottom()), { kind: "merge" });
+    });
+
+    it("falls back to rebasing when something else landed on main", async () => {
+      const decision = await decide(landed(), stale(), noDiffFetch, bottom({ mainTipSha: async () => "someone-elses" }));
+      assert.deepEqual(decision, { kind: "forge_rebase", headSha: "abc123" });
+    });
+
+    it("falls back when the branch moved after it was verified", async () => {
+      const decision = await decide(landed(), stale({ headSha: "def456" }), noDiffFetch, bottom());
+      assert.deepEqual(decision, { kind: "forge_rebase", headSha: "def456" });
+    });
+
+    it("does not land onto main while it conflicts", async () => {
+      const decision = await decide(landed(), stale({ hasConflicts: true }), noDiffFetch, bottom());
+      assert.deepEqual(decision, { kind: "spawn", step: "rebase", headShaBefore: "abc123", diffHashBefore: null });
+    });
+
+    it("still waits for approval when it has none", async () => {
+      const decision = await decide(landed({ approval: null }), stale({ humanApprovedAt: null }), noDiffFetch, bottom());
+      assert.deepEqual(decision, { kind: "noop", phase: "waiting_approval" });
+    });
+
+    it("still addresses comments left since it was verified", async () => {
+      const decision = await decide(landed(), stale({ hasUnresolvedComments: true }), noDiffFetch, bottom());
+      assert.deepEqual(decision, {
+        kind: "spawn",
+        step: "address_comments",
+        headShaBefore: "abc123",
+        diffHashBefore: null,
+      });
+    });
+  });
+
+  it("fails an approved fork PR/MR instead of adding it to the stack", async () => {
+    const task = reviewed({ releaseCandidate: null });
+    const decision = await decide(task, makeReviewRequest({ fromFork: true, humanApprovedAt: APPROVED_AT }), noDiffFetch);
+    assert.equal(decision.kind, "fail");
+    assert.match((decision as { reason: string }).reason, /comes from a fork/);
+  });
+
+  it("reports which decisions mean the PR/MR is green, current and reviewed", () => {
+    assert.equal(reachedApprovalStage({ kind: "merge" }), true);
+    assert.equal(reachedApprovalStage({ kind: "revoke_approval" }), true);
+    assert.equal(reachedApprovalStage({ kind: "noop", phase: "waiting_approval" }), true);
+    assert.equal(reachedApprovalStage({ kind: "noop", phase: "waiting_ci" }), false);
+    assert.equal(reachedApprovalStage({ kind: "noop", phase: "waiting_release" }), false);
+    assert.equal(reachedApprovalStage({ kind: "forge_rebase", headSha: "abc123" }), false);
   });
 });

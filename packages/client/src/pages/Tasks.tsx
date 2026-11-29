@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
+import { useSearchParams } from "react-router-dom";
 import type { Task } from "../types";
 import { fetchTasks, subscribeToEvents, deleteMergedTasks } from "../api";
 import Header from "../components/Header";
@@ -6,7 +7,7 @@ import TaskCard from "../components/TaskCard";
 import NewTaskModal from "../components/NewTaskModal";
 import ConfirmDeleteModal from "../components/ConfirmDeleteModal";
 import Footer from "../components/Footer";
-import { sortTasks } from "../components/taskOrder";
+import { arrangeTasks, releasePositions, taskRepos } from "../components/taskOrder";
 
 export default function Tasks() {
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -15,7 +16,16 @@ export default function Tasks() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [connected, setConnected] = useState(true);
-  const sortedTasks = useMemo(() => sortTasks(tasks), [tasks]);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const repos = useMemo(() => taskRepos(tasks), [tasks]);
+  const selectedRepoKey = searchParams.get("repo");
+  const selectedRepo = repos.find((repo) => repo.key === selectedRepoKey) ?? null;
+  const { releaseCandidates, others } = useMemo(() => arrangeTasks(tasks, selectedRepo), [tasks, selectedRepo]);
+  const positions = useMemo(() => releasePositions(tasks), [tasks]);
+
+  const selectRepo = (key: string) => {
+    setSearchParams(key === "" ? {} : { repo: key }, { replace: true });
+  };
 
   const loadTasks = useCallback(async () => {
     try {
@@ -119,11 +129,68 @@ export default function Tasks() {
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-            {sortedTasks.map((task) => (
-              <TaskCard key={task.id} task={task} onChanged={upsertTask} onRemoved={removeTask} />
-            ))}
-          </div>
+          <>
+            <div className="mb-6 flex flex-wrap items-center gap-3">
+              <label htmlFor="task-repo-filter" className="text-sm text-slate-400">
+                Repository
+              </label>
+              <select
+                id="task-repo-filter"
+                value={selectedRepo?.key ?? ""}
+                onChange={(event) => selectRepo(event.target.value)}
+                className="min-w-0 max-w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100"
+              >
+                <option value="">All repositories</option>
+                {repos.map((repo) => (
+                  <option key={repo.key} value={repo.key}>
+                    {repo.repoFullName} ({repo.repoSource === "gitlab" ? "GitLab" : "GitHub"})
+                  </option>
+                ))}
+              </select>
+            </div>
+            {releaseCandidates.length > 0 && (
+              <section aria-labelledby="release-candidates-heading" className="mb-8">
+                <h2 id="release-candidates-heading" className="text-sm font-semibold uppercase tracking-wide text-teal-300">
+                  Release candidates
+                </h2>
+                <p className="mt-1 text-sm text-slate-400">
+                  Stacked in release order: each PR/MR builds on the one before it, and they merge into the main
+                  branch from the top of this list down.
+                </p>
+                <ol data-testid="release-candidate-stack" className="mt-4 flex flex-col gap-3">
+                  {releaseCandidates.map((task, index) => (
+                    <li key={task.id} className="flex items-stretch gap-3">
+                      <div className="flex w-8 shrink-0 flex-col items-center">
+                        <span className="flex h-8 w-8 items-center justify-center rounded-full border border-teal-800/80 bg-teal-500/10 text-sm font-semibold text-teal-300">
+                          {index + 1}
+                        </span>
+                        {index < releaseCandidates.length - 1 && <span className="mt-1 w-px flex-1 bg-teal-800/60" />}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <TaskCard
+                          task={task}
+                          releasePosition={index + 1}
+                          onChanged={upsertTask}
+                          onRemoved={removeTask}
+                        />
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              </section>
+            )}
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+              {others.map((task) => (
+                <TaskCard
+                  key={task.id}
+                  task={task}
+                  releasePosition={positions.get(task.id)}
+                  onChanged={upsertTask}
+                  onRemoved={removeTask}
+                />
+              ))}
+            </div>
+          </>
         )}
       </main>
       {showModal && (

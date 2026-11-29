@@ -213,6 +213,29 @@ describe("TaskStore", () => {
     assert.throws(() => new TaskStore(stateDir), /task task-1 has an invalid approvalCancelledAt/);
   });
 
+  it("loads a task stored before release candidates existed as outside the stack", () => {
+    const stateDir = makeStateDir();
+    const { releaseCandidate: _candidate, restack: _restack, ...stored } = makeTask();
+    writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([stored]), "utf-8");
+    const [task] = new TaskStore(stateDir).list();
+    assert.equal(task.releaseCandidate, null);
+    assert.equal(task.restack, null);
+  });
+
+  it("fails loudly on a task with a malformed releaseCandidate", () => {
+    const stateDir = makeStateDir();
+    const releaseCandidate = { enteredAt: 5, verified: null, landing: null };
+    writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([{ ...makeTask(), releaseCandidate }]), "utf-8");
+    assert.throws(() => new TaskStore(stateDir), /task task-1 has an invalid releaseCandidate/);
+  });
+
+  it("fails loudly on a task with a malformed restack", () => {
+    const stateDir = makeStateDir();
+    const restack = { excludeBranches: "feature" };
+    writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([{ ...makeTask(), restack }]), "utf-8");
+    assert.throws(() => new TaskStore(stateDir), /task task-1 has an invalid restack/);
+  });
+
   it("fails loudly on a malformed tasks file", () => {
     const stateDir = makeStateDir();
     mkdirSync(stateDir, { recursive: true });

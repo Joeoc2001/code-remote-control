@@ -25,6 +25,7 @@ import {
   parseConfigByStep,
   resolveConfigByStep,
 } from "./new-task.js";
+import { leaveReleaseCandidates } from "./release-candidates.js";
 import { resumeTask, type ResumeDeps } from "./resume.js";
 import { broadcastTaskRemoved, broadcastTaskUpdated, taskStore } from "./runtime.js";
 
@@ -333,10 +334,20 @@ tasksRouter.patch("/api/tasks/:id", async (req, res) => {
       return;
     }
 
-    const { phase, configByStep, discardContainer, approval } = req.body as UpdateTaskRequest;
+    const { phase, configByStep, discardContainer, approval, releaseCandidate } = req.body as UpdateTaskRequest;
 
-    if (phase === undefined && configByStep === undefined && approval === undefined) {
-      res.status(400).json({ error: "Provide phase, configByStep or approval" });
+    if (phase === undefined && configByStep === undefined && approval === undefined && releaseCandidate === undefined) {
+      res.status(400).json({ error: "Provide phase, configByStep, approval or releaseCandidate" });
+      return;
+    }
+
+    if (releaseCandidate !== undefined && releaseCandidate !== "remove") {
+      res.status(400).json({ error: "releaseCandidate must be 'remove'" });
+      return;
+    }
+
+    if (releaseCandidate === "remove" && task.releaseCandidate === null) {
+      res.status(409).json({ error: "Task is not a release candidate" });
       return;
     }
 
@@ -405,6 +416,15 @@ tasksRouter.patch("/api/tasks/:id", async (req, res) => {
       await withdrawApproval(getForge(task.repoSource), task, new Date());
     }
 
+    if (releaseCandidate === "remove") {
+      const now = new Date();
+      await withdrawApproval(getForge(task.repoSource), task, now);
+      leaveReleaseCandidates(taskStore.list(), task, now).forEach(saveAndBroadcast);
+      if (task.phase === "waiting_release") {
+        task.phase = "waiting_approval";
+      }
+    }
+
     task.configByStep = { ...task.configByStep, ...configByStepPatch };
 
     if (phase === "paused") {
@@ -470,6 +490,10 @@ tasksRouter.delete("/api/tasks/:id", async (req, res) => {
     if (task.activeContainerId) {
       await removeContainerIfPresent(task.activeContainerId);
       broadcastRemoval(task.activeContainerId);
+    }
+
+    if (task.releaseCandidate !== null) {
+      leaveReleaseCandidates(taskStore.list(), task, new Date()).forEach(saveAndBroadcast);
     }
 
     taskStore.remove(task.id);

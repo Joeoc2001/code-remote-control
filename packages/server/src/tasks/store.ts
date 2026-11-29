@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ClosureNotice, Task, TaskApproval, TaskAttempt } from "../types.js";
+import type { ClosureNotice, ReleaseCandidate, Task, TaskApproval, TaskAttempt, TaskRestack } from "../types.js";
 
 function isMissingFileError(err: unknown): boolean {
   return (err as NodeJS.ErrnoException).code === "ENOENT";
@@ -9,8 +9,8 @@ function isMissingFileError(err: unknown): boolean {
 type StoredAttempt = Omit<TaskAttempt, "pokeCount" | "lastPokedAt" | "resumedAt" | "isMaterial" | "closureNotice"> &
   Partial<Pick<TaskAttempt, "pokeCount" | "lastPokedAt" | "resumedAt" | "isMaterial" | "closureNotice">>;
 
-type StoredTask = Omit<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "attempts"> &
-  Partial<Pick<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt">> & {
+type StoredTask = Omit<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "releaseCandidate" | "restack" | "attempts"> &
+  Partial<Pick<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "releaseCandidate" | "restack">> & {
     attempts: StoredAttempt[];
   };
 
@@ -55,6 +55,27 @@ function isValidApproval(approval: TaskApproval | null): boolean {
   );
 }
 
+function isValidReleaseCandidate(candidate: ReleaseCandidate | null): boolean {
+  if (candidate === null) return true;
+  const { verified, landing } = candidate;
+  return (
+    typeof candidate === "object" &&
+    typeof candidate.enteredAt === "string" &&
+    (verified === null || (typeof verified.headSha === "string" && isNullableString(verified.parentHeadSha))) &&
+    (landing === null || (typeof landing.mainSha === "string" && typeof landing.headSha === "string"))
+  );
+}
+
+function isValidRestack(restack: TaskRestack | null): boolean {
+  if (restack === null) return true;
+  return (
+    typeof restack === "object" &&
+    typeof restack.requestedAt === "string" &&
+    Array.isArray(restack.excludeBranches) &&
+    restack.excludeBranches.every((branch) => typeof branch === "string")
+  );
+}
+
 function migrateTask(stored: StoredTask, tasksPath: string): Task {
   const task: Task = {
     ...stored,
@@ -65,6 +86,8 @@ function migrateTask(stored: StoredTask, tasksPath: string): Task {
     quickPromptId: stored.quickPromptId ?? null,
     approval: stored.approval ?? null,
     approvalCancelledAt: stored.approvalCancelledAt ?? null,
+    releaseCandidate: stored.releaseCandidate ?? null,
+    restack: stored.restack ?? null,
   };
   if (
     !Array.isArray(task.completedStages) ||
@@ -87,6 +110,12 @@ function migrateTask(stored: StoredTask, tasksPath: string): Task {
   }
   if (!isValidApproval(task.approval)) {
     throw new Error(`Task store file ${tasksPath} is malformed: task ${task.id} has an invalid approval`);
+  }
+  if (!isValidReleaseCandidate(task.releaseCandidate)) {
+    throw new Error(`Task store file ${tasksPath} is malformed: task ${task.id} has an invalid releaseCandidate`);
+  }
+  if (!isValidRestack(task.restack)) {
+    throw new Error(`Task store file ${tasksPath} is malformed: task ${task.id} has an invalid restack`);
   }
   if (task.quickPromptId !== null && typeof task.quickPromptId !== "string") {
     throw new Error(`Task store file ${tasksPath} is malformed: task ${task.id} has an invalid quickPromptId`);

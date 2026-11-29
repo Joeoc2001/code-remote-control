@@ -25,6 +25,12 @@ const PHASE_STYLES: Record<TaskPhase, { label: string; className: string; dotCla
     dotClassName: "bg-violet-300",
     pulse: false,
   },
+  waiting_release: {
+    label: "Queued for release",
+    className: "border-teal-800/80 bg-teal-500/10 text-teal-300",
+    dotClassName: "bg-teal-300",
+    pulse: false,
+  },
   merging: {
     label: "Merging",
     className: "border-emerald-800/80 bg-emerald-500/10 text-emerald-300",

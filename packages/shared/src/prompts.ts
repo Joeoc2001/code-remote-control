@@ -91,9 +91,17 @@ export function buildReviewCommentsPrompt(item: Pick<RepoReviewRequest, "kind" |
   return `Address all open comments on ${reviewRequestNoun(item)} ${item.reference} at ${item.url}, closing comments as they are resolved. ${isMaterialGuidance(reviewRequestNoun(item))} ${reviewRequestBodyGuidance(item)}`;
 }
 
-export function buildRebasePrompt(item: Pick<RepoReviewRequest, "kind" | "reference" | "url">): string {
+type RebaseTarget = Pick<RepoReviewRequest, "kind" | "reference" | "url" | "targetBranch">;
+
+export function buildRebasePrompt(item: RebaseTarget): string {
   const noun = reviewRequestNoun(item);
-  return `Rebase ${noun} ${item.reference} at ${item.url} onto the main branch, resolving any merge conflicts, and force-push the rebased branch. Then, if previous review left any nits or minor non-blocking suggestions on the ${noun}, address them too in separate commits on top of the rebase and push those as well; if no such suggestions were given, or a suggestion is contentious or would expand the scope of the change, leave it alone rather than guessing. ${isMaterialGuidance(noun)} ${reviewRequestBodyGuidance(item)}`;
+  return `Rebase ${noun} ${item.reference} at ${item.url} onto its target branch \`${item.targetBranch}\`, resolving any merge conflicts, and force-push the rebased branch. Do not change the ${noun}'s target branch. Then, if previous review left any nits or minor non-blocking suggestions on the ${noun}, address them too in separate commits on top of the rebase and push those as well; if no such suggestions were given, or a suggestion is contentious or would expand the scope of the change, leave it alone rather than guessing. ${isMaterialGuidance(noun)} ${reviewRequestBodyGuidance(item)}`;
+}
+
+export function buildRestackPrompt(item: RebaseTarget, excludeBranches: string[]): string {
+  const noun = reviewRequestNoun(item);
+  const excluded = excludeBranches.map((branch) => `\`${branch}\``).join(", ");
+  return `${noun.charAt(0).toUpperCase()}${noun.slice(1)} ${item.reference} at ${item.url} has been restacked: its branch must now sit directly on top of its target branch \`${item.targetBranch}\` and contain only its own changes. The branch still carries commits from other ${noun}s it used to be stacked on (their branches: ${excluded}) which are no longer beneath it, or which have since landed in \`${item.targetBranch}\` in a different form. Rebase it onto \`origin/${item.targetBranch}\` (e.g. with \`git rebase --onto\`), dropping every commit that belongs to those branches rather than to this ${noun}, resolve any conflicts, and force-push. Do not change the ${noun}'s target branch. Afterwards confirm that the ${noun}'s diff against \`${item.targetBranch}\` shows only its own changes. ${isMaterialGuidance(noun)} ${reviewRequestBodyGuidance(item)}`;
 }
 
 export function buildFixCiPrompt(item: Pick<RepoReviewRequest, "kind" | "reference" | "url">): string {

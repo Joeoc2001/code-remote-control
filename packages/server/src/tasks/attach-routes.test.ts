@@ -32,6 +32,7 @@ function pullRequest(number: number, overrides: Partial<GitHubPullRequestNode> =
     body: "Description",
     state: "OPEN",
     headRefName: `branch-${number}`,
+    baseRefName: "main",
     isCrossRepository: false,
     headRefOid: `sha-${number}`,
     mergeable: "MERGEABLE",

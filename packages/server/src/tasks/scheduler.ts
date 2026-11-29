@@ -4,6 +4,7 @@ import {
   buildCreateIssuePrompt,
   buildFixCiPrompt,
   buildRebasePrompt,
+  buildRestackPrompt,
   buildReviewCommentsPrompt,
   buildReviewRequestPrompt,
   buildStallPokePrompt,
@@ -24,13 +25,22 @@ import type {
   TaskSpawn,
   TaskStep,
 } from "../types.js";
-import { currentStageFirstAttemptIndex, TASK_STEPS } from "../types.js";
+import { currentStageFirstAttemptIndex, releaseCandidateStack, TASK_STEPS } from "../types.js";
 import type { Forge } from "../forge/index.js";
 import type { TaskStore } from "./store.js";
 import { approvalCoversHead, withdrawApproval } from "./approval.js";
 import { findMissingConfig, findUnfinishedInstance, makeNewTask } from "./new-task.js";
 import type { QuickPromptPatch, QuickPromptStore } from "./quick-prompt-store.js";
-import { completedReviews, decide, NIT_THREAD_REVIEW_LIMIT, type TaskDecision } from "./decide.js";
+import {
+  completedReviews,
+  decide,
+  NIT_THREAD_REVIEW_LIMIT,
+  reachedApprovalStage,
+  STANDALONE_STACK,
+  type StackContext,
+  type TaskDecision,
+} from "./decide.js";
+import { enterReleaseCandidates, requireRestack } from "./release-candidates.js";
 
 export const TASK_TICK_INTERVAL_MS = 30_000;
 export const STALL_POKE_INTERVAL_MS = 30 * 60 * 1000;
@@ -236,10 +246,33 @@ async function adoptCreatedIssue(deps: SchedulerDeps, forge: Forge, task: Task, 
   saveTask(deps, task);
 }
 
-function markReviewRequestMerged(deps: SchedulerDeps, task: Task): void {
+function sourceBranchOf(task: Task): string {
+  if (!task.reviewRequest) {
+    throw new Error(`Release candidate ${task.id} has no linked PR/MR`);
+  }
+  return task.reviewRequest.sourceBranch;
+}
+
+async function leavesForeignCommitsWhenMerged(deps: SchedulerDeps, task: Task): Promise<boolean> {
+  if (task.repoSource !== "gitlab") return false;
+  return (await deps.loadConfigurations()).merge_method === "squash";
+}
+
+async function markReviewRequestMerged(deps: SchedulerDeps, task: Task): Promise<void> {
+  if (task.releaseCandidate !== null) {
+    const dependants = releaseCandidateStack(deps.store.list(), task).filter((candidate) => candidate.id !== task.id);
+    if (dependants.length > 0 && (await leavesForeignCommitsWhenMerged(deps, task))) {
+      for (const dependant of dependants) {
+        requireRestack(dependant, [sourceBranchOf(task)], deps.now());
+        saveTask(deps, dependant);
+      }
+    }
+  }
   task.phase = "checking_closure";
   task.mergedAt = deps.now().toISOString();
   task.approval = null;
+  task.releaseCandidate = null;
+  task.restack = null;
   clearTaskError(task);
   saveTask(deps, task);
 }
@@ -431,6 +464,9 @@ async function evaluateActiveAgent(deps: SchedulerDeps, task: Task): Promise<"se
   deps.store.writeAttemptLog(task.id, attemptIndex, await deps.getContainerLogTail(containerId));
   await deps.removeContainer(containerId);
   finishAttempt(deps, task, attempt, null);
+  if (attempt.step === "rebase" && task.restack !== null && attempt.startedAt >= task.restack.requestedAt) {
+    task.restack = null;
+  }
   if (attempt.isMaterial === false && approvalCoversHead(task.approval, attempt.headShaBefore)) {
     task.approval.carriesTo = codeStatus.headSha;
     task.approval.rebasingFrom = null;
@@ -469,7 +505,9 @@ function buildStepPrompt(step: TaskStep, task: Task, reviewRequest: RepoReviewRe
     case "address_comments":
       return buildReviewCommentsPrompt(reviewRequest);
     case "rebase":
-      return buildRebasePrompt(reviewRequest);
+      return task.restack === null
+        ? buildRebasePrompt(reviewRequest)
+        : buildRestackPrompt(reviewRequest, task.restack.excludeBranches);
     case "fix_ci":
       return buildFixCiPrompt(reviewRequest);
   }
@@ -600,11 +638,71 @@ function adoptRebasedHead(deps: SchedulerDeps, task: Task, reviewRequest: RepoRe
   saveTask(deps, task);
 }
 
-async function mergeReviewRequest(deps: SchedulerDeps, forge: Forge, task: Task): Promise<void> {
+interface TickState {
+  releasedRepos: Set<string>;
+}
+
+function isStackBottom(deps: SchedulerDeps, task: Task): boolean {
+  return releaseCandidateStack(deps.store.list(), task)[0]?.id === task.id;
+}
+
+async function mergeReviewRequest(
+  deps: SchedulerDeps,
+  forge: Forge,
+  task: Task,
+  reviewRequest: RepoReviewRequest,
+): Promise<void> {
   task.phase = "merging";
   saveTask(deps, task);
-  await forge.merge(task.repoFullName, task.reviewRequest!.id);
-  markReviewRequestMerged(deps, task);
+  let mergeSha: string;
+  try {
+    mergeSha = await forge.merge(task.repoFullName, sourceReviewRequestId(task));
+  } catch (err) {
+    if (task.releaseCandidate?.landing) {
+      task.releaseCandidate.landing = null;
+      saveTask(deps, task);
+    }
+    throw err;
+  }
+  const next = releaseCandidateStack(deps.store.list(), task)[1];
+  const verified = next?.releaseCandidate?.verified ?? null;
+  if (next?.releaseCandidate && verified !== null && verified.parentHeadSha === reviewRequest.headSha) {
+    next.releaseCandidate.landing = { mainSha: mergeSha, headSha: verified.headSha };
+    saveTask(deps, next);
+  }
+  await markReviewRequestMerged(deps, task);
+}
+
+function sourceReviewRequestId(task: Task): string {
+  if (!task.reviewRequest) {
+    throw new Error(`Task ${task.id} has no linked PR/MR`);
+  }
+  return task.reviewRequest.id;
+}
+
+async function releaseOrQueue(
+  deps: SchedulerDeps,
+  forge: Forge,
+  task: Task,
+  reviewRequest: RepoReviewRequest,
+  tick: TickState,
+): Promise<void> {
+  enterReleaseCandidates(task, deps.now());
+  if (isStackBottom(deps, task) && !tick.releasedRepos.has(repoKey(task))) {
+    tick.releasedRepos.add(repoKey(task));
+    await mergeReviewRequest(deps, forge, task, reviewRequest);
+    return;
+  }
+  task.phase = "waiting_release";
+  clearTaskError(task);
+  saveTask(deps, task);
+}
+
+function requireForgeState(reviewRequest: RepoReviewRequest | null, task: Task): RepoReviewRequest {
+  if (!reviewRequest) {
+    throw new Error(`Task ${task.id} reached an approval decision without the forge state of its PR/MR`);
+  }
+  return reviewRequest;
 }
 
 async function executeDecision(
@@ -613,6 +711,7 @@ async function executeDecision(
   task: Task,
   decision: TaskDecision,
   reviewRequest: RepoReviewRequest | null,
+  tick: TickState,
 ): Promise<void> {
   switch (decision.kind) {
     case "noop": {
@@ -632,7 +731,14 @@ async function executeDecision(
       return;
     }
     case "mark_merged": {
-      markReviewRequestMerged(deps, task);
+      await markReviewRequestMerged(deps, task);
+      return;
+    }
+    case "retarget": {
+      await forge.retarget(task.repoFullName, sourceReviewRequestId(task), decision.branch);
+      task.phase = "waiting_ci";
+      clearTaskError(task);
+      saveTask(deps, task);
       return;
     }
     case "fail": {
@@ -658,7 +764,7 @@ async function executeDecision(
         carriesTo: null,
         rebasingFrom: null,
       };
-      await mergeReviewRequest(deps, forge, task);
+      await releaseOrQueue(deps, forge, task, requireForgeState(reviewRequest, task), tick);
       return;
     }
     case "pin_approval": {
@@ -670,7 +776,7 @@ async function executeDecision(
         carriesTo: null,
         rebasingFrom: null,
       };
-      await mergeReviewRequest(deps, forge, task);
+      await releaseOrQueue(deps, forge, task, requireForgeState(reviewRequest, task), tick);
       return;
     }
     case "revoke_approval": {
@@ -681,7 +787,7 @@ async function executeDecision(
       return;
     }
     case "merge": {
-      await mergeReviewRequest(deps, forge, task);
+      await releaseOrQueue(deps, forge, task, requireForgeState(reviewRequest, task), tick);
       return;
     }
     case "spawn": {
@@ -689,6 +795,70 @@ async function executeDecision(
       return;
     }
   }
+}
+
+interface SettledCandidate {
+  headSha: string;
+}
+
+function inStackOrder(deps: SchedulerDeps, group: Task[]): Task[] {
+  const stackIds = releaseCandidateStack(deps.store.list(), group[0]).map((candidate) => candidate.id);
+  const rank = (task: Task) => {
+    const index = stackIds.indexOf(task.id);
+    return index === -1 ? stackIds.length : index;
+  };
+  return [...group].sort((a, b) => rank(a) - rank(b));
+}
+
+async function stackContextFor(
+  deps: SchedulerDeps,
+  forge: Forge,
+  task: Task,
+  settled: Map<string, SettledCandidate>,
+  defaultBranch: () => Promise<string>,
+): Promise<{ stack: StackContext; parentHeadSha: string | null }> {
+  const mainTipSha = async () => forge.getBranchSha(task.repoFullName, await defaultBranch());
+  const candidates = releaseCandidateStack(deps.store.list(), task);
+  const index = candidates.findIndex((candidate) => candidate.id === task.id);
+  if (index === -1 && task.restack === null) {
+    return { stack: STANDALONE_STACK, parentHeadSha: null };
+  }
+  if (index <= 0) {
+    return {
+      stack: {
+        position: index === 0 ? "bottom" : "standalone",
+        desiredBase: await defaultBranch(),
+        parentSettled: true,
+        mainTipSha,
+      },
+      parentHeadSha: null,
+    };
+  }
+  const parent = candidates[index - 1];
+  const parentState = settled.get(parent.id) ?? null;
+  return {
+    stack: {
+      position: "stacked",
+      desiredBase: sourceBranchOf(parent),
+      parentSettled: parentState !== null,
+      mainTipSha,
+    },
+    parentHeadSha: parentState?.headSha ?? null,
+  };
+}
+
+function recordVerification(
+  deps: SchedulerDeps,
+  task: Task,
+  reviewRequest: RepoReviewRequest,
+  parentHeadSha: string | null,
+): void {
+  const candidate = task.releaseCandidate;
+  if (candidate === null) return;
+  const { verified } = candidate;
+  if (verified?.headSha === reviewRequest.headSha && verified.parentHeadSha === parentHeadSha) return;
+  candidate.verified = { headSha: reviewRequest.headSha, parentHeadSha };
+  saveTask(deps, task);
 }
 
 function repoKey(repo: { repoSource: RepoSource; repoFullName: string }): string {
@@ -791,6 +961,7 @@ export async function runTaskSchedulerTick(deps: SchedulerDeps): Promise<void> {
     }
   }
 
+  const tick: TickState = { releasedRepos: new Set() };
   const checkingClosure = toEvaluate.filter((t) => t.phase === "checking_closure");
   const toDecide = toEvaluate.filter((t) => t.phase !== "checking_closure");
 
@@ -810,7 +981,7 @@ export async function runTaskSchedulerTick(deps: SchedulerDeps): Promise<void> {
         if (!isSchedulable(task)) continue;
       }
       const decision = await decide(task, null, diffHashFetcher(forge, task));
-      await executeDecision(deps, forge, task, decision, null);
+      await executeDecision(deps, forge, task, decision, null, tick);
     } catch (err) {
       await recordTaskError(deps, task, err);
     }
@@ -843,7 +1014,11 @@ export async function runTaskSchedulerTick(deps: SchedulerDeps): Promise<void> {
     }
     snapshots.set(key, snapshot);
 
-    for (const task of group) {
+    let defaultBranchPromise: Promise<string> | null = null;
+    const defaultBranch = () => (defaultBranchPromise ??= forge.getDefaultBranch(repoFullName));
+    const settled = new Map<string, SettledCandidate>();
+
+    for (const task of inStackOrder(deps, group)) {
       try {
         let reviewRequest: RepoReviewRequest | null = null;
         if (task.reviewRequest) {
@@ -854,8 +1029,13 @@ export async function runTaskSchedulerTick(deps: SchedulerDeps): Promise<void> {
         }
         if (!isSchedulable(task)) continue;
         if (reviewRequest) adoptRebasedHead(deps, task, reviewRequest);
-        const decision = await decide(task, reviewRequest, diffHashFetcher(forge, task));
-        await executeDecision(deps, forge, task, decision, reviewRequest);
+        const { stack, parentHeadSha } = await stackContextFor(deps, forge, task, settled, defaultBranch);
+        const decision = await decide(task, reviewRequest, diffHashFetcher(forge, task), stack);
+        if (reviewRequest && task.restack === null && reachedApprovalStage(decision)) {
+          settled.set(task.id, { headSha: reviewRequest.headSha });
+          if (stack.parentSettled) recordVerification(deps, task, reviewRequest, parentHeadSha);
+        }
+        await executeDecision(deps, forge, task, decision, reviewRequest, tick);
       } catch (err) {
         await recordTaskError(deps, task, err);
       }

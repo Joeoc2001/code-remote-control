@@ -1,6 +1,8 @@
 import type { RepoReviewRequest, RepoSource, RepoWorkItem } from "../types.js";
 import {
   approvePullRequest,
+  fetchGitHubBranchSha,
+  fetchGitHubDefaultBranch,
   fetchOpenIssues,
   fetchOpenPullRequests,
   fetchPullRequest,
@@ -8,10 +10,13 @@ import {
   fetchPullRequestDiffHash,
   mergePullRequest,
   rebasePullRequest,
+  retargetPullRequest,
   unapprovePullRequest,
 } from "./github.js";
 import {
   approveMergeRequest,
+  fetchGitLabBranchSha,
+  fetchGitLabDefaultBranch,
   fetchMergeRequest,
   fetchMergeRequestClosingReferences,
   fetchMergeRequestDiffHash,
@@ -19,6 +24,7 @@ import {
   fetchOpenMergeRequests,
   mergeMergeRequest,
   rebaseMergeRequest,
+  retargetMergeRequest,
   unapproveMergeRequest,
 } from "./gitlab.js";
 
@@ -31,7 +37,10 @@ export interface Forge {
   rebase(repoFullName: string, id: string): Promise<void>;
   approve(repoFullName: string, id: string, headSha: string): Promise<void>;
   unapprove(repoFullName: string, id: string): Promise<void>;
-  merge(repoFullName: string, id: string): Promise<void>;
+  merge(repoFullName: string, id: string): Promise<string>;
+  retarget(repoFullName: string, id: string, branch: string): Promise<void>;
+  getDefaultBranch(repoFullName: string): Promise<string>;
+  getBranchSha(repoFullName: string, branch: string): Promise<string>;
 }
 
 const githubForge: Forge = {
@@ -44,6 +53,9 @@ const githubForge: Forge = {
   approve: approvePullRequest,
   unapprove: unapprovePullRequest,
   merge: mergePullRequest,
+  retarget: retargetPullRequest,
+  getDefaultBranch: fetchGitHubDefaultBranch,
+  getBranchSha: fetchGitHubBranchSha,
 };
 
 const gitlabForge: Forge = {
@@ -56,6 +68,9 @@ const gitlabForge: Forge = {
   approve: approveMergeRequest,
   unapprove: unapproveMergeRequest,
   merge: mergeMergeRequest,
+  retarget: retargetMergeRequest,
+  getDefaultBranch: fetchGitLabDefaultBranch,
+  getBranchSha: fetchGitLabBranchSha,
 };
 
 export function getForge(source: RepoSource): Forge {

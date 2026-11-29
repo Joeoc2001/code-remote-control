@@ -335,7 +335,8 @@ seconds and spawns exactly the agent the current state calls for:
    instead of waiting for a CI result the rebase would invalidate anyway.
 3. Behind the target branch without conflicts → a fast-forward rebase via the
    forge API on GitLab, or a **rebase** agent on GitHub (where the API
-   equivalent would create a merge commit). A rebase agent also addresses any
+   equivalent would create a merge commit; release candidates are the
+   exception and do use it, see below). A rebase agent also addresses any
    nits or minor non-blocking suggestions left by earlier reviews, in separate
    commits on top of the rebase.
 4. Merge conflicts → a **rebase** agent, which likewise folds in any review
@@ -347,8 +348,57 @@ seconds and spawns exactly the agent the current state calls for:
    instead of burning another review. A rebase agent that also fixed nits does
    change the diff, so it legitimately triggers a fresh review.
 6. Green, reviewed, and comment-free → the task waits for a human approval
-   (approvals from the bot's own forge account are ignored), then merges via
-   the forge API.
+   (approvals from the bot's own forge account are ignored). The approval makes
+   it a **release candidate**, and release candidates merge via the forge API
+   in stack order (see below).
+
+### Release candidates
+
+Every task that has been approved at least once joins its repository's
+release-candidate stack, in the order the approvals were seen (tasks approved
+in the same tick go in oldest-task-first). The stack is kept as a chain on the
+forge rather than as independent PRs/MRs:
+
+- The bottom task targets the main branch. Every other task's PR/MR is
+  retargeted onto the source branch of the task below it and brought up to
+  date with it, so each diff still shows only its own feature and the top
+  task's tip contains everything beneath it. The forge does the update
+  (GitLab's rebase, GitHub's update-branch) without an agent; a rebase agent is
+  only spawned on conflicts. Because the diff is unchanged, the stored approval
+  and the reviewed state carry over.
+- A task only follows the one below it once that one has settled: no agent
+  running, CI green, up to date, reviewed and comment-free. Its own failing CI
+  or new review comments are still handled straight away.
+- Only the bottom task merges, and only into the main branch: CRC never merges
+  a task into its parent's branch. At most one task per repository merges per
+  tick.
+- When the bottom task merges, the next one is retargeted to the main branch.
+  If it was already green on top of exactly the head that just merged, and the
+  main branch's tip is still the commit that merge produced, it merges on the
+  next tick without rebasing or waiting for CI again, and so on up the stack.
+  If anything else landed on the main branch in between, or the forge refuses
+  the merge, it is brought up to date with the main branch and waits for CI
+  once before merging.
+- A task that loses its approval (a material change, an unexplained push, or
+  **Revoke approval**) keeps its place and blocks everything above it until it
+  is approved again. So does a failed or paused task.
+
+**Remove from release** on a task card or the task view takes a task out of
+the stack: its approval is withdrawn, its PR/MR is retargeted to the main
+branch, and it re-enters at the top of the stack if it is approved again.
+Removing or deleting a task leaves its commits in the branches above it (and
+the commits of the tasks below in its own branch), so those tasks each get a
+rebase agent told which branches' commits to drop. On GitLab with
+`merge_method: "squash"` the same restack is required of the remaining stack
+after each merge that could not be followed by an immediate landing, because
+GitLab's server-side rebase cannot drop the parent's un-squashed commits.
+
+The Tasks page has a repository filter (kept in the URL as `?repo=`). With a
+repository selected, its release-candidate stack is listed first, bottom task
+at the top, followed by the repository's other tasks.
+
+PRs/MRs from forks cannot be stacked; approving one fails the task so it can
+be merged by hand.
 
 ### Attaching to an existing PR/MR
 
