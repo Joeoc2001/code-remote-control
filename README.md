@@ -255,7 +255,7 @@ Any string value in `environments.json` can then refer to a secret as
 
 ```json
 "oauth": { "accessToken": "${secret:CLAUDE_ACCESS_TOKEN}" },
-"env": { "NPM_CONFIG_USERCONFIG_TOKEN": "${secret:NPM_TOKEN}" }
+"env": { "NPM_TOKEN": "${secret:NPM_TOKEN}" }
 ```
 
 A reference to a secret that is not defined logs a warning at startup and is
