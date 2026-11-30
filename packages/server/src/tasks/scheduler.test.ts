@@ -4436,6 +4436,35 @@ describe("scheduler: release-candidate stack", () => {
     assert.equal(task.phase, "waiting_ci");
   });
 
+  it("fails a member whose merge the forge keeps refusing, aborting the release and freeing held rebases", async () => {
+    const tasks = [approvedCandidate("12", 0), approvedCandidate("13", 1), reviewedTask("20")];
+    const [bottom, top, other] = tasks;
+    const snapshot = [...stackedPullRequests(["12", "13"]), pullRequest("20")];
+    const harness = makeHarness({ tasks, snapshot });
+    harness.deps.getForge("github").merge = async () => {
+      throw new Error("merge refused by branch protection");
+    };
+
+    await runTaskSchedulerTick(harness.deps);
+    Object.assign(snapshot[2], { needsRebase: true });
+
+    for (let tick = 2; tick <= MAX_CONSECUTIVE_ERRORS; tick++) {
+      assert.equal(bottom.consecutiveErrors, tick - 1);
+      assert.deepEqual(releasingOf([bottom, top]), [{ startedAt: NOW.toISOString() }, { startedAt: NOW.toISOString() }]);
+      assert.equal(harness.created.length, 0);
+      await runTaskSchedulerTick(harness.deps);
+    }
+
+    assert.equal(bottom.phase, "failed");
+    assert.match(bottom.error ?? "", /merge refused by branch protection/);
+    assert.equal(other.phase, "waiting_approval");
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(top.releaseCandidate?.releasing, null);
+    assert.deepEqual(harness.created.map(({ spawn }) => [spawn.taskId, spawn.step]), [["task-20", "rebase"]]);
+  });
+
   it("aborts a release whose bottom member is no longer part of it", async () => {
     const bottom = approvedCandidate("13", 0);
     const top = approvedCandidate("14", 1, {

@@ -15,7 +15,6 @@ const { getForge } = await import("./index.js");
 function approvalNode(number: number, reviews: Array<{ login: string; state?: string; submittedAt?: string }>, overrides = {}) {
   return {
     number,
-    url: `https://github.com/acme/widgets/pull/${number}`,
     isCrossRepository: false,
     headRefOid: `head-${number}`,
     latestOpinionatedReviews: {

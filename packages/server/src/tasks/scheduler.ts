@@ -715,7 +715,7 @@ function sourceReviewRequestId(task: Task): string {
 function queueForRelease(deps: SchedulerDeps, task: Task): void {
   enterReleaseCandidates(task, deps.now());
   task.phase = "waiting_release";
-  clearTaskError(task);
+  if (!isReleasing(task)) clearTaskError(task);
   saveTask(deps, task);
 }
 

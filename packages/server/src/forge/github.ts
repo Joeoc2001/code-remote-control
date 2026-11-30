@@ -152,7 +152,7 @@ export interface GitHubPullRequestNode {
 
 export type GitHubApprovalNode = Pick<
   GitHubPullRequestNode,
-  "number" | "url" | "isCrossRepository" | "headRefOid" | "latestOpinionatedReviews"
+  "number" | "isCrossRepository" | "headRefOid" | "latestOpinionatedReviews"
 >;
 
 const APPROVALS_PER_PAGE = 100;
@@ -164,7 +164,6 @@ query($owner: String!, $name: String!, $cursor: String) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number
-        url
         isCrossRepository
         headRefOid
         latestOpinionatedReviews(first: 100) {
@@ -315,7 +314,7 @@ function latestHumanApprovalAt(node: GitHubApprovalNode, viewerLogin: string): s
     .filter((review) => review.state === "APPROVED" && review.author !== null && review.author.login !== viewerLogin)
     .map((review) => {
       if (review.submittedAt === null) {
-        throw new Error(`${node.url} has an APPROVED review by ${review.author!.login} without a submittedAt`);
+        throw new Error(`#${node.number} has an APPROVED review by ${review.author!.login} without a submittedAt`);
       }
       return review.submittedAt;
     });
