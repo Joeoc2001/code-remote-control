@@ -4465,6 +4465,37 @@ describe("scheduler: release-candidate stack", () => {
     assert.deepEqual(harness.created.map(({ spawn }) => [spawn.taskId, spawn.step]), [["task-20", "rebase"]]);
   });
 
+  it("clears the errors of a releasing member above the bottom after each good tick", async () => {
+    const releasing = { startedAt: minutesAgo(1) };
+    const bottom = approvedCandidate("13", 0, {
+      releaseCandidate: { enteredAt: ENTERED[0], verified: null, landing: null, releasing },
+    });
+    const top = approvedCandidate("14", 1, {
+      releaseCandidate: { enteredAt: ENTERED[1], verified: null, landing: null, releasing },
+    });
+    const snapshot = stackedPullRequests(["13", "14"]);
+    snapshot[0].ciState = "running";
+    const harness = makeHarness({ tasks: [bottom, top], snapshot });
+    const forge = harness.deps.getForge("github");
+    const list = forge.listReviewRequests;
+    let failing = false;
+    forge.listReviewRequests = async (repo) => {
+      if (failing) throw new Error("forge unavailable");
+      return list(repo);
+    };
+
+    for (let tick = 0; tick < MAX_CONSECUTIVE_ERRORS * 2; tick++) {
+      failing = tick % 2 === 0;
+      await runTaskSchedulerTick(harness.deps);
+      assert.equal(top.consecutiveErrors, failing ? 1 : 0);
+      assert.equal(top.error, failing ? "forge unavailable" : null);
+    }
+
+    assert.equal(top.phase, "waiting_release");
+    assert.deepEqual(releasingOf([bottom, top]), [releasing, releasing]);
+    assert.deepEqual(harness.merged, []);
+  });
+
   it("aborts a release whose bottom member is no longer part of it", async () => {
     const bottom = approvedCandidate("13", 0);
     const top = approvedCandidate("14", 1, {

@@ -712,10 +712,14 @@ function sourceReviewRequestId(task: Task): string {
   return task.reviewRequest.id;
 }
 
+function isReleasingBottom(deps: SchedulerDeps, task: Task): boolean {
+  return isReleasing(task) && releaseCandidateStack(deps.store.list(), task)[0]?.id === task.id;
+}
+
 function queueForRelease(deps: SchedulerDeps, task: Task): void {
   enterReleaseCandidates(task, deps.now());
   task.phase = "waiting_release";
-  if (!isReleasing(task)) clearTaskError(task);
+  if (!isReleasingBottom(deps, task)) clearTaskError(task);
   saveTask(deps, task);
 }
 
