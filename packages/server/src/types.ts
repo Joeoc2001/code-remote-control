@@ -58,6 +58,9 @@ export {
   environmentConfigSchema,
   gitConfigSchema,
   releaseCandidateStack,
+  releaseChainStatus,
+  releaseCooldownEndsAt,
+  RELEASE_COOLDOWN_MS,
   resolveConfigFile,
   TASK_STEPS,
 } from "@crc/shared";

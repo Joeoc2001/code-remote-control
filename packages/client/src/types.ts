@@ -18,6 +18,7 @@ export type {
   RepoWorkItem,
   RepoReviewRequest,
   RepoSource,
+  ReleaseChainStatus,
   Task,
   TaskApproval,
   TaskAttempt,
@@ -28,7 +29,7 @@ export type {
   UpdateTaskRequest,
 } from "@crc/shared";
 
-export { AGENT_DISPLAY_NAMES, currentStageFirstAttemptIndex, releaseCandidateStack, TASK_STEPS } from "@crc/shared";
+export { AGENT_DISPLAY_NAMES, currentStageFirstAttemptIndex, releaseCandidateStack, releaseChainStatus, releaseCooldownEndsAt, RELEASE_COOLDOWN_MS, TASK_STEPS } from "@crc/shared";
 
 export type {
   ContainerCodeStatus,

@@ -9,9 +9,12 @@ function isMissingFileError(err: unknown): boolean {
 type StoredAttempt = Omit<TaskAttempt, "pokeCount" | "lastPokedAt" | "resumedAt" | "isMaterial" | "closureNotice"> &
   Partial<Pick<TaskAttempt, "pokeCount" | "lastPokedAt" | "resumedAt" | "isMaterial" | "closureNotice">>;
 
+type StoredReleaseCandidate = Omit<ReleaseCandidate, "releasing"> & Partial<Pick<ReleaseCandidate, "releasing">>;
+
 type StoredTask = Omit<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "releaseCandidate" | "restack" | "attempts"> &
-  Partial<Pick<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "releaseCandidate" | "restack">> & {
+  Partial<Pick<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "restack">> & {
     attempts: StoredAttempt[];
+    releaseCandidate?: StoredReleaseCandidate | null;
   };
 
 function migrateAttempt(stored: StoredAttempt): TaskAttempt {
@@ -57,10 +60,11 @@ function isValidApproval(approval: TaskApproval | null): boolean {
 
 function isValidReleaseCandidate(candidate: ReleaseCandidate | null): boolean {
   if (candidate === null) return true;
-  const { verified, landing } = candidate;
+  if (typeof candidate !== "object") return false;
+  const { verified, landing, releasing } = candidate;
   return (
-    typeof candidate === "object" &&
     typeof candidate.enteredAt === "string" &&
+    (releasing === null || (typeof releasing === "object" && typeof releasing.startedAt === "string")) &&
     (verified === null || (typeof verified.headSha === "string" && isNullableString(verified.parentHeadSha))) &&
     (landing === null || (typeof landing.mainSha === "string" && typeof landing.headSha === "string"))
   );
@@ -76,6 +80,11 @@ function isValidRestack(restack: TaskRestack | null): boolean {
   );
 }
 
+function migrateReleaseCandidate(stored: StoredReleaseCandidate | null | undefined): ReleaseCandidate | null {
+  if (stored === null || stored === undefined) return null;
+  return { ...stored, releasing: stored.releasing ?? null };
+}
+
 function migrateTask(stored: StoredTask, tasksPath: string): Task {
   const task: Task = {
     ...stored,
@@ -86,7 +95,7 @@ function migrateTask(stored: StoredTask, tasksPath: string): Task {
     quickPromptId: stored.quickPromptId ?? null,
     approval: stored.approval ?? null,
     approvalCancelledAt: stored.approvalCancelledAt ?? null,
-    releaseCandidate: stored.releaseCandidate ?? null,
+    releaseCandidate: migrateReleaseCandidate(stored.releaseCandidate),
     restack: stored.restack ?? null,
   };
   if (

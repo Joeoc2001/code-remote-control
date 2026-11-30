@@ -38,6 +38,7 @@ function candidate(id: string, minute: number, overrides: Partial<Task> = {}): T
       enteredAt: `2026-08-20T11:0${minute}:00.000Z`,
       verified: { headSha: `head-${id}`, parentHeadSha: null },
       landing: { mainSha: "main-tip", headSha: `head-${id}` },
+      releasing: null,
     },
     ...overrides,
   });
@@ -108,8 +109,26 @@ describe("removing tasks from the release-candidate stack", () => {
       enteredAt: "2026-08-20T11:02:00.000Z",
       verified: null,
       landing: null,
+      releasing: null,
     });
     assert.deepEqual(taskStore.get("15")!.restack?.excludeBranches, ["feature-9", "feature-13"]);
+  });
+
+  it("takes the tasks above a removed one out of a release in progress, leaving the ones below in it", async () => {
+    stubFetch(reviewRoutes);
+    const releasing = { startedAt: "2026-08-20T11:30:00.000Z" };
+    for (const [index, id] of ["12", "13", "14"].entries()) {
+      const task = candidate(id, index);
+      task.releaseCandidate!.releasing = releasing;
+      taskStore.save(task);
+    }
+
+    const res = await request("PATCH", "13", { releaseCandidate: "remove" });
+
+    assert.equal(res.status, 200);
+    assert.deepEqual(taskStore.get("12")!.releaseCandidate?.releasing, releasing);
+    assert.equal(taskStore.get("13")!.releaseCandidate, null);
+    assert.equal(taskStore.get("14")!.releaseCandidate?.releasing, null);
   });
 
   it("needs no restack of the bottom task itself when it is removed", async () => {

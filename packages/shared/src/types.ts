@@ -403,10 +403,15 @@ export interface ReleaseCandidateLanding {
   headSha: string;
 }
 
+export interface ReleaseCandidateReleasing {
+  startedAt: string;
+}
+
 export interface ReleaseCandidate {
   enteredAt: string;
   verified: ReleaseCandidateVerification | null;
   landing: ReleaseCandidateLanding | null;
+  releasing: ReleaseCandidateReleasing | null;
 }
 
 export interface TaskRestack {
@@ -556,6 +561,30 @@ export function releaseCandidateStack<T extends StackableTask>(
         a.createdAt.localeCompare(b.createdAt) ||
         a.id.localeCompare(b.id),
     );
+}
+
+export const RELEASE_COOLDOWN_MS = 15 * 60 * 1000;
+
+export function releaseCooldownEndsAt(approval: Pick<TaskApproval, "approvedAt">): number {
+  return Date.parse(approval.approvedAt) + RELEASE_COOLDOWN_MS;
+}
+
+export type ReleaseChainStatus =
+  | { kind: "releasing" }
+  | { kind: "needs_approval"; taskIds: string[] }
+  | { kind: "cooling_down"; readyAt: string }
+  | { kind: "waiting" };
+
+export function releaseChainStatus(
+  stack: Array<Pick<Task, "id" | "approval" | "releaseCandidate">>,
+  now: Date,
+): ReleaseChainStatus | null {
+  if (stack.length === 0) return null;
+  if (stack.some((task) => task.releaseCandidate?.releasing)) return { kind: "releasing" };
+  const unapproved = stack.filter((task) => task.approval === null);
+  if (unapproved.length > 0) return { kind: "needs_approval", taskIds: unapproved.map((task) => task.id) };
+  const readyAt = Math.max(...stack.map((task) => releaseCooldownEndsAt(task.approval!)));
+  return now.getTime() < readyAt ? { kind: "cooling_down", readyAt: new Date(readyAt).toISOString() } : { kind: "waiting" };
 }
 
 export type SSEEvent =

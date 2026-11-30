@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { Task } from "../types";
 import { deleteTask, updateTask } from "../api";
+import ApprovedCheck from "./ApprovedCheck";
 import TaskPhaseBadge from "./TaskPhaseBadge";
 import QuickPromptBadge from "./QuickPromptBadge";
 import ReleaseCandidateBadge from "./ReleaseCandidateBadge";
@@ -86,9 +87,12 @@ export default function TaskCard({ task, releasePosition, onChanged, onRemoved }
       className="relative cursor-pointer rounded-2xl border border-slate-800/80 bg-slate-900/70 p-5 shadow-[0_18px_45px_-28px_rgba(0,0,0,0.9)] backdrop-blur-sm flex flex-col gap-3 transition-colors hover:border-slate-600/80"
     >
       <div className="min-w-0">
-        <h3 className="text-slate-100 font-semibold truncate" title={taskTitle(task)}>
-          {taskTitle(task)}
-        </h3>
+        <div className="flex items-center gap-2">
+          <h3 className="min-w-0 text-slate-100 font-semibold truncate" title={taskTitle(task)}>
+            {taskTitle(task)}
+          </h3>
+          <ApprovedCheck task={task} />
+        </div>
         <p className="text-slate-400 text-sm mt-1 truncate" title={task.repoFullName}>
           {task.repoFullName}
         </p>

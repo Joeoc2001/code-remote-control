@@ -11,7 +11,7 @@ function sourceBranch(task: Task): string {
 export function enterReleaseCandidates(task: Task, now: Date): void {
   if (task.releaseCandidate !== null) return;
   sourceBranch(task);
-  task.releaseCandidate = { enteredAt: now.toISOString(), verified: null, landing: null };
+  task.releaseCandidate = { enteredAt: now.toISOString(), verified: null, landing: null, releasing: null };
 }
 
 export function requireRestack(task: Task, excludeBranches: string[], now: Date): void {
@@ -38,6 +38,7 @@ export function leaveReleaseCandidates(allTasks: Task[], task: Task, now: Date):
     requireRestack(dependant, [sourceBranch(task)], now);
     dependant.releaseCandidate!.verified = null;
     dependant.releaseCandidate!.landing = null;
+    dependant.releaseCandidate!.releasing = null;
   }
   task.releaseCandidate = null;
   requireRestack(task, below.map(sourceBranch), now);

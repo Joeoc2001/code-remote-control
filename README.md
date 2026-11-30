@@ -349,8 +349,18 @@ seconds and spawns exactly the agent the current state calls for:
    change the diff, so it legitimately triggers a fresh review.
 6. Green, reviewed, and comment-free → the task waits for a human approval
    (approvals from the bot's own forge account are ignored). The approval makes
-   it a **release candidate**, and release candidates merge via the forge API
-   in stack order (see below).
+   it a **release candidate**. Release candidates are held as a chain and
+   merged together via the forge API, no sooner than 15 minutes after the
+   latest approval in the chain (see below).
+
+An approval does not have to wait for step 6. A separate **approval poll**
+runs every 30 seconds alongside the task loop and looks only at the approval
+state of every task's open PR/MR, whatever the task is doing: waiting on CI,
+running an agent, not yet reviewed, paused or failed. A PR/MR approved early
+becomes a release candidate straight away, and the pipeline above carries on
+with whatever the task still needs. The poll only ever records approvals; it
+never withdraws one and never changes a task's phase, except that it fails an
+idle task whose approved PR/MR comes from a fork.
 
 ### Release candidates
 
@@ -369,19 +379,50 @@ forge rather than as independent PRs/MRs:
 - A task only follows the one below it once that one has settled: no agent
   running, CI green, up to date, reviewed and comment-free. Its own failing CI
   or new review comments are still handled straight away.
-- Only the bottom task merges, and only into the main branch: CRC never merges
-  a task into its parent's branch. At most one task per repository merges per
-  tick.
-- When the bottom task merges, the next one is retargeted to the main branch.
-  If it was already green on top of exactly the head that just merged, and the
-  main branch's tip is still the commit that merge produced, it merges on the
-  next tick without rebasing or waiting for CI again, and so on up the stack.
-  If anything else landed on the main branch in between, or the forge refuses
-  the merge, it is brought up to date with the main branch and waits for CI
-  once before merging.
 - A task that loses its approval (a material change, an unexplained push, or
-  **Revoke approval**) keeps its place and blocks everything above it until it
-  is approved again. So does a failed or paused task.
+  **Revoke approval**) keeps its place in the chain.
+
+#### Releasing the chain
+
+Merging each approval on its own moves the main branch once per feature, and
+every move makes every other task in the repository rebase and re-run CI. So
+the chain is held and released as one batch:
+
+- Each task has a **15 minute cooldown** from the moment CRC recorded its
+  approval. The time is kept when the approval follows the PR/MR to a new head
+  (a non-material change, a forge rebase, a restack); only a fresh approval
+  after a cancellation restarts it.
+- The chain is released only when, in the same tick, *every* member is past
+  its cooldown and is approved at its current head, green, up to date with
+  the task below it, reviewed and comment-free. The top member satisfying
+  that is what "the top of the chain is passing" means, since each member
+  only follows a settled parent. One member that is waiting on CI, running an
+  agent, awaiting re-approval, failed or paused holds the whole chain, and an
+  approval less than 15 minutes old holds the earlier ones with it. **Remove
+  from release** takes the member that is in the way out.
+- Then the whole chain is released in one go. Only the bottom task ever
+  merges, and only into the main branch: CRC never merges a task into its
+  parent's branch. After each merge the next task is retargeted to the main
+  branch and, if it was green on top of exactly the head that just merged and
+  the main branch's tip is still the commit that merge produced, it merges
+  too without rebasing or waiting for CI again, and so on up the chain within
+  the same tick. Forges recompute mergeability asynchronously after a
+  retarget, so when one has not finished the release simply continues on the
+  following ticks.
+- A release in progress is stored on its members, so it survives a server
+  restart. Its members have already passed the cooldown and whole-chain gates
+  and are not held by them again. If anything else landed on the main branch
+  in between, or the forge refuses a merge, the member is brought up to date
+  with the main branch and waits for CI once before merging.
+- While a release is in progress, **no other task in the repository is
+  rebased**: tasks outside the chain, and tasks approved after the release
+  started, wait and rebase once after the last member has landed instead of
+  after every merge. Their CI fixes, reviews and comment handling carry on.
+  Tasks approved meanwhile join the chain above the release and form the next
+  batch.
+- A release is abandoned if one of its remaining members fails, is paused or
+  loses its approval. The remaining members go back to being an ordinary held
+  chain and the other tasks are free to rebase again.
 
 **Remove from release** on a task card or the task view takes a task out of
 the stack: its approval is withdrawn, its PR/MR is retargeted to the main
@@ -394,8 +435,13 @@ after each merge that could not be followed by an immediate landing, because
 GitLab's server-side rebase cannot drop the parent's un-squashed commits.
 
 The Tasks page has a repository filter (kept in the URL as `?repo=`). With a
-repository selected, its release-candidate stack is listed first, bottom task
-at the top, followed by the repository's other tasks.
+repository selected the page is split in two: **Release candidates** on top
+(the chain, bottom task first, with a line saying what it is waiting for:
+which member needs approval again, the time the cooldown ends, that the top
+has yet to pass, or that it is releasing) and **Other tasks** below. In every
+view a task in the chain carries a small checkmark next to its title: solid
+green while its approval stands, outlined amber once a material change means
+it needs approving again.
 
 PRs/MRs from forks cannot be stacked; approving one fails the task so it can
 be merged by hand.
@@ -415,7 +461,9 @@ task holds its PR/MR.
 
 ### Approvals stored in CRC
 
-Once CRC sees a human approval it stores it on the task, so it survives forges
+Once CRC sees a human approval (in the task loop or in the approval poll) it
+stores it on the task together with the time it was first seen, which starts
+the release cooldown. Storing it means it survives forges
 that reset approvals on push (e.g. GitLab's "Reset approvals on push" after a
 rebase). Every agent that pushes code (implement, rebase, fix CI, address
 comments) must write `true` or `false` to `/run/crc-is-material` before it
@@ -433,7 +481,7 @@ request fail, so the task records an error on every tick and fails after
   the diff check below decides.
 - While the forge still shows a human approval, CRC follows it, as before (so
   on GitHub without "Dismiss stale pull request approvals" an outside push is
-  merged on the existing approval). Once the forge has dropped it, any other
+  released on the existing approval, without restarting its cooldown). Once the forge has dropped it, any other
   head change keeps the stored approval only if the diff is identical to the
   approved one; an unexplained push with a different diff cancels it. A human
   withdrawing their approval on the forge, without the head moving, cancels it
@@ -442,7 +490,7 @@ request fail, so the task records an error on every tick and fails after
 A stored approval only replaces the final human-approval gate: CI, rebasing,
 review, and unresolved threads still gate the merge. When it carries over to a
 head the forge no longer shows as approved, the server re-approves the PR/MR
-at that head with the merge token before merging, so the merge token's account
+at that head with the merge token before queueing it for release, so the merge token's account
 must be allowed to approve it (and must not be the author if the project
 forbids self-approval). The task view shows the stored approval with a
 **Revoke approval** button, and each attempt's material / not-material report.

@@ -20,6 +20,7 @@ export interface StackContext {
   position: "standalone" | "bottom" | "stacked";
   desiredBase: string | null;
   parentSettled: boolean;
+  releaseInProgress: boolean;
   mainTipSha(): Promise<string>;
 }
 
@@ -27,6 +28,7 @@ export const STANDALONE_STACK: StackContext = {
   position: "standalone",
   desiredBase: null,
   parentSettled: true,
+  releaseInProgress: false,
   mainTipSha: async () => {
     throw new Error("A standalone task has no release-candidate landing to check against the main branch");
   },
@@ -102,12 +104,18 @@ function spawn(
 }
 
 const WAITING_FOR_PARENT: TaskDecision = { kind: "noop", phase: "waiting_release" };
+const HELD_FOR_RELEASE: TaskDecision = { kind: "noop", phase: null };
+
+export function isReleasing(task: Task): boolean {
+  return (task.releaseCandidate?.releasing ?? null) !== null;
+}
 
 function rebaseDecision(task: Task, reviewRequest: RepoReviewRequest, stack: StackContext): TaskDecision | null {
   if (!reviewRequest.mergeStateKnown) return null;
   const { headSha } = reviewRequest;
   const needsAgent = task.restack !== null || reviewRequest.hasConflicts;
   if (!needsAgent && !reviewRequest.needsRebase) return null;
+  if (stack.releaseInProgress && !isReleasing(task)) return HELD_FOR_RELEASE;
   if (!stack.parentSettled) return WAITING_FOR_PARENT;
   if (needsAgent) return spawn(task, "rebase", headSha);
   return task.releaseCandidate !== null || task.repoSource === "gitlab"
@@ -117,7 +125,7 @@ function rebaseDecision(task: Task, reviewRequest: RepoReviewRequest, stack: Sta
 
 async function hasLanded(task: Task, reviewRequest: RepoReviewRequest, stack: StackContext): Promise<boolean> {
   const landing = task.releaseCandidate?.landing ?? null;
-  if (stack.position !== "bottom" || landing === null) return false;
+  if (stack.position !== "bottom" || landing === null || !isReleasing(task)) return false;
   if (landing.headSha !== reviewRequest.headSha) return false;
   if (!reviewRequest.mergeStateKnown || reviewRequest.hasConflicts) return false;
   return (await stack.mainTipSha()) === landing.mainSha;
@@ -153,8 +161,14 @@ export function unusableBodyReason(reviewRequest: RepoReviewRequest): string | n
   return null;
 }
 
-function approvedSinceLastCancellation(task: Task, reviewRequest: RepoReviewRequest): boolean {
-  const { humanApprovedAt } = reviewRequest;
+export function forkCannotStackReason(reference: string): string {
+  return `${reference} comes from a fork, so its branch cannot be stacked with the other release candidates — merge it by hand`;
+}
+
+export function approvedSinceLastCancellation(
+  task: Pick<Task, "approvalCancelledAt">,
+  humanApprovedAt: string | null,
+): boolean {
   if (humanApprovedAt === null) return false;
   return task.approvalCancelledAt === null || timestampMs(humanApprovedAt) > timestampMs(task.approvalCancelledAt);
 }
@@ -163,12 +177,9 @@ function approvalDecision(task: Task, reviewRequest: RepoReviewRequest): TaskDec
   const { headSha } = reviewRequest;
   const diffHash = task.lastReviewedDiffHash;
   const approval = task.approval;
-  if (approvedSinceLastCancellation(task, reviewRequest)) {
+  if (approvedSinceLastCancellation(task, reviewRequest.humanApprovedAt)) {
     if (task.releaseCandidate === null && reviewRequest.fromFork) {
-      return {
-        kind: "fail",
-        reason: `${reviewRequest.reference} comes from a fork, so its branch cannot be stacked with the other release candidates — merge it by hand`,
-      };
+      return { kind: "fail", reason: forkCannotStackReason(reviewRequest.reference) };
     }
     return approval?.headSha === headSha ? { kind: "merge" } : { kind: "record_approval", headSha, diffHash };
   }

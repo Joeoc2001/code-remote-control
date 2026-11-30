@@ -1101,13 +1101,14 @@ describe("decide: a task attached to an existing PR/MR", () => {
 
 describe("decide: release-candidate stack", () => {
   const APPROVED_AT = "2026-08-20T11:00:00.000Z";
-  const candidate = { enteredAt: "2026-08-20T11:00:00.000Z", verified: null, landing: null };
+  const candidate = { enteredAt: "2026-08-20T11:00:00.000Z", verified: null, landing: null, releasing: null };
 
   function stackContext(overrides: Partial<StackContext> = {}): StackContext {
     return {
       position: "stacked",
       desiredBase: "parent-branch",
       parentSettled: true,
+      releaseInProgress: false,
       mainTipSha: async () => "main-tip",
       ...overrides,
     };
@@ -1183,10 +1184,78 @@ describe("decide: release-candidate stack", () => {
     assert.deepEqual(decision, { kind: "retarget", branch: "main" });
   });
 
+  describe("while a release is draining", () => {
+    const draining = (overrides: Partial<StackContext> = {}) =>
+      stackContext({ position: "standalone", desiredBase: null, releaseInProgress: true, ...overrides });
+    const outsider = (overrides: Partial<Task> = {}) => reviewed({ releaseCandidate: null, ...overrides });
+    const HELD = { kind: "noop", phase: null };
+
+    it("does not send a rebase agent to a GitHub task outside the stack", async () => {
+      const reviewRequest = makeReviewRequest({ needsRebase: true });
+      assert.deepEqual(await decide(outsider(), reviewRequest, noDiffFetch, draining()), HELD);
+      assert.deepEqual(await decide(outsider(), reviewRequest, noDiffFetch, draining({ releaseInProgress: false })), {
+        kind: "spawn",
+        step: "rebase",
+        headShaBefore: "abc123",
+        diffHashBefore: null,
+      });
+    });
+
+    it("does not forge-rebase a GitLab task outside the stack", async () => {
+      const reviewRequest = makeReviewRequest({ needsRebase: true });
+      assert.deepEqual(await decide(outsider({ repoSource: "gitlab" }), reviewRequest, noDiffFetch, draining()), HELD);
+    });
+
+    it("does not send an agent to resolve conflicts or to restack either", async () => {
+      assert.deepEqual(await decide(outsider(), makeReviewRequest({ hasConflicts: true }), noDiffFetch, draining()), HELD);
+      const restack = { excludeBranches: ["feature-9"], requestedAt: APPROVED_AT };
+      assert.deepEqual(
+        await decide(outsider({ restack }), makeReviewRequest(), noDiffFetch, draining({ desiredBase: "main" })),
+        HELD,
+      );
+    });
+
+    it("does not rebase a stale task whose CI is still running", async () => {
+      const reviewRequest = makeReviewRequest({ needsRebase: true, ciState: "running" });
+      assert.deepEqual(await decide(outsider(), reviewRequest, noDiffFetch, draining()), HELD);
+    });
+
+    it("holds a task that joined the stack after the release started", async () => {
+      const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch", needsRebase: true });
+      const stack = stackContext({ releaseInProgress: true });
+      assert.deepEqual(await decide(reviewed(), reviewRequest, noDiffFetch, stack), HELD);
+    });
+
+    it("still rebases a member of the release itself", async () => {
+      const releasing = reviewed({ releaseCandidate: { ...candidate, releasing: { startedAt: APPROVED_AT } } });
+      const reviewRequest = makeReviewRequest({ needsRebase: true });
+      const stack = stackContext({ position: "bottom", desiredBase: "main", releaseInProgress: true });
+      assert.deepEqual(await decide(releasing, reviewRequest, noDiffFetch, stack), { kind: "forge_rebase", headSha: "abc123" });
+    });
+
+    it("leaves CI fixing, review and comment handling of an up-to-date task alone", async () => {
+      assert.equal((await decide(outsider(), makeReviewRequest({ ciState: "failed" }), noDiffFetch, draining())).kind, "spawn");
+      const unreviewed = outsider({ lastReviewedSha: null });
+      assert.deepEqual(await decide(unreviewed, makeReviewRequest(), async () => "new-diff", draining()), {
+        kind: "spawn",
+        step: "review",
+        headShaBefore: "abc123",
+        diffHashBefore: "new-diff",
+      });
+      const commented = makeReviewRequest({ hasUnresolvedComments: true });
+      assert.deepEqual(await decide(outsider(), commented, noDiffFetch, draining()), {
+        kind: "spawn",
+        step: "address_comments",
+        headShaBefore: "abc123",
+        diffHashBefore: null,
+      });
+    });
+  });
+
   describe("landing straight after the parent merged", () => {
     const landed = (overrides: Partial<Task> = {}) =>
       reviewed({
-        releaseCandidate: { ...candidate, landing: { mainSha: "main-tip", headSha: "abc123" } },
+        releaseCandidate: { ...candidate, landing: { mainSha: "main-tip", headSha: "abc123" }, releasing: { startedAt: APPROVED_AT } },
         approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: REVIEWED_DIFF, carriesTo: null, rebasingFrom: null },
         ...overrides,
       });
@@ -1197,6 +1266,13 @@ describe("decide: release-candidate stack", () => {
 
     it("merges without rebasing or waiting for CI while main is still the parent's merge", async () => {
       assert.deepEqual(await decide(landed(), stale(), noDiffFetch, bottom()), { kind: "merge" });
+    });
+
+    it("ignores the landing of a task that is not part of a release in progress", async () => {
+      const idle = landed({
+        releaseCandidate: { ...candidate, landing: { mainSha: "main-tip", headSha: "abc123" }, releasing: null },
+      });
+      assert.deepEqual(await decide(idle, stale(), noDiffFetch, bottom()), { kind: "forge_rebase", headSha: "abc123" });
     });
 
     it("falls back to rebasing when something else landed on main", async () => {
