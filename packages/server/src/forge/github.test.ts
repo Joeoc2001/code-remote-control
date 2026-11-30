@@ -4,6 +4,7 @@ import {
   mapGitHubCiState,
   mapGitHubState,
   mapPullRequestNode,
+  PULL_REQUEST_APPROVALS_QUERY,
   PULL_REQUEST_QUERY,
   PULL_REQUESTS_QUERY,
   type GitHubPullRequestNode,
@@ -267,5 +268,10 @@ describe("GitHub GraphQL queries", () => {
 
   it("keep the single pull request lookup within GitHub's node limit", () => {
     assert.ok(countRequestedNodes(PULL_REQUEST_QUERY) < GITHUB_MAX_QUERY_NODES);
+  });
+
+  it("keep the approval poll within GitHub's node limit, and far cheaper than the full list", () => {
+    assert.ok(countRequestedNodes(PULL_REQUEST_APPROVALS_QUERY) < GITHUB_MAX_QUERY_NODES);
+    assert.ok(countRequestedNodes(PULL_REQUEST_APPROVALS_QUERY) * 10 < countRequestedNodes(PULL_REQUESTS_QUERY));
   });
 });

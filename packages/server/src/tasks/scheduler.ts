@@ -25,7 +25,7 @@ import type {
   TaskSpawn,
   TaskStep,
 } from "../types.js";
-import { currentStageFirstAttemptIndex, releaseCandidateStack, TASK_STEPS } from "../types.js";
+import { currentStageFirstAttemptIndex, releaseCandidateStack, releaseCooldownEndsAt, TASK_STEPS } from "../types.js";
 import type { Forge } from "../forge/index.js";
 import type { TaskStore } from "./store.js";
 import { approvalCoversHead, withdrawApproval } from "./approval.js";
@@ -34,6 +34,7 @@ import type { QuickPromptPatch, QuickPromptStore } from "./quick-prompt-store.js
 import {
   completedReviews,
   decide,
+  isReleasing,
   NIT_THREAD_REVIEW_LIMIT,
   reachedApprovalStage,
   STANDALONE_STACK,
@@ -638,12 +639,43 @@ function adoptRebasedHead(deps: SchedulerDeps, task: Task, reviewRequest: RepoRe
   saveTask(deps, task);
 }
 
-interface TickState {
-  releasedRepos: Set<string>;
+type RepoRef = Pick<Task, "repoSource" | "repoFullName">;
+
+interface RepoPass {
+  mergeReady: Map<string, RepoReviewRequest>;
 }
 
-function isStackBottom(deps: SchedulerDeps, task: Task): boolean {
-  return releaseCandidateStack(deps.store.list(), task)[0]?.id === task.id;
+function blocksRelease(task: Task): boolean {
+  return !isSchedulable(task) || task.approval === null;
+}
+
+function canMergeNow(task: Task): boolean {
+  return !blocksRelease(task) && task.activeContainerId === null;
+}
+
+function abortBrokenRelease(deps: SchedulerDeps, repo: RepoRef): void {
+  const stack = releaseCandidateStack(deps.store.list(), repo);
+  const releasing = stack.filter(isReleasing);
+  if (releasing.length === 0) return;
+  if (isReleasing(stack[0]) && !releasing.some(blocksRelease)) return;
+  for (const member of releasing) {
+    member.releaseCandidate!.releasing = null;
+    saveTask(deps, member);
+  }
+}
+
+function hasCooledDown(task: Task, now: Date): boolean {
+  return task.approval !== null && now.getTime() >= releaseCooldownEndsAt(task.approval);
+}
+
+function startReleaseIfReady(deps: SchedulerDeps, stack: Task[], pass: RepoPass): void {
+  const now = deps.now();
+  const ready = (member: Task) => pass.mergeReady.has(member.id) && canMergeNow(member) && hasCooledDown(member, now);
+  if (!stack.every(ready)) return;
+  for (const member of stack) {
+    member.releaseCandidate!.releasing = { startedAt: now.toISOString() };
+    saveTask(deps, member);
+  }
 }
 
 async function mergeReviewRequest(
@@ -680,29 +712,15 @@ function sourceReviewRequestId(task: Task): string {
   return task.reviewRequest.id;
 }
 
-async function releaseOrQueue(
-  deps: SchedulerDeps,
-  forge: Forge,
-  task: Task,
-  reviewRequest: RepoReviewRequest,
-  tick: TickState,
-): Promise<void> {
-  enterReleaseCandidates(task, deps.now());
-  if (isStackBottom(deps, task) && !tick.releasedRepos.has(repoKey(task))) {
-    tick.releasedRepos.add(repoKey(task));
-    await mergeReviewRequest(deps, forge, task, reviewRequest);
-    return;
-  }
-  task.phase = "waiting_release";
-  clearTaskError(task);
-  saveTask(deps, task);
+function isReleasingBottom(deps: SchedulerDeps, task: Task): boolean {
+  return isReleasing(task) && releaseCandidateStack(deps.store.list(), task)[0]?.id === task.id;
 }
 
-function requireForgeState(reviewRequest: RepoReviewRequest | null, task: Task): RepoReviewRequest {
-  if (!reviewRequest) {
-    throw new Error(`Task ${task.id} reached an approval decision without the forge state of its PR/MR`);
-  }
-  return reviewRequest;
+function queueForRelease(deps: SchedulerDeps, task: Task): void {
+  enterReleaseCandidates(task, deps.now());
+  task.phase = "waiting_release";
+  if (!isReleasingBottom(deps, task)) clearTaskError(task);
+  saveTask(deps, task);
 }
 
 async function executeDecision(
@@ -711,7 +729,6 @@ async function executeDecision(
   task: Task,
   decision: TaskDecision,
   reviewRequest: RepoReviewRequest | null,
-  tick: TickState,
 ): Promise<void> {
   switch (decision.kind) {
     case "noop": {
@@ -758,13 +775,13 @@ async function executeDecision(
     }
     case "record_approval": {
       task.approval = {
-        approvedAt: deps.now().toISOString(),
+        approvedAt: task.approval?.approvedAt ?? deps.now().toISOString(),
         headSha: decision.headSha,
         diffHash: decision.diffHash,
         carriesTo: null,
         rebasingFrom: null,
       };
-      await releaseOrQueue(deps, forge, task, requireForgeState(reviewRequest, task), tick);
+      queueForRelease(deps, task);
       return;
     }
     case "pin_approval": {
@@ -776,7 +793,7 @@ async function executeDecision(
         carriesTo: null,
         rebasingFrom: null,
       };
-      await releaseOrQueue(deps, forge, task, requireForgeState(reviewRequest, task), tick);
+      queueForRelease(deps, task);
       return;
     }
     case "revoke_approval": {
@@ -787,7 +804,7 @@ async function executeDecision(
       return;
     }
     case "merge": {
-      await releaseOrQueue(deps, forge, task, requireForgeState(reviewRequest, task), tick);
+      queueForRelease(deps, task);
       return;
     }
     case "spawn": {
@@ -819,9 +836,10 @@ async function stackContextFor(
 ): Promise<{ stack: StackContext; parentHeadSha: string | null }> {
   const mainTipSha = async () => forge.getBranchSha(task.repoFullName, await defaultBranch());
   const candidates = releaseCandidateStack(deps.store.list(), task);
+  const releaseInProgress = candidates.some(isReleasing);
   const index = candidates.findIndex((candidate) => candidate.id === task.id);
   if (index === -1 && task.restack === null) {
-    return { stack: STANDALONE_STACK, parentHeadSha: null };
+    return { stack: { ...STANDALONE_STACK, releaseInProgress }, parentHeadSha: null };
   }
   if (index <= 0) {
     return {
@@ -829,6 +847,7 @@ async function stackContextFor(
         position: index === 0 ? "bottom" : "standalone",
         desiredBase: await defaultBranch(),
         parentSettled: true,
+        releaseInProgress,
         mainTipSha,
       },
       parentHeadSha: null,
@@ -841,6 +860,7 @@ async function stackContextFor(
       position: "stacked",
       desiredBase: sourceBranchOf(parent),
       parentSettled: parentState !== null,
+      releaseInProgress,
       mainTipSha,
     },
     parentHeadSha: parentState?.headSha ?? null,
@@ -861,8 +881,70 @@ function recordVerification(
   saveTask(deps, task);
 }
 
-function repoKey(repo: { repoSource: RepoSource; repoFullName: string }): string {
+function repoKey(repo: RepoRef): string {
   return `${repo.repoSource}:${repo.repoFullName}`;
+}
+
+async function landNextMember(
+  deps: SchedulerDeps,
+  forge: Forge,
+  task: Task,
+  defaultBranch: () => Promise<string>,
+): Promise<RepoReviewRequest | null> {
+  const fetchState = () => forge.getReviewRequest(task.repoFullName, sourceReviewRequestId(task));
+  const decideNow = async (reviewRequest: RepoReviewRequest) => {
+    const { stack } = await stackContextFor(deps, forge, task, new Map(), defaultBranch);
+    return decide(task, reviewRequest, diffHashFetcher(forge, task), stack);
+  };
+  let reviewRequest = await fetchState();
+  let decision = await decideNow(reviewRequest);
+  if (decision.kind === "retarget") {
+    await executeDecision(deps, forge, task, decision, reviewRequest);
+    reviewRequest = await fetchState();
+    decision = await decideNow(reviewRequest);
+  }
+  return decision.kind === "merge" ? reviewRequest : null;
+}
+
+async function releaseChain(
+  deps: SchedulerDeps,
+  forge: Forge,
+  bottom: Task,
+  bottomReviewRequest: RepoReviewRequest,
+  defaultBranch: () => Promise<string>,
+): Promise<void> {
+  let task = bottom;
+  let reviewRequest = bottomReviewRequest;
+  try {
+    for (;;) {
+      await mergeReviewRequest(deps, forge, task, reviewRequest);
+      const next = releaseCandidateStack(deps.store.list(), bottom)[0];
+      if (!next || !isReleasing(next) || next.releaseCandidate!.landing === null) return;
+      if (!canMergeNow(next)) return;
+      task = next;
+      const landed = await landNextMember(deps, forge, task, defaultBranch);
+      if (landed === null) return;
+      reviewRequest = landed;
+    }
+  } catch (err) {
+    await recordTaskError(deps, task, err);
+  }
+}
+
+async function advanceRelease(
+  deps: SchedulerDeps,
+  forge: Forge,
+  repo: RepoRef,
+  pass: RepoPass,
+  defaultBranch: () => Promise<string>,
+): Promise<void> {
+  const stack = releaseCandidateStack(deps.store.list(), repo);
+  if (stack.length === 0) return;
+  if (!stack.some(isReleasing)) startReleaseIfReady(deps, stack, pass);
+  const bottom = stack[0];
+  const reviewRequest = pass.mergeReady.get(bottom.id);
+  if (!isReleasing(bottom) || !canMergeNow(bottom) || !reviewRequest) return;
+  await releaseChain(deps, forge, bottom, reviewRequest, defaultBranch);
 }
 
 async function relaunchPerpetualPrompt(
@@ -961,7 +1043,6 @@ export async function runTaskSchedulerTick(deps: SchedulerDeps): Promise<void> {
     }
   }
 
-  const tick: TickState = { releasedRepos: new Set() };
   const checkingClosure = toEvaluate.filter((t) => t.phase === "checking_closure");
   const toDecide = toEvaluate.filter((t) => t.phase !== "checking_closure");
 
@@ -981,7 +1062,7 @@ export async function runTaskSchedulerTick(deps: SchedulerDeps): Promise<void> {
         if (!isSchedulable(task)) continue;
       }
       const decision = await decide(task, null, diffHashFetcher(forge, task));
-      await executeDecision(deps, forge, task, decision, null, tick);
+      await executeDecision(deps, forge, task, decision, null);
     } catch (err) {
       await recordTaskError(deps, task, err);
     }
@@ -1017,6 +1098,8 @@ export async function runTaskSchedulerTick(deps: SchedulerDeps): Promise<void> {
     let defaultBranchPromise: Promise<string> | null = null;
     const defaultBranch = () => (defaultBranchPromise ??= forge.getDefaultBranch(repoFullName));
     const settled = new Map<string, SettledCandidate>();
+    const pass: RepoPass = { mergeReady: new Map() };
+    abortBrokenRelease(deps, group[0]);
 
     for (const task of inStackOrder(deps, group)) {
       try {
@@ -1035,11 +1118,16 @@ export async function runTaskSchedulerTick(deps: SchedulerDeps): Promise<void> {
           settled.set(task.id, { headSha: reviewRequest.headSha });
           if (stack.parentSettled) recordVerification(deps, task, reviewRequest, parentHeadSha);
         }
-        await executeDecision(deps, forge, task, decision, reviewRequest, tick);
+        await executeDecision(deps, forge, task, decision, reviewRequest);
+        if (reviewRequest && decision.kind === "merge" && stack.parentSettled && (task.restack === null || isReleasing(task))) {
+          pass.mergeReady.set(task.id, reviewRequest);
+        }
       } catch (err) {
         await recordTaskError(deps, task, err);
       }
     }
+
+    await advanceRelease(deps, forge, group[0], pass, defaultBranch);
   }
 
   await relaunchPerpetualPrompts(deps, snapshots);

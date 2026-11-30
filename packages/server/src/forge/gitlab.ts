@@ -9,6 +9,7 @@ import { GITLAB_AGENT_TOKEN, GITLAB_MERGE_TOKEN, loadConfigurations, type ForgeT
 import { hashDiffText } from "./diff-hash.js";
 import { isStdinPlaceholderBody } from "./body.js";
 import { latestTimestamp } from "./timestamp.js";
+import type { ReviewRequestApproval } from "./index.js";
 
 const MAX_PAGES = 10;
 const CACHE_TTL_MS = 5 * 60 * 1000;
@@ -431,6 +432,53 @@ export async function fetchOpenMergeRequests(repoFullName: string): Promise<Repo
   }
 
   return items;
+}
+
+interface GitLabMergeRequestListEntry {
+  iid: number;
+  sha: string;
+  source_project_id: number;
+  target_project_id: number;
+}
+
+export async function fetchMergeRequestApprovals(repoFullName: string, ids: string[]): Promise<ReviewRequestApproval[]> {
+  if (!isGitLabConfigured()) return [];
+
+  const apiBase = await gitlabApiBase();
+  const encodedProject = encodeURIComponent(repoFullName);
+  const wanted = new Set(ids);
+  const approvals: ReviewRequestApproval[] = [];
+  let page = 1;
+  const perPage = 100;
+
+  while (page <= MAX_PAGES) {
+    const response = await gitlabRequest(
+      "GET",
+      `${apiBase}/api/v4/projects/${encodedProject}/merge_requests?state=opened&per_page=${perPage}&page=${page}`,
+    );
+
+    const data = (await response.json()) as GitLabMergeRequestListEntry[];
+
+    if (data.length === 0) break;
+
+    const built = await mapWithConcurrency(
+      data.filter((mergeRequest) => wanted.has(String(mergeRequest.iid))),
+      10,
+      async (mergeRequest) => ({
+        id: String(mergeRequest.iid),
+        reference: `!${mergeRequest.iid}`,
+        headSha: mergeRequest.sha,
+        fromFork: mergeRequest.source_project_id !== mergeRequest.target_project_id,
+        humanApprovedAt: await fetchHumanApprovedAt(apiBase, encodedProject, mergeRequest.iid),
+      }),
+    );
+    approvals.push(...built);
+
+    if (data.length < perPage) break;
+    page++;
+  }
+
+  return approvals;
 }
 
 export async function fetchMergeRequest(repoFullName: string, id: string): Promise<RepoReviewRequest> {

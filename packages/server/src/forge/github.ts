@@ -9,6 +9,7 @@ import { GITHUB_AGENT_TOKEN, GITHUB_MERGE_TOKEN, loadConfigurations, type ForgeT
 import { hashDiffText } from "./diff-hash.js";
 import { isStdinPlaceholderBody } from "./body.js";
 import { latestTimestamp } from "./timestamp.js";
+import type { ReviewRequestApproval } from "./index.js";
 
 const MAX_PAGES = 10;
 const PULL_REQUESTS_PER_PAGE = 25;
@@ -149,6 +150,30 @@ export interface GitHubPullRequestNode {
   };
 }
 
+export type GitHubApprovalNode = Pick<
+  GitHubPullRequestNode,
+  "number" | "isCrossRepository" | "headRefOid" | "latestOpinionatedReviews"
+>;
+
+const APPROVALS_PER_PAGE = 100;
+
+export const PULL_REQUEST_APPROVALS_QUERY = `
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: ${APPROVALS_PER_PAGE}, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        isCrossRepository
+        headRefOid
+        latestOpinionatedReviews(first: 100) {
+          nodes { state submittedAt author { login } }
+        }
+      }
+    }
+  }
+}`;
+
 const PULL_REQUEST_FIELDS = `
   number
   title
@@ -284,12 +309,12 @@ export function mapGitHubState(state: GitHubPullRequestNode["state"]): ReviewReq
   }
 }
 
-function latestHumanApprovalAt(node: GitHubPullRequestNode, viewerLogin: string): string | null {
+function latestHumanApprovalAt(node: GitHubApprovalNode, viewerLogin: string): string | null {
   const approvedAt = node.latestOpinionatedReviews.nodes
     .filter((review) => review.state === "APPROVED" && review.author !== null && review.author.login !== viewerLogin)
     .map((review) => {
       if (review.submittedAt === null) {
-        throw new Error(`${node.url} has an APPROVED review by ${review.author!.login} without a submittedAt`);
+        throw new Error(`#${node.number} has an APPROVED review by ${review.author!.login} without a submittedAt`);
       }
       return review.submittedAt;
     });
@@ -361,6 +386,52 @@ export async function fetchOpenPullRequests(repoFullName: string): Promise<RepoR
   }
 
   return items;
+}
+
+interface PullRequestApprovalsPage {
+  repository: {
+    pullRequests: {
+      pageInfo: { hasNextPage: boolean; endCursor: string | null };
+      nodes: GitHubApprovalNode[];
+    };
+  } | null;
+}
+
+export async function fetchPullRequestApprovals(repoFullName: string, ids: string[]): Promise<ReviewRequestApproval[]> {
+  const [owner, name] = repoFullName.split("/");
+  const viewerLogin = await fetchViewerLogin();
+  const wanted = new Set(ids);
+  const approvals: ReviewRequestApproval[] = [];
+  let cursor: string | null = null;
+
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const data: PullRequestApprovalsPage = await githubGraphql<PullRequestApprovalsPage>(
+      PULL_REQUEST_APPROVALS_QUERY,
+      { owner, name, cursor },
+    );
+
+    if (!data.repository) {
+      throw new Error(`GitHub repository not found: ${repoFullName}`);
+    }
+
+    const { pageInfo, nodes } = data.repository.pullRequests;
+
+    for (const node of nodes) {
+      if (!wanted.has(String(node.number))) continue;
+      approvals.push({
+        id: String(node.number),
+        reference: `#${node.number}`,
+        headSha: node.headRefOid,
+        fromFork: node.isCrossRepository,
+        humanApprovedAt: latestHumanApprovalAt(node, viewerLogin),
+      });
+    }
+
+    if (!pageInfo.hasNextPage) break;
+    cursor = pageInfo.endCursor;
+  }
+
+  return approvals;
 }
 
 export async function fetchPullRequest(repoFullName: string, id: string): Promise<RepoReviewRequest> {

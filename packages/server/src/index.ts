@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { router } from "./routes.js";
 import { runHealthChecks, cleanupAll } from "./docker.js";
 import { runTaskSchedulerTick, TASK_TICK_INTERVAL_MS } from "./tasks/scheduler.js";
+import { APPROVAL_POLL_INTERVAL_MS, runApprovalPoll } from "./tasks/approval-poll.js";
 import { schedulerDeps } from "./tasks/runtime.js";
 import { PORT, validateEnvironment, loadConfigurations } from "./config.js";
 import { proxyMiddleware, wsUpgradeHandler } from "./proxy.js";
@@ -86,6 +87,24 @@ async function taskLoop(): Promise<void> {
 
 void taskLoop();
 
+let approvalTimer: NodeJS.Timeout | null = null;
+let approvalPoll: Promise<void> = Promise.resolve();
+
+async function approvalLoop(): Promise<void> {
+  if (stopping) return;
+  approvalPoll = runApprovalPoll(schedulerDeps).catch((err) => {
+    console.error("Approval poll error:", err);
+  });
+  await approvalPoll;
+  if (!stopping) {
+    approvalTimer = setTimeout(() => {
+      void approvalLoop();
+    }, APPROVAL_POLL_INTERVAL_MS);
+  }
+}
+
+void approvalLoop();
+
 const server = app.listen(PORT, () => {
   console.log(`Code Remote Control server listening on port ${PORT}`);
 });
@@ -97,8 +116,9 @@ function shutdown() {
   stopping = true;
   if (healthTimer) clearTimeout(healthTimer);
   if (taskTimer) clearTimeout(taskTimer);
+  if (approvalTimer) clearTimeout(approvalTimer);
   cleanupAll();
-  void taskTick.then(() => {
+  void Promise.all([taskTick, approvalPoll]).then(() => {
     server.close(() => {
       process.exit(0);
     });

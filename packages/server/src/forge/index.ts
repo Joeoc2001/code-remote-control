@@ -6,6 +6,7 @@ import {
   fetchOpenIssues,
   fetchOpenPullRequests,
   fetchPullRequest,
+  fetchPullRequestApprovals,
   fetchPullRequestClosingReferences,
   fetchPullRequestDiffHash,
   mergePullRequest,
@@ -18,6 +19,7 @@ import {
   fetchGitLabBranchSha,
   fetchGitLabDefaultBranch,
   fetchMergeRequest,
+  fetchMergeRequestApprovals,
   fetchMergeRequestClosingReferences,
   fetchMergeRequestDiffHash,
   fetchOpenIssuesAndWorkItems,
@@ -28,9 +30,18 @@ import {
   unapproveMergeRequest,
 } from "./gitlab.js";
 
+export interface ReviewRequestApproval {
+  id: string;
+  reference: string;
+  headSha: string;
+  fromFork: boolean;
+  humanApprovedAt: string | null;
+}
+
 export interface Forge {
   listWorkItems(repoFullName: string): Promise<RepoWorkItem[]>;
   listReviewRequests(repoFullName: string): Promise<RepoReviewRequest[]>;
+  listApprovals(repoFullName: string, ids: string[]): Promise<ReviewRequestApproval[]>;
   getReviewRequest(repoFullName: string, id: string): Promise<RepoReviewRequest>;
   getClosingWorkItemReferences(repoFullName: string, id: string): Promise<string[]>;
   getDiffHash(repoFullName: string, id: string): Promise<string | null>;
@@ -46,6 +57,7 @@ export interface Forge {
 const githubForge: Forge = {
   listWorkItems: fetchOpenIssues,
   listReviewRequests: fetchOpenPullRequests,
+  listApprovals: fetchPullRequestApprovals,
   getReviewRequest: fetchPullRequest,
   getClosingWorkItemReferences: fetchPullRequestClosingReferences,
   getDiffHash: fetchPullRequestDiffHash,
@@ -61,6 +73,7 @@ const githubForge: Forge = {
 const gitlabForge: Forge = {
   listWorkItems: fetchOpenIssuesAndWorkItems,
   listReviewRequests: fetchOpenMergeRequests,
+  listApprovals: fetchMergeRequestApprovals,
   getReviewRequest: fetchMergeRequest,
   getClosingWorkItemReferences: fetchMergeRequestClosingReferences,
   getDiffHash: fetchMergeRequestDiffHash,

@@ -5,6 +5,8 @@ import { deleteTask, fetchTask, fetchTaskAttemptLog, subscribeToEvents, updateTa
 import Header from "../components/Header";
 import Footer from "../components/Footer";
 import TaskPhaseBadge from "../components/TaskPhaseBadge";
+import ApprovedCheck from "../components/ApprovedCheck";
+import { RELEASE_COOLDOWN_MINUTES, taskCooldownText } from "../components/releaseChainText";
 import QuickPromptBadge from "../components/QuickPromptBadge";
 import ReviewRequestBadge from "../components/ReviewRequestBadge";
 import WorkItemBadge from "../components/WorkItemBadge";
@@ -95,7 +97,9 @@ function ReleaseCandidateSummary({
     <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-teal-800/80 bg-teal-500/10 px-3 py-2">
       <p className="text-sm text-teal-300">
         Release candidate since {formatTimestamp(task.releaseCandidate!.enteredAt)}: stacked with the repository's
-        other approved PRs/MRs and released base-up into the main branch.
+        other approved PRs/MRs. The whole chain merges into the main branch in one go once every member's{" "}
+        {RELEASE_COOLDOWN_MINUTES} minute approval cooldown has passed and the top of the chain is passing.{" "}
+        <span data-testid="release-cooldown">{taskCooldownText(task, new Date())}</span>
         {task.restack && (
           <span className="text-teal-300/80">
             {" "}
@@ -376,7 +380,7 @@ export default function TaskView() {
             <div className="rounded-2xl border border-slate-800/80 bg-slate-900/70 p-5">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <h1 className="text-lg font-semibold text-slate-100">
+                  <h1 className="flex items-center gap-2 text-lg font-semibold text-slate-100">
                     {task.workItem ? (
                       <a
                         href={task.workItem.url}
@@ -389,6 +393,7 @@ export default function TaskView() {
                     ) : (
                       taskTitle(task)
                     )}
+                    <ApprovedCheck task={task} />
                   </h1>
                   <p className="text-sm text-slate-400 mt-1">{task.repoFullName}</p>
                 </div>

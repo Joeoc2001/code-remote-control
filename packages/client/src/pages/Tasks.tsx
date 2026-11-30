@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
+import { releaseChainStatus } from "../types";
 import type { Task } from "../types";
 import { fetchTasks, subscribeToEvents, deleteMergedTasks } from "../api";
 import Header from "../components/Header";
@@ -8,6 +9,9 @@ import NewTaskModal from "../components/NewTaskModal";
 import ConfirmDeleteModal from "../components/ConfirmDeleteModal";
 import Footer from "../components/Footer";
 import { arrangeTasks, releasePositions, taskRepos } from "../components/taskOrder";
+import { RELEASE_COOLDOWN_MINUTES, releaseChainText } from "../components/releaseChainText";
+
+const CLOCK_INTERVAL_MS = 60_000;
 
 export default function Tasks() {
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -22,6 +26,13 @@ export default function Tasks() {
   const selectedRepo = repos.find((repo) => repo.key === selectedRepoKey) ?? null;
   const { releaseCandidates, others } = useMemo(() => arrangeTasks(tasks, selectedRepo), [tasks, selectedRepo]);
   const positions = useMemo(() => releasePositions(tasks), [tasks]);
+  const [now, setNow] = useState(() => new Date());
+  const chainStatus = releaseChainStatus(releaseCandidates, now);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(new Date()), CLOCK_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, []);
 
   const selectRepo = (key: string) => {
     setSearchParams(key === "" ? {} : { repo: key }, { replace: true });
@@ -45,6 +56,7 @@ export default function Tasks() {
   }, [loadTasks]);
 
   const upsertTask = useCallback((updated: Task) => {
+    setNow(new Date());
     setTasks((prev) => {
       const index = prev.findIndex((t) => t.id === updated.id);
       if (index >= 0) {
@@ -148,48 +160,83 @@ export default function Tasks() {
                 ))}
               </select>
             </div>
-            {releaseCandidates.length > 0 && (
-              <section aria-labelledby="release-candidates-heading" className="mb-8">
-                <h2 id="release-candidates-heading" className="text-sm font-semibold uppercase tracking-wide text-teal-300">
-                  Release candidates
-                </h2>
-                <p className="mt-1 text-sm text-slate-400">
-                  Stacked in release order: each PR/MR builds on the one before it, and they merge into the main
-                  branch from the top of this list down.
-                </p>
-                <ol data-testid="release-candidate-stack" className="mt-4 flex flex-col gap-3">
-                  {releaseCandidates.map((task, index) => (
-                    <li key={task.id} className="flex items-stretch gap-3">
-                      <div className="flex w-8 shrink-0 flex-col items-center">
-                        <span className="flex h-8 w-8 items-center justify-center rounded-full border border-teal-800/80 bg-teal-500/10 text-sm font-semibold text-teal-300">
-                          {index + 1}
-                        </span>
-                        {index < releaseCandidates.length - 1 && <span className="mt-1 w-px flex-1 bg-teal-800/60" />}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <TaskCard
-                          task={task}
-                          releasePosition={index + 1}
-                          onChanged={upsertTask}
-                          onRemoved={removeTask}
-                        />
-                      </div>
-                    </li>
-                  ))}
-                </ol>
-              </section>
+            {selectedRepo === null ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                {others.map((task) => (
+                  <TaskCard
+                    key={task.id}
+                    task={task}
+                    releasePosition={positions.get(task.id)}
+                    onChanged={upsertTask}
+                    onRemoved={removeTask}
+                  />
+                ))}
+              </div>
+            ) : (
+              <>
+                <section aria-labelledby="release-candidates-heading" className="mb-8">
+                  <h2 id="release-candidates-heading" className="text-sm font-semibold uppercase tracking-wide text-teal-300">
+                    Release candidates
+                  </h2>
+                  <p className="mt-1 text-sm text-slate-400">
+                    Stacked in release order: each PR/MR builds on the one before it. The chain is held until every
+                    member's {RELEASE_COOLDOWN_MINUTES} minute approval cooldown has passed and the top of the chain is
+                    passing, then it merges into the main branch in one go, from the top of this list down.
+                  </p>
+                  {chainStatus === null ? (
+                    <p data-testid="release-candidates-empty" className="mt-4 text-sm text-slate-500">
+                      No release candidates: a task joins the chain when its PR/MR is approved.
+                    </p>
+                  ) : (
+                    <>
+                      <p
+                        data-testid="release-chain-status"
+                        data-status={chainStatus.kind}
+                        className="mt-3 inline-flex rounded-lg border border-teal-800/80 bg-teal-500/10 px-3 py-1.5 text-sm text-teal-300"
+                      >
+                        {releaseChainText(chainStatus, positions)}
+                      </p>
+                      <ol data-testid="release-candidate-stack" className="mt-4 flex flex-col gap-3">
+                        {releaseCandidates.map((task, index) => (
+                          <li key={task.id} className="flex items-stretch gap-3">
+                            <div className="flex w-8 shrink-0 flex-col items-center">
+                              <span className="flex h-8 w-8 items-center justify-center rounded-full border border-teal-800/80 bg-teal-500/10 text-sm font-semibold text-teal-300">
+                                {index + 1}
+                              </span>
+                              {index < releaseCandidates.length - 1 && <span className="mt-1 w-px flex-1 bg-teal-800/60" />}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <TaskCard
+                                task={task}
+                                releasePosition={index + 1}
+                                onChanged={upsertTask}
+                                onRemoved={removeTask}
+                              />
+                            </div>
+                          </li>
+                        ))}
+                      </ol>
+                    </>
+                  )}
+                </section>
+                <section aria-labelledby="other-tasks-heading">
+                  <h2 id="other-tasks-heading" className="text-sm font-semibold uppercase tracking-wide text-slate-400">
+                    Other tasks
+                  </h2>
+                  {others.length === 0 ? (
+                    <p data-testid="other-tasks-empty" className="mt-4 text-sm text-slate-500">
+                      No other tasks in this repository.
+                    </p>
+                  ) : (
+                    <div data-testid="other-tasks" className="mt-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                      {others.map((task) => (
+                        <TaskCard key={task.id} task={task} onChanged={upsertTask} onRemoved={removeTask} />
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </>
             )}
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-              {others.map((task) => (
-                <TaskCard
-                  key={task.id}
-                  task={task}
-                  releasePosition={positions.get(task.id)}
-                  onChanged={upsertTask}
-                  onRemoved={removeTask}
-                />
-              ))}
-            </div>
           </>
         )}
       </main>
