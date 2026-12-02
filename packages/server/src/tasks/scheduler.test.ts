@@ -15,7 +15,9 @@ import type {
   TaskContainer,
   TaskSpawn,
 } from "../types.js";
-import { RELEASE_COOLDOWN_MS, releaseCandidateStack } from "../types.js";
+import { startRelease } from "./release-candidates.js";
+import { isPoolTerminal, RELEASE_COOLDOWN_MS, releaseCandidateStack, releaseSlice, releaseStateOf } from "../types.js";
+import type { MemberReleaseState } from "../types.js";
 import type { Forge } from "../forge/index.js";
 import { TaskStore } from "./store.js";
 import { QuickPromptStore } from "./quick-prompt-store.js";
@@ -3967,7 +3969,7 @@ describe("scheduler: telling the implement agent whether its PR/MR closes the wo
 });
 
 describe("scheduler: release-candidate stack", () => {
-  const ENTERED = ["2026-08-20T11:00:00.000Z", "2026-08-20T11:01:00.000Z", "2026-08-20T11:02:00.000Z"];
+  const ENTERED = [0, 1, 2, 3, 4, 5].map((minute) => `2026-08-20T11:0${minute}:00.000Z`);
 
   function pullRequest(id: string, overrides: Partial<RepoReviewRequest> = {}): RepoReviewRequest {
     return makeReviewRequest({
@@ -3992,7 +3994,7 @@ describe("scheduler: release-candidate stack", () => {
 
   function candidateTask(id: string, position: number, overrides: Partial<Task> = {}): Task {
     return reviewedTask(id, {
-      releaseCandidate: { enteredAt: ENTERED[position], verified: null, landing: null, releasing: null },
+      releaseCandidate: { enteredAt: ENTERED[position], state: "pending" as const, verified: null, landing: null, releasing: null },
       ...overrides,
     });
   }
@@ -4190,10 +4192,8 @@ describe("scheduler: release-candidate stack", () => {
   const HOLDING_TOPS: Array<{ name: string; task: Partial<Task>; pullRequest: Partial<RepoReviewRequest> }> = [
     { name: "is waiting on CI", task: {}, pullRequest: { ciState: "running" } },
     { name: "has failing CI being fixed", task: { phase: "agent_running", activeContainerId: CONTAINER_ID, activeStep: "fix_ci", attempts: [makeAttempt({ step: "fix_ci", containerId: CONTAINER_ID, startedAt: RECENT_START })] }, pullRequest: { ciState: "failed" } },
-    { name: "has lost its approval", task: { approval: null, approvalCancelledAt: NOW.toISOString() }, pullRequest: {} },
     { name: "has unresolved comments still to address", task: {}, pullRequest: { hasUnresolvedComments: true } },
-    { name: "has failed", task: { phase: "failed", error: "Step 'fix_ci' hit its spawn cap" }, pullRequest: {} },
-    { name: "is paused", task: { phase: "paused" }, pullRequest: {} },
+    { name: "has an agent container that just finished", task: { phase: "agent_running", releaseCandidate: { enteredAt: ENTERED[1], state: "releasable", verified: null, landing: null, releasing: null } }, pullRequest: { ciState: "running" } },
   ];
 
   for (const holding of HOLDING_TOPS) {
@@ -4216,11 +4216,282 @@ describe("scheduler: release-candidate stack", () => {
       assert.deepEqual(harness.merged, []);
       assert.equal(bottom.phase, "waiting_release");
       assert.deepEqual(releasingOf([bottom, top]), [null, null]);
+      assert.deepEqual([releaseStateOf(bottom), releaseStateOf(top)], ["releasable", "pending"]);
     });
   }
 
+  const SETTLED_TOPS: Array<{ name: string; task: Partial<Task>; state: MemberReleaseState; retargets: boolean }> = [
+    { name: "awaits approval again", task: { approval: null, approvalCancelledAt: NOW.toISOString() }, state: "awaiting_approval", retargets: true },
+    { name: "has failed", task: { phase: "failed", error: "Step 'fix_ci' hit its spawn cap" }, state: "failed", retargets: false },
+    { name: "is paused", task: { phase: "paused" }, state: "paused", retargets: false },
+  ];
+
+  for (const settled of SETTLED_TOPS) {
+    it(`releases only the members below one that ${settled.name}, leaving it and everything above it in the pool`, async () => {
+      const tasks = [
+        approvedCandidate("12", 0),
+        approvedCandidate("13", 1),
+        approvedCandidate("14", 2, settled.task),
+        approvedCandidate("15", 3, { approval: { ...approvalAt("15")!, approvedAt: NOW.toISOString() } }),
+      ];
+      const snapshot = stackedPullRequests(["12", "13", "14", "15"]);
+      const harness = makeHarness({ tasks, snapshot });
+      simulateForge(harness, snapshot);
+
+      await runTaskSchedulerTick(harness.deps);
+
+      assert.deepEqual(harness.merged, ["12", "13"]);
+      assert.deepEqual(
+        releaseCandidateStack(harness.store.list(), tasks[0]).map((task) => task.id),
+        ["task-14", "task-15"],
+      );
+      assert.deepEqual(releasingOf(tasks.slice(2)), [null, null]);
+      assert.equal(releaseStateOf(tasks[2]), settled.state);
+      assert.equal(releaseStateOf(tasks[3]), settled.retargets ? "releasable" : "blocked");
+      const drained = [{ id: "13", branch: "main" }];
+      assert.deepEqual(harness.retargeted, drained);
+
+      harness.options.now = AFTER_COOLDOWN;
+      for (let tick = 0; tick < 3; tick++) await runTaskSchedulerTick(harness.deps);
+
+      assert.deepEqual(harness.merged, ["12", "13"]);
+      assert.deepEqual(harness.retargeted, settled.retargets ? [...drained, { id: "14", branch: "main" }] : drained);
+      assert.deepEqual(releasingOf(tasks.slice(2)), [null, null]);
+      assert.equal(releaseStateOf(tasks[2]), settled.state);
+      assert.equal(harness.created.length, 0);
+    });
+  }
+
+  it("stamps a release on the slice alone and broadcasts it before anything merges", async () => {
+    const tasks = [approvedCandidate("12", 0), approvedCandidate("13", 1), approvedCandidate("14", 2, { approval: null, approvalCancelledAt: NOW.toISOString() })];
+    const snapshot = stackedPullRequests(["12", "13", "14"]);
+    const harness = makeHarness({ tasks, snapshot });
+    const forge = harness.deps.getForge("github");
+    const stamped: Array<Array<string | null>> = [];
+    const { merge } = forge;
+    forge.merge = async (repo, id) => {
+      stamped.push(tasks.map((task) => task.releaseCandidate?.releasing?.startedAt ?? null));
+      return merge(repo, id);
+    };
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(stamped, [[NOW.toISOString(), NOW.toISOString(), null]]);
+    assert.deepEqual(harness.merged, ["12"]);
+  });
+
+  it("releases nothing while the bottom member is not releasable, however ready the members above it are", async () => {
+    const tasks = [
+      approvedCandidate("12", 0, { approval: null, approvalCancelledAt: NOW.toISOString() }),
+      approvedCandidate("13", 1),
+      approvedCandidate("14", 2),
+    ];
+    const snapshot = stackedPullRequests(["12", "13", "14"]);
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+    await tickAfterCooldown(harness);
+
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(releasingOf(tasks), [null, null, null]);
+    assert.deepEqual(tasks.map(releaseStateOf), ["awaiting_approval", "releasable", "releasable"]);
+    assert.deepEqual(releaseSlice(releaseCandidateStack(harness.store.list(), tasks[0])), []);
+  });
+
+  it("holds the slice while a member above the threshold is still pending, then releases the slice alone", async () => {
+    const tasks = [
+      approvedCandidate("12", 0),
+      approvedCandidate("13", 1, { approval: null, approvalCancelledAt: NOW.toISOString() }),
+      approvedCandidate("14", 2),
+    ];
+    const snapshot = stackedPullRequests(["12", "13", "14"]);
+    Object.assign(snapshot[2], { ciState: "running" });
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+    await tickAfterCooldown(harness);
+
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(releasingOf(tasks), [null, null, null]);
+    assert.deepEqual(tasks.map(releaseStateOf), ["releasable", "awaiting_approval", "pending"]);
+    assert.equal(isPoolTerminal(tasks), false);
+
+    Object.assign(snapshot[2], { ciState: "success" });
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.deepEqual(releasingOf(tasks.slice(1)), [null, null]);
+  });
+
+  it("holds the slice while a member above the threshold has an agent running", async () => {
+    const tasks = [
+      approvedCandidate("12", 0),
+      approvedCandidate("13", 1, {
+        phase: "agent_running",
+        activeContainerId: CONTAINER_ID,
+        activeStep: "fix_ci",
+        attempts: [makeAttempt({ step: "fix_ci", containerId: CONTAINER_ID, startedAt: RECENT_START })],
+        releaseCandidate: { enteredAt: ENTERED[1], state: "releasable", verified: null, landing: null, releasing: null },
+      }),
+    ];
+    const snapshot = stackedPullRequests(["12", "13"]);
+    const harness = makeHarness({
+      tasks,
+      snapshot,
+      containers: [makeContainer(CONTAINER_ID, CONTAINER_NAME)],
+      instanceStatus: { [CONTAINER_NAME]: instanceStatus("working", NOW.toISOString()) },
+    });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(releasingOf(tasks), [null, null]);
+    assert.equal(tasks[1].releaseCandidate?.state, "pending");
+    assert.equal(harness.store.get("task-13")?.releaseCandidate?.state, "pending");
+  });
+
+  it("does not wait for the cooldown of a member above the threshold", async () => {
+    const tasks = [
+      approvedCandidate("12", 0),
+      approvedCandidate("13", 1, { approval: null, approvalCancelledAt: NOW.toISOString() }),
+      approvedCandidate("14", 2, { approval: { ...approvalAt("14")!, approvedAt: NOW.toISOString() } }),
+    ];
+    const snapshot = stackedPullRequests(["12", "13", "14"]);
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.deepEqual(releasingOf(tasks.slice(1)), [null, null]);
+  });
+
+  it("waits for the cooldown of every member of the slice, and of no one else", async () => {
+    const tasks = [
+      approvedCandidate("12", 0),
+      approvedCandidate("13", 1, { approval: { ...approvalAt("13")!, approvedAt: NOW.toISOString() } }),
+      approvedCandidate("14", 2, { approval: null, approvalCancelledAt: NOW.toISOString() }),
+      approvedCandidate("15", 3, { approval: { ...approvalAt("15")!, approvedAt: minutesAfter(10).toISOString() } }),
+    ];
+    const snapshot = stackedPullRequests(["12", "13", "14", "15"]);
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+    harness.options.now = new Date(AFTER_COOLDOWN.getTime() - 1);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(releasingOf(tasks), [null, null, null, null]);
+
+    await tickAfterCooldown(harness);
+
+    assert.deepEqual(harness.merged, ["12", "13"]);
+  });
+
+  it("drains a release started by hand on the slice, without its cooldown and without waiting for a pending member above", async () => {
+    const justApproved = (id: string) => ({ ...approvalAt(id)!, approvedAt: NOW.toISOString() });
+    const tasks = [
+      approvedCandidate("12", 0, { approval: justApproved("12") }),
+      approvedCandidate("13", 1, { approval: justApproved("13") }),
+      approvedCandidate("14", 2, { approval: justApproved("14") }),
+    ];
+    const snapshot = stackedPullRequests(["12", "13", "14"]);
+    Object.assign(snapshot[2], { ciState: "running" });
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(tasks.map(releaseStateOf), ["releasable", "releasable", "pending"]);
+
+    const slice = releaseSlice(releaseCandidateStack(harness.store.list(), tasks[0]));
+    assert.deepEqual(slice.map((task) => task.id), ["task-12", "task-13"]);
+    startRelease(slice, NOW);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12", "13"]);
+    assert.equal(tasks[2].releaseCandidate?.releasing, null);
+    assert.deepEqual(
+      releaseCandidateStack(harness.store.list(), tasks[2]).map((task) => task.id),
+      ["task-14"],
+    );
+  });
+
+  it("records each member's release state every tick", async () => {
+    const tasks = [
+      approvedCandidate("12", 0, { phase: "failed", error: "Step 'fix_ci' hit its spawn cap" }),
+      approvedCandidate("13", 1),
+      approvedCandidate("14", 2),
+      approvedCandidate("15", 3),
+      approvedCandidate("16", 4, { approval: null, approvalCancelledAt: NOW.toISOString() }),
+      approvedCandidate("17", 5),
+    ];
+    const snapshot = stackedPullRequests(["12", "13", "14", "15", "16", "17"]);
+    Object.assign(snapshot[1], { needsRebase: true });
+    Object.assign(snapshot[5], { ciState: "running" });
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(tasks.map(releaseStateOf), ["failed", "blocked", "blocked", "releasable", "awaiting_approval", "pending"]);
+    assert.deepEqual(
+      harness.store.list().map((task) => task.releaseCandidate?.state),
+      ["pending", "blocked", "blocked", "releasable", "awaiting_approval", "pending"],
+    );
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(harness.rebased, []);
+    assert.equal(harness.created.length, 0);
+
+    const savesBefore = harness.broadcasts.length;
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(
+      harness.broadcasts.slice(savesBefore).map((task) => task.id),
+      ["task-14", "task-15"],
+      "only the members queued for release again are saved: an unchanged release state is not written",
+    );
+  });
+
+  it("counts a member waiting on a parent that is still moving as pending, not blocked", async () => {
+    const tasks = [approvedCandidate("12", 0), approvedCandidate("13", 1)];
+    const snapshot = stackedPullRequests(["12", "13"]);
+    Object.assign(snapshot[0], { ciState: "running" });
+    Object.assign(snapshot[1], { needsRebase: true });
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(tasks.map((task) => task.releaseCandidate?.state), ["pending", "pending"]);
+    assert.equal(tasks[1].phase, "waiting_release");
+  });
+
+  it("marks every evaluated member pending when the forge listing fails", async () => {
+    const tasks = [approvedCandidate("12", 0), approvedCandidate("13", 1)];
+    const snapshot = stackedPullRequests(["12", "13"]);
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+    harness.options.now = new Date(minutesAgo(1));
+    harness.deps.getForge("github").merge = async () => {
+      throw new Error("no merge expected");
+    };
+    tasks[1].approval = { ...approvalAt("13")!, approvedAt: NOW.toISOString() };
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(tasks.map((task) => task.releaseCandidate?.state), ["releasable", "releasable"]);
+
+    harness.options.listError = new Error("forge is down");
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(tasks.map((task) => task.releaseCandidate?.state), ["pending", "pending"]);
+  });
+
   for (const change of ["paused", "unapproved"] as const) {
-    it(`does not release a chain when a member is ${change} after it was found ready in the same tick`, async () => {
+    it(`leaves a member ${change} after it was found ready in the same tick, and everything above it, out of the release`, async () => {
       const bottom = approvedCandidate("12", 0);
       const top = approvedCandidate("13", 1);
       const unreviewed = reviewedTask("20", { lastReviewedSha: "older-head" });
@@ -4238,8 +4509,9 @@ describe("scheduler: release-candidate stack", () => {
       await runTaskSchedulerTick(harness.deps);
 
       assert.deepEqual(harness.diffHashFetches, ["20"]);
-      assert.deepEqual(harness.merged, []);
-      assert.deepEqual(releasingOf([bottom, top]), [null, null]);
+      assert.deepEqual(harness.merged, change === "paused" ? [] : ["12"]);
+      assert.equal(top.releaseCandidate?.releasing, null);
+      if (change === "paused") assert.equal(bottom.releaseCandidate?.releasing, null);
     });
   }
 
@@ -4353,13 +4625,13 @@ describe("scheduler: release-candidate stack", () => {
   ];
 
   for (const aborting of ABORTING_MEMBERS) {
-    it(`aborts a release when a member ${aborting.name}, and lets the other tasks rebase again`, async () => {
+    it(`abandons a release when a member ${aborting.name}, lets the other tasks rebase again and releases the slice below it`, async () => {
       const releasing = { startedAt: minutesAgo(1) };
       const bottom = approvedCandidate("13", 0, {
-        releaseCandidate: { enteredAt: ENTERED[0], verified: null, landing: null, releasing },
+        releaseCandidate: { enteredAt: ENTERED[0], state: "pending" as const, verified: null, landing: null, releasing },
       });
       const top = approvedCandidate("14", 1, {
-        releaseCandidate: { enteredAt: ENTERED[1], verified: null, landing: null, releasing },
+        releaseCandidate: { enteredAt: ENTERED[1], state: "pending" as const, verified: null, landing: null, releasing },
         ...aborting.task,
       });
       const other = reviewedTask("20");
@@ -4369,11 +4641,34 @@ describe("scheduler: release-candidate stack", () => {
 
       await runTaskSchedulerTick(harness.deps);
 
-      assert.deepEqual(releasingOf([bottom, top]), [null, null]);
-      assert.equal(harness.store.get("task-13")?.releaseCandidate?.releasing, null);
+      assert.equal(top.releaseCandidate?.releasing, null);
       assert.equal(harness.store.get("task-14")?.releaseCandidate?.releasing, null);
-      assert.deepEqual(harness.merged, []);
+      assert.deepEqual(harness.merged, ["13"]);
+      assert.deepEqual(
+        releaseCandidateStack(harness.store.list(), top).map((task) => task.id),
+        ["task-14"],
+      );
       assert.ok(harness.created.some(({ spawn }) => spawn.taskId === "task-20" && spawn.step === "rebase"));
+    });
+
+    it(`abandons a release whose bottom member ${aborting.name} without starting another`, async () => {
+      const releasing = { startedAt: minutesAgo(1) };
+      const bottom = approvedCandidate("13", 0, {
+        releaseCandidate: { enteredAt: ENTERED[0], state: "releasable", verified: null, landing: null, releasing },
+        ...aborting.task,
+      });
+      const top = approvedCandidate("14", 1, {
+        releaseCandidate: { enteredAt: ENTERED[1], state: "releasable", verified: null, landing: null, releasing },
+      });
+      const snapshot = stackedPullRequests(["13", "14"]);
+      const harness = makeHarness({ tasks: [bottom, top], snapshot });
+      simulateForge(harness, snapshot);
+
+      await runTaskSchedulerTick(harness.deps);
+      await runTaskSchedulerTick(harness.deps);
+
+      assert.deepEqual(releasingOf([bottom, top]), [null, null]);
+      assert.deepEqual(harness.merged, []);
     });
   }
 
@@ -4407,7 +4702,7 @@ describe("scheduler: release-candidate stack", () => {
     const task = approvedCandidate("13", 0, {
       repoSource: "gitlab",
       restack: { excludeBranches: ["feature-12"], requestedAt: minutesAgo(1) },
-      releaseCandidate: { enteredAt: ENTERED[0], verified: null, landing: { mainSha: "merge-of-12", headSha: "head-13" }, releasing },
+      releaseCandidate: { enteredAt: ENTERED[0], state: "pending" as const, verified: null, landing: { mainSha: "merge-of-12", headSha: "head-13" }, releasing },
     });
     const harness = makeHarness({
       tasks: [task],
@@ -4424,7 +4719,7 @@ describe("scheduler: release-candidate stack", () => {
 
   it("ignores a landing held by a task that is not part of a release", async () => {
     const task = approvedCandidate("13", 0, {
-      releaseCandidate: { enteredAt: ENTERED[0], verified: null, landing: { mainSha: "main-tip", headSha: "head-13" }, releasing: null },
+      releaseCandidate: { enteredAt: ENTERED[0], state: "pending" as const, verified: null, landing: { mainSha: "main-tip", headSha: "head-13" }, releasing: null },
     });
     const snapshot = stackedPullRequests(["13"]);
     snapshot[0].ciState = "running";
@@ -4468,10 +4763,10 @@ describe("scheduler: release-candidate stack", () => {
   it("clears the errors of a releasing member above the bottom after each good tick", async () => {
     const releasing = { startedAt: minutesAgo(1) };
     const bottom = approvedCandidate("13", 0, {
-      releaseCandidate: { enteredAt: ENTERED[0], verified: null, landing: null, releasing },
+      releaseCandidate: { enteredAt: ENTERED[0], state: "pending" as const, verified: null, landing: null, releasing },
     });
     const top = approvedCandidate("14", 1, {
-      releaseCandidate: { enteredAt: ENTERED[1], verified: null, landing: null, releasing },
+      releaseCandidate: { enteredAt: ENTERED[1], state: "pending" as const, verified: null, landing: null, releasing },
     });
     const snapshot = stackedPullRequests(["13", "14"]);
     snapshot[0].ciState = "running";
@@ -4499,7 +4794,7 @@ describe("scheduler: release-candidate stack", () => {
   it("aborts a release whose bottom member is no longer part of it", async () => {
     const bottom = approvedCandidate("13", 0);
     const top = approvedCandidate("14", 1, {
-      releaseCandidate: { enteredAt: ENTERED[1], verified: null, landing: null, releasing: { startedAt: minutesAgo(1) } },
+      releaseCandidate: { enteredAt: ENTERED[1], state: "pending" as const, verified: null, landing: null, releasing: { startedAt: minutesAgo(1) } },
     });
     const snapshot = [...stackedPullRequests(["13", "14"])];
     snapshot[0].ciState = "running";
@@ -4517,6 +4812,7 @@ describe("scheduler: release-candidate stack", () => {
       approval: { ...approvalAt("13")!, approvedAt },
       releaseCandidate: {
         enteredAt: ENTERED[0],
+        state: "pending",
         verified: null,
         landing: { mainSha: "merge-of-12", headSha: "head-13" },
         releasing: { startedAt: minutesAgo(1) },
@@ -4625,6 +4921,39 @@ describe("scheduler: release-candidate stack", () => {
     assert.deepEqual(after.rebased, []);
   });
 
+  it("resumes a release of a slice after a restart without widening it", async () => {
+    const snapshot = stackedPullRequests(["12", "13", "14"]);
+    const before = makeHarness({
+      tasks: [
+        approvedCandidate("12", 0),
+        approvedCandidate("13", 1),
+        approvedCandidate("14", 2, { approval: null, approvalCancelledAt: NOW.toISOString() }),
+      ],
+      snapshot,
+    });
+    simulateForge(before, snapshot, { settlesRetargets: false });
+
+    await runTaskSchedulerTick(before.deps);
+    assert.deepEqual(before.merged, ["12"]);
+
+    const remaining = [
+      pullRequest("13", { humanApprovedAt: "2026-08-20T10:00:00.000Z", needsRebase: true }),
+      pullRequest("14", { humanApprovedAt: "2026-08-20T10:00:00.000Z", targetBranch: "feature-13" }),
+    ];
+    const after = makeHarness({ tasks: [], stateDir: before.stateDir, snapshot: remaining, mainTipSha: "merge-of-12" });
+    simulateForge(after, remaining);
+    assert.deepEqual(after.store.get("task-13")?.releaseCandidate?.releasing, { startedAt: NOW.toISOString() });
+    assert.equal(after.store.get("task-14")?.releaseCandidate?.releasing, null);
+
+    for (let tick = 0; tick < 3; tick++) await runTaskSchedulerTick(after.deps);
+
+    assert.deepEqual(after.merged, ["13"]);
+    assert.deepEqual(after.rebased, []);
+    assert.equal(after.store.get("task-14")?.releaseCandidate?.releasing, null);
+    assert.equal(after.store.get("task-14")?.phase, "waiting_approval");
+    assert.deepEqual(after.retargeted, [{ id: "14", branch: "main" }]);
+  });
+
   it("stacks an approved task on a blocked one below it: retargets, then rebases through the forge", async () => {
     const bottom = candidateTask("12", 0, { approvalCancelledAt: "2026-08-20T12:00:00.000Z" });
     const upper = candidateTask("13", 1, { approval: approvalAt("13") });
@@ -4680,7 +5009,7 @@ describe("scheduler: release-candidate stack", () => {
   it("restacks onto main and waits for CI when something else landed after the parent", async () => {
     const task = candidateTask("13", 0, {
       approval: approvalAt("13"),
-      releaseCandidate: { enteredAt: ENTERED[0], verified: null, landing: { mainSha: "merge-of-12", headSha: "head-13" }, releasing: null },
+      releaseCandidate: { enteredAt: ENTERED[0], state: "pending" as const, verified: null, landing: { mainSha: "merge-of-12", headSha: "head-13" }, releasing: null },
     });
     const harness = makeHarness({
       tasks: [task],
@@ -4699,7 +5028,7 @@ describe("scheduler: release-candidate stack", () => {
   it("drops the landing shortcut when the forge refuses the merge", async () => {
     const task = candidateTask("13", 0, {
       approval: approvalAt("13"),
-      releaseCandidate: { enteredAt: ENTERED[0], verified: null, landing: { mainSha: "main-tip", headSha: "head-13" }, releasing: { startedAt: minutesAgo(1) } },
+      releaseCandidate: { enteredAt: ENTERED[0], state: "pending" as const, verified: null, landing: { mainSha: "main-tip", headSha: "head-13" }, releasing: { startedAt: minutesAgo(1) } },
     });
     const harness = makeHarness({
       tasks: [task],
@@ -4719,10 +5048,10 @@ describe("scheduler: release-candidate stack", () => {
   it("does not hand a landing to a member still sitting on an older head of the one below it", async () => {
     const releasing = { startedAt: minutesAgo(1) };
     const bottom = approvedCandidate("12", 0, {
-      releaseCandidate: { enteredAt: ENTERED[0], verified: null, landing: null, releasing },
+      releaseCandidate: { enteredAt: ENTERED[0], state: "pending" as const, verified: null, landing: null, releasing },
     });
     const upper = approvedCandidate("13", 1, {
-      releaseCandidate: { enteredAt: ENTERED[1], verified: { headSha: "head-13", parentHeadSha: "older-head" }, landing: null, releasing },
+      releaseCandidate: { enteredAt: ENTERED[1], state: "pending" as const, verified: { headSha: "head-13", parentHeadSha: "older-head" }, landing: null, releasing },
     });
     const snapshot = stackedPullRequests(["12", "13"]);
     snapshot[1].needsRebase = true;
@@ -4766,6 +5095,8 @@ describe("scheduler: release-candidate stack", () => {
 
     assert.deepEqual(harness.merged, []);
     assert.equal(upper.phase, "waiting_release");
+    assert.equal(releaseStateOf(upper), "blocked");
+    assert.equal(isPoolTerminal([bottom, upper]), true);
   });
 
   it("sends a restack agent after a task below was removed, naming the branch whose commits must go", async () => {
@@ -4814,11 +5145,11 @@ describe("scheduler: release-candidate stack", () => {
     const restack = { excludeBranches: ["feature-12"], requestedAt: "2026-08-20T09:00:00.000Z" };
     const lower = approvedCandidate("13", 0, {
       restack,
-      releaseCandidate: { enteredAt: ENTERED[0], verified: null, landing: { mainSha: "main-tip", headSha: "head-13" }, releasing },
+      releaseCandidate: { enteredAt: ENTERED[0], state: "pending" as const, verified: null, landing: { mainSha: "main-tip", headSha: "head-13" }, releasing },
     });
     const upper = approvedCandidate("14", 1, {
       restack,
-      releaseCandidate: { enteredAt: ENTERED[1], verified: null, landing: null, releasing },
+      releaseCandidate: { enteredAt: ENTERED[1], state: "pending" as const, verified: null, landing: null, releasing },
     });
     const snapshot = stackedPullRequests(["13", "14"]);
     const harness = makeHarness({ tasks: [lower, upper], snapshot });

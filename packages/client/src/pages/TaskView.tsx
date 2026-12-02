@@ -97,8 +97,8 @@ function ReleaseCandidateSummary({
     <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-teal-800/80 bg-teal-500/10 px-3 py-2">
       <p className="text-sm text-teal-300">
         Release candidate since {formatTimestamp(task.releaseCandidate!.enteredAt)}: stacked with the repository's
-        other approved PRs/MRs. The whole chain merges into the main branch in one go once every member's{" "}
-        {RELEASE_COOLDOWN_MINUTES} minute approval cooldown has passed and the top of the chain is passing.{" "}
+        other approved PRs/MRs. Once every member has settled, the approved and ready members at the front of the
+        chain merge into the main branch in one go after their {RELEASE_COOLDOWN_MINUTES} minute approval cooldown.{" "}
         <span data-testid="release-cooldown">{taskCooldownText(task, new Date())}</span>
         {task.restack && (
           <span className="text-teal-300/80">

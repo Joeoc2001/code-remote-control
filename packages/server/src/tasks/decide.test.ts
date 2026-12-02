@@ -1101,7 +1101,7 @@ describe("decide: a task attached to an existing PR/MR", () => {
 
 describe("decide: release-candidate stack", () => {
   const APPROVED_AT = "2026-08-20T11:00:00.000Z";
-  const candidate = { enteredAt: "2026-08-20T11:00:00.000Z", verified: null, landing: null, releasing: null };
+  const candidate = { enteredAt: "2026-08-20T11:00:00.000Z", state: "pending" as const, verified: null, landing: null, releasing: null };
 
   function stackContext(overrides: Partial<StackContext> = {}): StackContext {
     return {

@@ -14,6 +14,7 @@ import {
 import type {
   ManagedContainer,
   QuickPrompt,
+  ReleaseState,
   RepoReviewRequest,
   RepoSource,
   RepoWorkItem,
@@ -25,7 +26,14 @@ import type {
   TaskSpawn,
   TaskStep,
 } from "../types.js";
-import { currentStageFirstAttemptIndex, releaseCandidateStack, releaseCooldownEndsAt, TASK_STEPS } from "../types.js";
+import {
+  currentStageFirstAttemptIndex,
+  isPoolTerminal,
+  releaseCandidateStack,
+  releaseCooldownEndsAt,
+  releaseSlice,
+  TASK_STEPS,
+} from "../types.js";
 import type { Forge } from "../forge/index.js";
 import type { TaskStore } from "./store.js";
 import { approvalCoversHead, withdrawApproval } from "./approval.js";
@@ -40,8 +48,9 @@ import {
   STANDALONE_STACK,
   type StackContext,
   type TaskDecision,
+  WAITING_FOR_PARENT,
 } from "./decide.js";
-import { enterReleaseCandidates, requireRestack } from "./release-candidates.js";
+import { enterReleaseCandidates, requireRestack, startRelease } from "./release-candidates.js";
 
 export const TASK_TICK_INTERVAL_MS = 30_000;
 export const STALL_POKE_INTERVAL_MS = 30 * 60 * 1000;
@@ -643,6 +652,7 @@ type RepoRef = Pick<Task, "repoSource" | "repoFullName">;
 
 interface RepoPass {
   mergeReady: Map<string, RepoReviewRequest>;
+  releaseStates: Map<string, ReleaseState>;
 }
 
 function blocksRelease(task: Task): boolean {
@@ -670,10 +680,42 @@ function hasCooledDown(task: Task, now: Date): boolean {
 
 function startReleaseIfReady(deps: SchedulerDeps, stack: Task[], pass: RepoPass): void {
   const now = deps.now();
-  const ready = (member: Task) => pass.mergeReady.has(member.id) && canMergeNow(member) && hasCooledDown(member, now);
-  if (!stack.every(ready)) return;
-  for (const member of stack) {
-    member.releaseCandidate!.releasing = { startedAt: now.toISOString() };
+  const slice = releaseSlice(stack);
+  if (slice.length === 0 || !isPoolTerminal(stack)) return;
+  if (!slice.every((member) => pass.mergeReady.has(member.id) && canMergeNow(member) && hasCooledDown(member, now))) return;
+  startRelease(slice, now);
+  for (const member of slice) saveTask(deps, member);
+}
+
+function isHeldByParent(deps: SchedulerDeps, task: Task, pass: RepoPass): boolean {
+  const stack = releaseCandidateStack(deps.store.list(), task);
+  const parent = stack[stack.findIndex((candidate) => candidate.id === task.id) - 1];
+  if (!parent) return false;
+  return !isSchedulable(parent) || pass.releaseStates.get(parent.id) === "blocked";
+}
+
+function evaluatedReleaseState(
+  deps: SchedulerDeps,
+  task: Task,
+  decision: TaskDecision,
+  stack: StackContext,
+  pass: RepoPass,
+): ReleaseState {
+  if (pass.mergeReady.has(task.id)) return "releasable";
+  const reachedApproval = reachedApprovalStage(decision);
+  if (!stack.parentSettled) {
+    const waiting = reachedApproval || decision === WAITING_FOR_PARENT;
+    return waiting && isHeldByParent(deps, task, pass) ? "blocked" : "pending";
+  }
+  const unapproved = decision.kind === "revoke_approval" || decision.kind === "noop";
+  return reachedApproval && unapproved && task.restack === null ? "awaiting_approval" : "pending";
+}
+
+function recordReleaseStates(deps: SchedulerDeps, repo: RepoRef, evaluated: Map<string, ReleaseState>): void {
+  for (const member of releaseCandidateStack(deps.store.list(), repo)) {
+    const state = evaluated.get(member.id) ?? "pending";
+    if (member.releaseCandidate!.state === state) continue;
+    member.releaseCandidate!.state = state;
     saveTask(deps, member);
   }
 }
@@ -1088,6 +1130,7 @@ export async function runTaskSchedulerTick(deps: SchedulerDeps): Promise<void> {
     try {
       snapshot = await forge.listReviewRequests(repoFullName);
     } catch (err) {
+      recordReleaseStates(deps, group[0], new Map());
       for (const task of group) {
         await recordTaskError(deps, task, err);
       }
@@ -1098,7 +1141,7 @@ export async function runTaskSchedulerTick(deps: SchedulerDeps): Promise<void> {
     let defaultBranchPromise: Promise<string> | null = null;
     const defaultBranch = () => (defaultBranchPromise ??= forge.getDefaultBranch(repoFullName));
     const settled = new Map<string, SettledCandidate>();
-    const pass: RepoPass = { mergeReady: new Map() };
+    const pass: RepoPass = { mergeReady: new Map(), releaseStates: new Map() };
     abortBrokenRelease(deps, group[0]);
 
     for (const task of inStackOrder(deps, group)) {
@@ -1122,11 +1165,13 @@ export async function runTaskSchedulerTick(deps: SchedulerDeps): Promise<void> {
         if (reviewRequest && decision.kind === "merge" && stack.parentSettled && (task.restack === null || isReleasing(task))) {
           pass.mergeReady.set(task.id, reviewRequest);
         }
+        pass.releaseStates.set(task.id, evaluatedReleaseState(deps, task, decision, stack, pass));
       } catch (err) {
         await recordTaskError(deps, task, err);
       }
     }
 
+    recordReleaseStates(deps, group[0], pass.releaseStates);
     await advanceRelease(deps, forge, group[0], pass, defaultBranch);
   }
 

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import express from "express";
 import { stubFetch, writeTestConfig, type Route } from "../testing/forge-fetch.js";
 import { makeLinkedTask } from "../testing/fixtures.js";
-import type { Task } from "../types.js";
+import type { ReleaseState, Task } from "../types.js";
 
 process.env.GITHUB_TOKEN = "gh-agent";
 process.env.GITHUB_MERGE_TOKEN = "gh-merge";
@@ -36,6 +36,7 @@ function candidate(id: string, minute: number, overrides: Partial<Task> = {}): T
     reviewRequest: { id, url: `https://github.com/acme/widgets/pull/${id}`, sourceBranch: `feature-${id}` },
     releaseCandidate: {
       enteredAt: `2026-08-20T11:0${minute}:00.000Z`,
+      state: "releasable",
       verified: { headSha: `head-${id}`, parentHeadSha: null },
       landing: { mainSha: "main-tip", headSha: `head-${id}` },
       releasing: null,
@@ -107,6 +108,7 @@ describe("removing tasks from the release-candidate stack", () => {
     assert.deepEqual(taskStore.get("14")!.restack?.excludeBranches, ["feature-13"]);
     assert.deepEqual(taskStore.get("14")!.releaseCandidate, {
       enteredAt: "2026-08-20T11:02:00.000Z",
+      state: "pending",
       verified: null,
       landing: null,
       releasing: null,
@@ -177,4 +179,144 @@ describe("removing tasks from the release-candidate stack", () => {
     assert.equal(taskStore.get("12"), null);
     assert.deepEqual(taskStore.get("13")!.restack?.excludeBranches, ["feature-12"]);
   });
+});
+
+describe("releasing the front slice of the release-candidate pool immediately", () => {
+  let server: Server;
+  let origin: string;
+  const REPO = { repoSource: "github", repoFullName: "acme/widgets" };
+  const JUST_APPROVED = () => ({
+    approvedAt: new Date().toISOString(),
+    headSha: "head",
+    diffHash: null,
+    carriesTo: null,
+    rebasingFrom: null,
+  });
+
+  before(async () => {
+    const app = express();
+    app.use(express.json());
+    app.use(tasksRouter);
+    await new Promise<void>((resolve) => {
+      server = app.listen(0, "127.0.0.1", () => resolve());
+    });
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("server has no port");
+    origin = `http://127.0.0.1:${address.port}`;
+  });
+
+  after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  });
+
+  beforeEach(() => {
+    for (const task of taskStore.list()) taskStore.remove(task.id);
+    globalThis.fetch = async (input) => {
+      throw new Error(`Releasing immediately must not call the forge, but fetched ${String(input)}`);
+    };
+  });
+
+  function member(id: string, minute: number, state: ReleaseState, overrides: Partial<Task> = {}): Task {
+    return makeLinkedTask({
+      id,
+      phase: "waiting_release",
+      reviewRequest: { id, url: `https://github.com/acme/widgets/pull/${id}`, sourceBranch: `feature-${id}` },
+      approval: JUST_APPROVED(),
+      releaseCandidate: { enteredAt: `2026-08-20T11:0${minute}:00.000Z`, state, verified: null, landing: null, releasing: null },
+      ...overrides,
+    });
+  }
+
+  function release(body: unknown = REPO): Promise<Response> {
+    return realFetch(`${origin}/api/release-candidates/release`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  }
+
+  const startedAtOf = (id: string) => taskStore.get(id)!.releaseCandidate?.releasing?.startedAt ?? null;
+
+  it("stamps exactly the slice, ignoring its cooldown and the members still pending above it", async () => {
+    taskStore.save(member("12", 0, "releasable"));
+    taskStore.save(member("13", 1, "releasable"));
+    taskStore.save(member("14", 2, "awaiting_approval", { phase: "waiting_approval", approval: null }));
+    taskStore.save(member("15", 3, "releasable"));
+    taskStore.save(member("16", 4, "pending", { phase: "waiting_ci" }));
+    taskStore.save(member("20", 0, "releasable", { repoFullName: "acme/gadgets" }));
+
+    const before = Date.now();
+    const res = await release();
+
+    assert.equal(res.status, 200);
+    const returned = (await res.json()) as Task[];
+    assert.deepEqual(returned.map((task) => task.id), ["12", "13"]);
+    assert.equal(returned[0].releaseCandidate?.releasing?.startedAt, startedAtOf("12"));
+    assert.ok(Date.parse(startedAtOf("12")!) >= before);
+    assert.equal(startedAtOf("13"), startedAtOf("12"));
+    assert.deepEqual(["14", "15", "16", "20"].map(startedAtOf), [null, null, null, null]);
+    assert.equal(taskStore.get("12")!.phase, "waiting_release");
+  });
+
+  const UNRELEASABLE_BOTTOMS: Array<{ name: string; bottom: () => Task }> = [
+    { name: "awaits approval", bottom: () => member("12", 0, "awaiting_approval", { phase: "waiting_approval", approval: null }) },
+    { name: "lost its approval since the last check", bottom: () => member("12", 0, "releasable", { approval: null }) },
+    { name: "has failed", bottom: () => member("12", 0, "releasable", { phase: "failed" }) },
+    { name: "is paused", bottom: () => member("12", 0, "releasable", { phase: "paused" }) },
+    { name: "is pending", bottom: () => member("12", 0, "pending") },
+    { name: "has an agent running", bottom: () => member("12", 0, "releasable", { phase: "agent_running", activeContainerId: "c0ffee0000000000" }) },
+    { name: "is waiting on CI again", bottom: () => member("12", 0, "releasable", { phase: "waiting_ci" }) },
+    { name: "is blocked", bottom: () => member("12", 0, "blocked") },
+  ];
+
+  for (const { name, bottom } of UNRELEASABLE_BOTTOMS) {
+    it(`refuses when the bottom member ${name}, whatever sits above it`, async () => {
+      taskStore.save(bottom());
+      taskStore.save(member("13", 1, "releasable"));
+
+      const res = await release();
+
+      assert.equal(res.status, 409);
+      assert.deepEqual(await res.json(), { error: "No release candidate is ready to release" });
+      assert.deepEqual(["12", "13"].map(startedAtOf), [null, null]);
+    });
+  }
+
+  it("refuses when the repository has no release candidates", async () => {
+    taskStore.save(member("20", 0, "releasable", { repoFullName: "acme/gadgets" }));
+    const res = await release();
+    assert.equal(res.status, 409);
+    assert.deepEqual(await res.json(), { error: "No release candidate is ready to release" });
+    assert.equal(startedAtOf("20"), null);
+  });
+
+  it("refuses while a release is in progress, without widening it", async () => {
+    const releasing = { startedAt: "2026-08-20T11:30:00.000Z" };
+    const bottom = member("12", 0, "releasable");
+    bottom.releaseCandidate!.releasing = releasing;
+    taskStore.save(bottom);
+    taskStore.save(member("13", 1, "releasable"));
+
+    const res = await release();
+
+    assert.equal(res.status, 409);
+    assert.deepEqual(await res.json(), { error: "A release is already in progress" });
+    assert.equal(startedAtOf("12"), releasing.startedAt);
+    assert.equal(startedAtOf("13"), null);
+  });
+
+  for (const [name, body, error] of [
+    ["a missing repository", {}, "repoFullName is required"],
+    ["an unknown forge", { repoSource: "bitbucket", repoFullName: "acme/widgets" }, "repoSource must be 'github' or 'gitlab'"],
+    ["a malformed repository name", { repoSource: "github", repoFullName: "widgets" }, "GitHub repoFullName must be in owner/repo format"],
+  ] as const) {
+    it(`rejects ${name}`, async () => {
+      taskStore.save(member("12", 0, "releasable"));
+      const res = await release(body);
+      assert.equal(res.status, 400);
+      assert.deepEqual(await res.json(), { error });
+      assert.equal(startedAtOf("12"), null);
+    });
+  }
 });

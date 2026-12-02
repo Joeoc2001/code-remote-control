@@ -103,7 +103,7 @@ function spawn(
   return { kind: "spawn", step, headShaBefore, diffHashBefore };
 }
 
-const WAITING_FOR_PARENT: TaskDecision = { kind: "noop", phase: "waiting_release" };
+export const WAITING_FOR_PARENT: TaskDecision = { kind: "noop", phase: "waiting_release" };
 const HELD_FOR_RELEASE: TaskDecision = { kind: "noop", phase: null };
 
 export function isReleasing(task: Task): boolean {

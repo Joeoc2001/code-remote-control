@@ -48,6 +48,9 @@ export type {
   TaskStep,
   UpdateQuickPromptRequest,
   UpdateTaskRequest,
+  MemberReleaseState,
+  ReleaseNowRequest,
+  ReleaseState,
 } from "@crc/shared";
 
 export {
@@ -57,8 +60,11 @@ export {
   currentStageFirstAttemptIndex,
   environmentConfigSchema,
   gitConfigSchema,
+  isPoolTerminal,
   releaseCandidateStack,
   releaseChainStatus,
+  releaseSlice,
+  releaseStateOf,
   releaseCooldownEndsAt,
   RELEASE_COOLDOWN_MS,
   resolveConfigFile,

@@ -17,6 +17,7 @@ import type {
   InstanceStatus,
   LaunchQuickPromptRequest,
   QuickPrompt,
+  ReleaseNowRequest,
   Task,
   UpdateQuickPromptRequest,
   UpdateTaskRequest,
@@ -266,6 +267,19 @@ export async function updateTask(id: string, patch: UpdateTaskRequest): Promise<
     body: JSON.stringify(patch),
   });
   if (!res.ok) throw new Error("Failed to update task");
+  return res.json();
+}
+
+export async function releaseCandidatesNow(request: ReleaseNowRequest): Promise<Task[]> {
+  const res = await fetch(`${BASE}/release-candidates/release`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || "Failed to start the release");
+  }
   return res.json();
 }
 

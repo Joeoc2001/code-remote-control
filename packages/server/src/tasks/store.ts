@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ClosureNotice, ReleaseCandidate, Task, TaskApproval, TaskAttempt, TaskRestack } from "../types.js";
+import type { ClosureNotice, ReleaseCandidate, ReleaseState, Task, TaskApproval, TaskAttempt, TaskRestack } from "../types.js";
 
 function isMissingFileError(err: unknown): boolean {
   return (err as NodeJS.ErrnoException).code === "ENOENT";
@@ -9,7 +9,8 @@ function isMissingFileError(err: unknown): boolean {
 type StoredAttempt = Omit<TaskAttempt, "pokeCount" | "lastPokedAt" | "resumedAt" | "isMaterial" | "closureNotice"> &
   Partial<Pick<TaskAttempt, "pokeCount" | "lastPokedAt" | "resumedAt" | "isMaterial" | "closureNotice">>;
 
-type StoredReleaseCandidate = Omit<ReleaseCandidate, "releasing"> & Partial<Pick<ReleaseCandidate, "releasing">>;
+type StoredReleaseCandidate = Omit<ReleaseCandidate, "releasing" | "state"> &
+  Partial<Pick<ReleaseCandidate, "releasing" | "state">>;
 
 type StoredTask = Omit<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "releaseCandidate" | "restack" | "attempts"> &
   Partial<Pick<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "restack">> & {
@@ -58,12 +59,15 @@ function isValidApproval(approval: TaskApproval | null): boolean {
   );
 }
 
+const RELEASE_STATES: readonly ReleaseState[] = ["pending", "releasable", "awaiting_approval", "blocked"];
+
 function isValidReleaseCandidate(candidate: ReleaseCandidate | null): boolean {
   if (candidate === null) return true;
   if (typeof candidate !== "object") return false;
   const { verified, landing, releasing } = candidate;
   return (
     typeof candidate.enteredAt === "string" &&
+    RELEASE_STATES.includes(candidate.state) &&
     (releasing === null || (typeof releasing === "object" && typeof releasing.startedAt === "string")) &&
     (verified === null || (typeof verified.headSha === "string" && isNullableString(verified.parentHeadSha))) &&
     (landing === null || (typeof landing.mainSha === "string" && typeof landing.headSha === "string"))
@@ -82,7 +86,7 @@ function isValidRestack(restack: TaskRestack | null): boolean {
 
 function migrateReleaseCandidate(stored: StoredReleaseCandidate | null | undefined): ReleaseCandidate | null {
   if (stored === null || stored === undefined) return null;
-  return { ...stored, releasing: stored.releasing ?? null };
+  return { ...stored, state: stored.state === undefined ? "pending" : stored.state, releasing: stored.releasing ?? null };
 }
 
 function migrateTask(stored: StoredTask, tasksPath: string): Task {

@@ -407,8 +407,13 @@ export interface ReleaseCandidateReleasing {
   startedAt: string;
 }
 
+export type ReleaseState = "pending" | "releasable" | "awaiting_approval" | "blocked";
+
+export type MemberReleaseState = ReleaseState | "failed" | "paused";
+
 export interface ReleaseCandidate {
   enteredAt: string;
+  state: ReleaseState;
   verified: ReleaseCandidateVerification | null;
   landing: ReleaseCandidateLanding | null;
   releasing: ReleaseCandidateReleasing | null;
@@ -542,6 +547,11 @@ export interface UpdateTaskRequest {
   releaseCandidate?: "remove";
 }
 
+export interface ReleaseNowRequest {
+  repoSource: RepoSource;
+  repoFullName: string;
+}
+
 type StackableTask = Pick<Task, "id" | "repoSource" | "repoFullName" | "releaseCandidate" | "createdAt">;
 
 export function releaseCandidateStack<T extends StackableTask>(
@@ -569,22 +579,59 @@ export function releaseCooldownEndsAt(approval: Pick<TaskApproval, "approvedAt">
   return Date.parse(approval.approvedAt) + RELEASE_COOLDOWN_MS;
 }
 
-export type ReleaseChainStatus =
-  | { kind: "releasing" }
-  | { kind: "needs_approval"; taskIds: string[] }
-  | { kind: "cooling_down"; readyAt: string }
-  | { kind: "waiting" };
+type ReleaseMember = Pick<Task, "id" | "phase" | "approval" | "activeContainerId" | "releaseCandidate">;
 
-export function releaseChainStatus(
-  stack: Array<Pick<Task, "id" | "approval" | "releaseCandidate">>,
-  now: Date,
-): ReleaseChainStatus | null {
+const SETTLED_RELEASE_PHASES: readonly TaskPhase[] = ["waiting_approval", "waiting_release", "merging"];
+
+export function releaseStateOf(task: Omit<ReleaseMember, "id">): MemberReleaseState {
+  if (task.releaseCandidate === null) {
+    throw new Error("Only a release candidate has a release state");
+  }
+  if (task.phase === "failed" || task.phase === "paused") return task.phase;
+  if (task.activeContainerId !== null || !SETTLED_RELEASE_PHASES.includes(task.phase)) return "pending";
+  const { state } = task.releaseCandidate;
+  if (state === "releasable" && task.approval === null) return "awaiting_approval";
+  if (state === "awaiting_approval" && task.approval !== null) return "pending";
+  return state;
+}
+
+function isMarkedReleasing(task: Pick<Task, "releaseCandidate">): boolean {
+  return (task.releaseCandidate?.releasing ?? null) !== null;
+}
+
+function leadingWhile<T>(items: T[], matches: (item: T) => boolean): T[] {
+  const end = items.findIndex((item) => !matches(item));
+  return end === -1 ? [...items] : items.slice(0, end);
+}
+
+export function releaseSlice<T extends Omit<ReleaseMember, "id">>(stack: T[]): T[] {
+  if (stack.some(isMarkedReleasing)) return leadingWhile(stack, isMarkedReleasing);
+  return leadingWhile(stack, (task) => releaseStateOf(task) === "releasable");
+}
+
+export function isPoolTerminal(stack: Array<Omit<ReleaseMember, "id">>): boolean {
+  return stack.every((task) => releaseStateOf(task) !== "pending");
+}
+
+export type ReleaseChainStatus =
+  | { kind: "releasing"; sliceSize: number }
+  | { kind: "nothing_releasable" }
+  | { kind: "waiting_for_terminal"; sliceSize: number; taskIds: string[] }
+  | { kind: "cooling_down"; sliceSize: number; readyAt: string }
+  | { kind: "ready"; sliceSize: number };
+
+export function releaseChainStatus(stack: ReleaseMember[], now: Date): ReleaseChainStatus | null {
   if (stack.length === 0) return null;
-  if (stack.some((task) => task.releaseCandidate?.releasing)) return { kind: "releasing" };
-  const unapproved = stack.filter((task) => task.approval === null);
-  if (unapproved.length > 0) return { kind: "needs_approval", taskIds: unapproved.map((task) => task.id) };
-  const readyAt = Math.max(...stack.map((task) => releaseCooldownEndsAt(task.approval!)));
-  return now.getTime() < readyAt ? { kind: "cooling_down", readyAt: new Date(readyAt).toISOString() } : { kind: "waiting" };
+  const slice = releaseSlice(stack);
+  const sliceSize = slice.length;
+  if (stack.some(isMarkedReleasing)) return { kind: "releasing", sliceSize };
+  if (sliceSize === 0) return { kind: "nothing_releasable" };
+  const pending = stack.filter((task) => releaseStateOf(task) === "pending");
+  if (pending.length > 0) return { kind: "waiting_for_terminal", sliceSize, taskIds: pending.map((task) => task.id) };
+  const readyAt = Math.max(...slice.map((task) => releaseCooldownEndsAt(task.approval!)));
+  return now.getTime() < readyAt
+    ? { kind: "cooling_down", sliceSize, readyAt: new Date(readyAt).toISOString() }
+    : { kind: "ready", sliceSize };
 }
 
 export type SSEEvent =
