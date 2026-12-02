@@ -61,7 +61,7 @@ export function taskCooldownText(
       return "It is still being worked on, so it is not part of the next release and holds the automatic release until it settles.";
     case "releasable": {
       const endsAt = releaseCooldownEndsAt(task.approval!);
-      return `It is ready: it releases with every ready task below it. Its own ${RELEASE_COOLDOWN_MINUTES} minute cooldown ${now.getTime() < endsAt ? "ends" : "ended"} at ${formatClockTime(endsAt)}.`;
+      return `It is ready: it releases once every task below it in the chain is ready too. Its own ${RELEASE_COOLDOWN_MINUTES} minute cooldown ${now.getTime() < endsAt ? "ends" : "ended"} at ${formatClockTime(endsAt)}.`;
     }
   }
 }

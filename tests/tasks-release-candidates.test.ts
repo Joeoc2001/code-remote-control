@@ -282,7 +282,7 @@ describe("release chain status", () => {
   test("says in the task view whether a task is part of the next release, and why not", () => {
     assert.match(
       taskCooldownText(member("1"), at(14)),
-      /^It is ready: it releases with every ready task below it\. Its own 15 minute cooldown ends at \d\d:\d\d\.$/,
+      /^It is ready: it releases once every task below it in the chain is ready too\. Its own 15 minute cooldown ends at \d\d:\d\d\.$/,
     );
     assert.match(taskCooldownText(member("1"), at(15)), /Its own 15 minute cooldown ended at \d\d:\d\d\.$/);
     assert.equal(
@@ -664,7 +664,7 @@ describe("tasks page release-candidate stack", () => {
       assert.equal(await check.getAttribute("aria-label"), "Approved");
       assert.equal(
         await page.getByTestId("release-cooldown").textContent(),
-        "It is ready: it releases with every ready task below it. Its own 15 minute cooldown ended at 00:15.",
+        "It is ready: it releases once every task below it in the chain is ready too. Its own 15 minute cooldown ended at 00:15.",
       );
 
       await page.goto(`${harness.origin}/tasks/1`, { waitUntil: "networkidle" });
