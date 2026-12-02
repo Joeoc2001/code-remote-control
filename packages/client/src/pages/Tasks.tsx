@@ -1,15 +1,20 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { Fragment, useState, useEffect, useCallback, useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
 import { releaseChainStatus } from "../types";
 import type { Task } from "../types";
-import { fetchTasks, subscribeToEvents, deleteMergedTasks } from "../api";
+import { fetchTasks, subscribeToEvents, deleteMergedTasks, releaseCandidatesNow } from "../api";
 import Header from "../components/Header";
 import TaskCard from "../components/TaskCard";
 import NewTaskModal from "../components/NewTaskModal";
 import ConfirmDeleteModal from "../components/ConfirmDeleteModal";
 import Footer from "../components/Footer";
 import { arrangeTasks, releasePositions, taskRepos } from "../components/taskOrder";
-import { RELEASE_COOLDOWN_MINUTES, releaseChainText } from "../components/releaseChainText";
+import {
+  RELEASE_COOLDOWN_MINUTES,
+  releaseChainText,
+  releaseNowConfirmation,
+  releaseThresholdText,
+} from "../components/releaseChainText";
 
 const CLOCK_INTERVAL_MS = 60_000;
 
@@ -24,7 +29,9 @@ export default function Tasks() {
   const repos = useMemo(() => taskRepos(tasks), [tasks]);
   const selectedRepoKey = searchParams.get("repo");
   const selectedRepo = repos.find((repo) => repo.key === selectedRepoKey) ?? null;
-  const { releaseCandidates, others } = useMemo(() => arrangeTasks(tasks, selectedRepo), [tasks, selectedRepo]);
+  const { releaseCandidates, sliceSize, others } = useMemo(() => arrangeTasks(tasks, selectedRepo), [tasks, selectedRepo]);
+  const [releasingNow, setReleasingNow] = useState(false);
+  const [releaseError, setReleaseError] = useState<string | null>(null);
   const positions = useMemo(() => releasePositions(tasks), [tasks]);
   const [now, setNow] = useState(() => new Date());
   const chainStatus = releaseChainStatus(releaseCandidates, now);
@@ -92,6 +99,40 @@ export default function Tasks() {
   }, []);
 
   const closeModal = useCallback(() => setShowModal(false), []);
+
+  const releaseNow = async () => {
+    if (selectedRepo === null) return;
+    if (!confirm(releaseNowConfirmation(sliceSize, releaseCandidates.length))) return;
+    setReleasingNow(true);
+    setReleaseError(null);
+    try {
+      const released = await releaseCandidatesNow({
+        repoSource: selectedRepo.repoSource,
+        repoFullName: selectedRepo.repoFullName,
+      });
+      released.forEach(upsertTask);
+    } catch (err) {
+      console.error("Failed to start the release:", err);
+      setReleaseError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReleasingNow(false);
+    }
+  };
+
+  const releaseInProgress = chainStatus?.kind === "releasing";
+  const threshold = (
+    <li
+      key="release-threshold"
+      data-testid="release-threshold"
+      data-slice-size={sliceSize}
+      role="separator"
+      className="flex items-center gap-3 text-xs font-semibold uppercase tracking-wide text-teal-300"
+    >
+      <span className="h-px flex-1 bg-teal-500/70" />
+      <span>{releaseThresholdText(sliceSize, releaseCandidates.length, releaseInProgress)}</span>
+      <span className="h-px flex-1 bg-teal-500/70" />
+    </li>
+  );
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
@@ -179,9 +220,11 @@ export default function Tasks() {
                     Release candidates
                   </h2>
                   <p className="mt-1 text-sm text-slate-400">
-                    Stacked in release order: each PR/MR builds on the one before it. The chain is held until every
-                    member's {RELEASE_COOLDOWN_MINUTES} minute approval cooldown has passed and the top of the chain is
-                    passing, then it merges into the main branch in one go, from the top of this list down.
+                    Stacked in release order: each PR/MR builds on the one before it. Once every member has settled
+                    (ready, awaiting approval, failed, paused or blocked behind one of those), the approved and ready
+                    members at the front of the chain merge into the main branch in one go after their{" "}
+                    {RELEASE_COOLDOWN_MINUTES} minute approval cooldown, from the top of this list down to the line.
+                    Everything below the line stays in the pool for a later release.
                   </p>
                   {chainStatus === null ? (
                     <p data-testid="release-candidates-empty" className="mt-4 text-sm text-slate-500">
@@ -189,32 +232,63 @@ export default function Tasks() {
                     </p>
                   ) : (
                     <>
-                      <p
-                        data-testid="release-chain-status"
-                        data-status={chainStatus.kind}
-                        className="mt-3 inline-flex rounded-lg border border-teal-800/80 bg-teal-500/10 px-3 py-1.5 text-sm text-teal-300"
-                      >
-                        {releaseChainText(chainStatus, positions)}
-                      </p>
+                      <div className="mt-3 flex flex-wrap items-center gap-3">
+                        <p
+                          data-testid="release-chain-status"
+                          data-status={chainStatus.kind}
+                          className="inline-flex rounded-lg border border-teal-800/80 bg-teal-500/10 px-3 py-1.5 text-sm text-teal-300"
+                        >
+                          {releaseChainText(chainStatus, positions)}
+                        </p>
+                        <button
+                          data-testid="release-now"
+                          onClick={releaseNow}
+                          disabled={releasingNow || releaseInProgress || sliceSize === 0}
+                          title="Merge the release candidates above the line now, without waiting for the cooldown or for the other tasks to settle"
+                          className="px-3 py-1.5 bg-teal-700 hover:bg-teal-600 text-teal-50 rounded-lg text-sm font-semibold transition-colors border border-teal-600 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          Release immediately
+                        </button>
+                        {releaseError && (
+                          <p data-testid="release-now-error" className="text-sm text-rose-300">
+                            {releaseError}
+                          </p>
+                        )}
+                      </div>
                       <ol data-testid="release-candidate-stack" className="mt-4 flex flex-col gap-3">
-                        {releaseCandidates.map((task, index) => (
-                          <li key={task.id} className="flex items-stretch gap-3">
-                            <div className="flex w-8 shrink-0 flex-col items-center">
-                              <span className="flex h-8 w-8 items-center justify-center rounded-full border border-teal-800/80 bg-teal-500/10 text-sm font-semibold text-teal-300">
-                                {index + 1}
-                              </span>
-                              {index < releaseCandidates.length - 1 && <span className="mt-1 w-px flex-1 bg-teal-800/60" />}
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <TaskCard
-                                task={task}
-                                releasePosition={index + 1}
-                                onChanged={upsertTask}
-                                onRemoved={removeTask}
-                              />
-                            </div>
-                          </li>
-                        ))}
+                        {releaseCandidates.map((task, index) => {
+                          const inSlice = index < sliceSize;
+                          return (
+                            <Fragment key={task.id}>
+                              {index === sliceSize && threshold}
+                              <li data-in-slice={inSlice} className="flex items-stretch gap-3">
+                                <div className="flex w-8 shrink-0 flex-col items-center">
+                                  <span
+                                    className={`flex h-8 w-8 items-center justify-center rounded-full border text-sm font-semibold ${
+                                      inSlice
+                                        ? "border-teal-800/80 bg-teal-500/10 text-teal-300"
+                                        : "border-slate-700/80 bg-slate-800/60 text-slate-400"
+                                    }`}
+                                  >
+                                    {index + 1}
+                                  </span>
+                                  {index < releaseCandidates.length - 1 && (
+                                    <span className={`mt-1 w-px flex-1 ${index < sliceSize - 1 ? "bg-teal-800/60" : "bg-slate-700/60"}`} />
+                                  )}
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                  <TaskCard
+                                    task={task}
+                                    releasePosition={index + 1}
+                                    onChanged={upsertTask}
+                                    onRemoved={removeTask}
+                                  />
+                                </div>
+                              </li>
+                            </Fragment>
+                          );
+                        })}
+                        {sliceSize === releaseCandidates.length && threshold}
                       </ol>
                     </>
                   )}

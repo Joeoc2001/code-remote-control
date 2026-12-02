@@ -11,7 +11,7 @@ function sourceBranch(task: Task): string {
 export function enterReleaseCandidates(task: Task, now: Date): void {
   if (task.releaseCandidate !== null) return;
   sourceBranch(task);
-  task.releaseCandidate = { enteredAt: now.toISOString(), verified: null, landing: null, releasing: null };
+  task.releaseCandidate = { enteredAt: now.toISOString(), state: "pending", verified: null, landing: null, releasing: null };
 }
 
 export function requireRestack(task: Task, excludeBranches: string[], now: Date): void {
@@ -36,6 +36,7 @@ export function leaveReleaseCandidates(allTasks: Task[], task: Task, now: Date):
 
   for (const dependant of above) {
     requireRestack(dependant, [sourceBranch(task)], now);
+    dependant.releaseCandidate!.state = "pending";
     dependant.releaseCandidate!.verified = null;
     dependant.releaseCandidate!.landing = null;
     dependant.releaseCandidate!.releasing = null;
@@ -43,4 +44,16 @@ export function leaveReleaseCandidates(allTasks: Task[], task: Task, now: Date):
   task.releaseCandidate = null;
   requireRestack(task, below.map(sourceBranch), now);
   return above;
+}
+
+export function startRelease(slice: Task[], now: Date): void {
+  if (slice.length === 0) {
+    throw new Error("Cannot start a release of no release candidates");
+  }
+  for (const member of slice) {
+    if (member.releaseCandidate === null) {
+      throw new Error(`Task ${member.id} is not a release candidate`);
+    }
+    member.releaseCandidate.releasing = { startedAt: now.toISOString() };
+  }
 }

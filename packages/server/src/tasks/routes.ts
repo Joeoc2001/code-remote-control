@@ -11,10 +11,12 @@ import type {
   RepoReviewRequest,
   RepoSource,
   RepoWorkItem,
+  ReleaseNowRequest,
   Task,
   TaskStep,
   UpdateTaskRequest,
 } from "../types.js";
+import { releaseCandidateStack, releaseSlice } from "../types.js";
 import { parseRepo } from "../validation.js";
 import { withdrawApproval } from "./approval.js";
 import { unusableBodyReason } from "./decide.js";
@@ -25,7 +27,7 @@ import {
   parseConfigByStep,
   resolveConfigByStep,
 } from "./new-task.js";
-import { leaveReleaseCandidates } from "./release-candidates.js";
+import { leaveReleaseCandidates, startRelease } from "./release-candidates.js";
 import { resumeTask, type ResumeDeps } from "./resume.js";
 import { broadcastTaskRemoved, broadcastTaskUpdated, taskStore } from "./runtime.js";
 
@@ -441,6 +443,31 @@ tasksRouter.patch("/api/tasks/:id", async (req, res) => {
     console.error("Error updating task:", err);
     res.status(500).json({ error: "Failed to update task" });
   }
+});
+
+tasksRouter.post("/api/release-candidates/release", (req, res) => {
+  const { repoSource, repoFullName } = (req.body ?? {}) as Partial<ReleaseNowRequest>;
+  const repo = parseRepo(repoSource, repoFullName);
+  if ("error" in repo) {
+    res.status(400).json({ error: repo.error });
+    return;
+  }
+
+  const stack = releaseCandidateStack(taskStore.list(), repo);
+  if (stack.some((task) => task.releaseCandidate!.releasing !== null)) {
+    res.status(409).json({ error: "A release is already in progress" });
+    return;
+  }
+
+  const slice = releaseSlice(stack);
+  if (slice.length === 0) {
+    res.status(409).json({ error: "No release candidate is ready to release" });
+    return;
+  }
+
+  startRelease(slice, new Date());
+  slice.forEach(saveAndBroadcast);
+  res.json(slice);
 });
 
 tasksRouter.delete("/api/tasks", async (req, res) => {

@@ -1,4 +1,4 @@
-import { releaseCandidateStack } from "../types";
+import { releaseCandidateStack, releaseSlice } from "../types";
 import type { Task, TaskPhase } from "../types";
 
 const PHASE_PRIORITY: Partial<Record<TaskPhase, number>> = {
@@ -44,16 +44,19 @@ export function releasePositions(tasks: Task[]): Map<string, number> {
 
 export interface ArrangedTasks {
   releaseCandidates: Task[];
+  sliceSize: number;
   others: Task[];
 }
 
 export function arrangeTasks(tasks: Task[], repo: TaskRepo | null): ArrangedTasks {
   if (repo === null) {
-    return { releaseCandidates: [], others: sortTasks(tasks) };
+    return { releaseCandidates: [], sliceSize: 0, others: sortTasks(tasks) };
   }
   const inRepo = tasks.filter((task) => taskRepoKey(task) === repo.key);
+  const releaseCandidates = releaseCandidateStack(inRepo, repo);
   return {
-    releaseCandidates: releaseCandidateStack(inRepo, repo),
+    releaseCandidates,
+    sliceSize: releaseSlice(releaseCandidates).length,
     others: sortTasks(inRepo.filter((task) => task.releaseCandidate === null)),
   };
 }

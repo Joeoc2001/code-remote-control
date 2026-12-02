@@ -386,32 +386,59 @@ forge rather than as independent PRs/MRs:
 
 Merging each approval on its own moves the main branch once per feature, and
 every move makes every other task in the repository rebase and re-run CI. So
-the chain is held and released as one batch:
+the chain is held and its approved front is released as one batch:
 
+- Every tick each member of the chain is given a release state:
+  - **releasable**: approved at its current head, green, up to date with the
+    task below it, reviewed and comment-free;
+  - **awaiting approval**: it has reached the approval stage but has no
+    standing approval;
+  - **failed** or **paused**: the task's own phase;
+  - **blocked**: it is waiting on a task below it that is failed, paused or
+    itself blocked, so it cannot move until a human retries, resumes or
+    removes that task;
+  - **pending**: anything else — an agent running or spawning, waiting on CI,
+    being rebased or retargeted, or waiting on a task below that is itself
+    still moving.
+
+  Every state but pending is *terminal*: the member will not change without a
+  human.
+- The **to-be-released slice** is the longest run of releasable members
+  counted from the bottom of the chain. It stops at the first member that is
+  not releasable, so nothing unapproved, failed or still moving is ever merged
+  underneath an approved feature, and a member above that point is never
+  released early however ready it is on its own.
 - Each task has a **15 minute cooldown** from the moment CRC recorded its
   approval. The time is kept when the approval follows the PR/MR to a new head
   (a non-material change, a forge rebase, a restack); only a fresh approval
   after a cancellation restarts it.
-- The chain is released only when, in the same tick, *every* member is past
-  its cooldown and is approved at its current head, green, up to date with
-  the task below it, reviewed and comment-free. The top member satisfying
-  that is what "the top of the chain is passing" means, since each member
-  only follows a settled parent. One member that is waiting on CI, running an
-  agent, awaiting re-approval, failed or paused holds the whole chain, and an
-  approval less than 15 minutes old holds the earlier ones with it. **Remove
-  from release** takes the member that is in the way out.
-- Then the whole chain is released in one go. Only the bottom task ever
+- The slice is released automatically when, in the same tick, it is not
+  empty, *every* member of the chain is in a terminal state, and every member
+  of the slice is past its cooldown. A member anywhere in the chain that is
+  still pending holds the release, so the batch is as large as it can be; a
+  member that is awaiting approval, failed, paused or blocked does not hold
+  it, it only marks where the slice ends. The cooldown of a member outside
+  the slice is not waited for.
+- **Release immediately** on the Tasks page releases the current slice
+  straight away, without waiting for the cooldown or for the pending members
+  to settle. It never widens the slice, and it is refused when the slice is
+  empty or a release is already in progress.
+- Then the slice is released in one go. Only the bottom task ever
   merges, and only into the main branch: CRC never merges a task into its
   parent's branch. After each merge the next task is retargeted to the main
   branch and, if it was green on top of exactly the head that just merged and
   the main branch's tip is still the commit that merge produced, it merges
-  too without rebasing or waiting for CI again, and so on up the chain within
+  too without rebasing or waiting for CI again, and so on up the slice within
   the same tick. Forges recompute mergeability asynchronously after a
   retarget, so when one has not finished the release simply continues on the
   following ticks.
+- The members above the slice stay in the chain. Once the slice has landed
+  the new bottom is retargeted to the main branch and they form the next
+  batch. A failed or paused member left at the bottom is not touched until it
+  is retried, resumed or removed, and the members above it stay blocked.
 - A release in progress is stored on its members, so it survives a server
-  restart. Its members have already passed the cooldown and whole-chain gates
-  and are not held by them again. If anything else landed on the main branch
+  restart. Its members have already passed the cooldown and terminal-state
+  gates and are not held by them again. If anything else landed on the main branch
   in between, or the forge refuses a merge, the member is brought up to date
   with the main branch and waits for CI once before merging.
 - While a release is in progress, **no other task in the repository is
@@ -422,7 +449,8 @@ the chain is held and released as one batch:
   batch.
 - A release is abandoned if one of its remaining members fails, is paused or
   loses its approval. The remaining members go back to being an ordinary held
-  chain and the other tasks are free to rebase again.
+  chain, the other tasks are free to rebase again, and the usual rule then
+  decides the next slice: the members below the one that dropped out.
 
 **Remove from release** on a task card or the task view takes a task out of
 the stack: its approval is withdrawn, its PR/MR is retargeted to the main
@@ -436,9 +464,13 @@ GitLab's server-side rebase cannot drop the parent's un-squashed commits.
 
 The Tasks page has a repository filter (kept in the URL as `?repo=`). With a
 repository selected the page is split in two: **Release candidates** on top
-(the chain, bottom task first, with a line saying what it is waiting for:
-which member needs approval again, the time the cooldown ends, that the top
-has yet to pass, or that it is releasing) and **Other tasks** below. In every
+(the chain, bottom task first) and **Other tasks** below. A dividing line in
+the chain marks the threshold: the members above it are the to-be-released
+slice, the members below it are held. When nothing is releasable the line
+sits above the first task. A status line says what the slice is waiting for
+(which members have yet to settle, the time its cooldown ends, that nothing
+is releasable, or that it is releasing), next to the **Release immediately**
+button. A member that is blocked or not yet settled says so on its card. In every
 view a task in the chain carries a small checkmark next to its title: solid
 green while its approval stands, outlined amber once a material change means
 it needs approving again.

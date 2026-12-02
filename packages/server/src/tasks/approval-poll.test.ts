@@ -64,7 +64,7 @@ function makeHarness(options: HarnessOptions) {
 }
 
 const RECORDED = { approvedAt: NOW.toISOString(), headSha: "abc123", diffHash: "diff-of-12", carriesTo: null, rebasingFrom: null };
-const ENTERED = { enteredAt: NOW.toISOString(), verified: null, landing: null, releasing: null };
+const ENTERED = { enteredAt: NOW.toISOString(), state: "pending" as const, verified: null, landing: null, releasing: null };
 
 describe("approval poll", () => {
   it("runs on its own 30 second interval", () => {

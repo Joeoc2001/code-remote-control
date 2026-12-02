@@ -1,8 +1,21 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { RELEASE_COOLDOWN_MS, releaseChainStatus, type Task } from "@crc/shared";
+import {
+  isPoolTerminal,
+  RELEASE_COOLDOWN_MS,
+  releaseChainStatus,
+  releaseSlice,
+  releaseStateOf,
+  type ReleaseState,
+  type Task,
+} from "@crc/shared";
 import { arrangeTasks, releasePositions, taskRepos } from "../packages/client/src/components/taskOrder.js";
-import { releaseChainText, taskCooldownText } from "../packages/client/src/components/releaseChainText.js";
+import {
+  releaseChainText,
+  releaseNowConfirmation,
+  releaseThresholdText,
+  taskCooldownText,
+} from "../packages/client/src/components/releaseChainText.js";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
 import { makeTask } from "./helpers/task-fixture.js";
 
@@ -17,15 +30,21 @@ function candidate(id: string, enteredAt: string, overrides: Partial<Task> = {})
     ...makeTask(id, "waiting_release", "2026-01-01T00:00:00.000Z"),
     reviewRequest: { id, url: `https://example.test/pull/${id}`, sourceBranch: `feature-${id}` },
     approval: approvalAt(LONG_AGO),
-    releaseCandidate: { enteredAt, verified: null, landing: null, releasing: null },
+    releaseCandidate: { enteredAt, state: "releasable", verified: null, landing: null, releasing: null },
     ...overrides,
   };
 }
 
+function inState(task: Task, state: ReleaseState, overrides: Partial<Task> = {}): Task {
+  return { ...task, ...overrides, releaseCandidate: { ...task.releaseCandidate!, state } };
+}
+
+const AWAITING: Partial<Task> = { phase: "waiting_approval", approval: null };
+
 const TASKS: Task[] = [
   candidate("3", "2026-02-03T00:00:00.000Z"),
   makeTask("4", "agent_running", "2026-01-04T00:00:00.000Z"),
-  candidate("1", "2026-02-01T00:00:00.000Z", { phase: "waiting_approval", approval: null }),
+  inState(candidate("1", "2026-02-01T00:00:00.000Z", AWAITING), "awaiting_approval"),
   makeTask("5", "failed", "2026-01-05T00:00:00.000Z"),
   candidate("2", "2026-02-02T00:00:00.000Z"),
   { ...makeTask("6", "waiting_ci", "2026-01-06T00:00:00.000Z"), repoFullName: "example/other" },
@@ -65,11 +84,101 @@ describe("arranging tasks around the release-candidate stack", () => {
   });
 });
 
+describe("release states", () => {
+  const base = candidate("1", "2026-02-01T00:00:00.000Z");
+
+  test("only a release candidate has one", () => {
+    assert.throws(() => releaseStateOf(makeTask("4", "waiting_ci", LONG_AGO)), /Only a release candidate has a release state/);
+  });
+
+  test("reads failed and paused from the phase, whatever was stored", () => {
+    assert.equal(releaseStateOf({ ...base, phase: "failed" }), "failed");
+    assert.equal(releaseStateOf({ ...base, phase: "failed", activeContainerId: "held" }), "failed");
+    assert.equal(releaseStateOf({ ...base, phase: "paused" }), "paused");
+  });
+
+  test("is pending while an agent container is active or the phase shows the task is moving", () => {
+    assert.equal(releaseStateOf({ ...base, activeContainerId: "c0ffee" }), "pending");
+    for (const phase of ["spawning", "agent_running", "waiting_ci", "checking_closure"] as const) {
+      assert.equal(releaseStateOf({ ...base, phase }), "pending", phase);
+    }
+  });
+
+  test("keeps the stored state of a task at rest", () => {
+    assert.equal(releaseStateOf(base), "releasable");
+    assert.equal(releaseStateOf({ ...base, phase: "merging" }), "releasable");
+    assert.equal(releaseStateOf(inState(base, "blocked")), "blocked");
+    assert.equal(releaseStateOf(inState(base, "pending")), "pending");
+    assert.equal(releaseStateOf(inState(base, "awaiting_approval", AWAITING)), "awaiting_approval");
+  });
+
+  test("downgrades a releasable task whose approval was revoked since the last check", () => {
+    assert.equal(releaseStateOf({ ...base, approval: null }), "awaiting_approval");
+  });
+
+  test("is pending once an approval arrives for a task recorded as awaiting one", () => {
+    assert.equal(releaseStateOf(inState(base, "awaiting_approval", { phase: "waiting_approval" })), "pending");
+  });
+});
+
+describe("to-be-released slice", () => {
+  const member = (id: string, state: ReleaseState = "releasable", overrides: Partial<Task> = {}) =>
+    inState(candidate(id, `2026-02-0${id}T00:00:00.000Z`), state, overrides);
+  const sliceIds = (stack: Task[]) => ids(releaseSlice(stack));
+
+  test("is the longest releasable run from the bottom of the stack", () => {
+    assert.deepEqual(sliceIds([]), []);
+    assert.deepEqual(sliceIds([member("1"), member("2"), member("3")]), ["1", "2", "3"]);
+    assert.deepEqual(sliceIds([member("1"), member("2"), member("3", "awaiting_approval", AWAITING)]), ["1", "2"]);
+  });
+
+  test("stops at the first member that is not releasable, however ready the ones above it are", () => {
+    for (const second of [
+      member("2", "awaiting_approval", AWAITING),
+      member("2", "blocked"),
+      member("2", "pending"),
+      member("2", "releasable", { phase: "failed" }),
+      member("2", "releasable", { phase: "paused" }),
+      member("2", "releasable", { activeContainerId: "c0ffee", phase: "agent_running" }),
+    ]) {
+      assert.deepEqual(sliceIds([member("1"), second, member("3")]), ["1"], releaseStateOf(second));
+      assert.deepEqual(sliceIds([second, member("3")]), [], releaseStateOf(second));
+    }
+  });
+
+  test("is the releasing members while a release is in progress, and never widens to others", () => {
+    const releasing = (id: string, state: ReleaseState) => {
+      const task = member(id, state);
+      return { ...task, releaseCandidate: { ...task.releaseCandidate!, releasing: { startedAt: LONG_AGO } } };
+    };
+    assert.deepEqual(sliceIds([releasing("1", "pending"), releasing("2", "releasable"), member("3")]), ["1", "2"]);
+    assert.deepEqual(sliceIds([member("1"), releasing("2", "releasable")]), []);
+  });
+
+  test("the pool is terminal when no member is pending", () => {
+    assert.equal(isPoolTerminal([]), true);
+    assert.equal(
+      isPoolTerminal([
+        member("1"),
+        member("2", "awaiting_approval", AWAITING),
+        member("3", "blocked"),
+        member("4", "pending", { phase: "failed" }),
+        member("5", "pending", { phase: "paused" }),
+      ]),
+      true,
+    );
+    assert.equal(isPoolTerminal([member("1"), member("2", "pending")]), false);
+    assert.equal(isPoolTerminal([member("1"), member("2", "releasable", { phase: "waiting_ci" })]), false);
+    assert.equal(isPoolTerminal([member("1"), member("2", "releasable", { activeContainerId: "c0ffee" })]), false);
+  });
+});
+
 describe("release chain status", () => {
   const approvedAt = "2026-03-01T12:00:00.000Z";
   const at = (minutes: number, ms = 0) => new Date(Date.parse(approvedAt) + minutes * 60_000 + ms);
   const member = (id: string, overrides: Partial<Task> = {}) =>
     candidate(id, `2026-02-0${id}T00:00:00.000Z`, { approval: approvalAt(approvedAt), ...overrides });
+  const awaiting = (id: string) => inState(member(id, AWAITING), "awaiting_approval");
   const positions = new Map([["1", 1], ["2", 2], ["3", 3]]);
 
   test("uses a 15 minute cooldown", () => {
@@ -80,54 +189,124 @@ describe("release chain status", () => {
     assert.equal(releaseChainStatus([], at(0)), null);
   });
 
-  test("cools down until 15 minutes after the latest approval in the chain", () => {
+  test("cools down until 15 minutes after the latest approval in the slice", () => {
     const later = "2026-03-01T12:10:00.000Z";
     const stack = [member("1"), member("2", { approval: approvalAt(later) }), member("3")];
-    const expected = { kind: "cooling_down", readyAt: "2026-03-01T12:25:00.000Z" };
+    const expected = { kind: "cooling_down", sliceSize: 3, readyAt: "2026-03-01T12:25:00.000Z" };
     assert.deepEqual(releaseChainStatus(stack, at(0)), expected);
     assert.deepEqual(releaseChainStatus(stack, at(16)), expected);
     assert.deepEqual(releaseChainStatus(stack, at(25, -1)), expected);
-    assert.deepEqual(releaseChainStatus(stack, at(25)), { kind: "waiting" });
+    assert.deepEqual(releaseChainStatus(stack, at(25)), { kind: "ready", sliceSize: 3 });
   });
 
-  test("names the members that need approval again, ahead of any cooldown", () => {
-    const stack = [member("1"), member("2", { approval: null }), member("3", { approval: null })];
-    assert.deepEqual(releaseChainStatus(stack, at(0)), { kind: "needs_approval", taskIds: ["2", "3"] });
-    assert.deepEqual(releaseChainStatus(stack, at(60)), { kind: "needs_approval", taskIds: ["2", "3"] });
+  test("ignores the cooldown of a member outside the slice", () => {
+    const later = "2026-03-01T12:10:00.000Z";
+    const stack = [member("1"), awaiting("2"), member("3", { approval: approvalAt(later) })];
+    assert.deepEqual(releaseChainStatus(stack, at(14)), { kind: "cooling_down", sliceSize: 1, readyAt: "2026-03-01T12:15:00.000Z" });
+    assert.deepEqual(releaseChainStatus(stack, at(15)), { kind: "ready", sliceSize: 1 });
+  });
+
+  test("says nothing is releasable when the bottom member is not, ahead of anything else", () => {
+    const stack = [awaiting("1"), member("2"), inState(member("3"), "pending")];
+    assert.deepEqual(releaseChainStatus(stack, at(0)), { kind: "nothing_releasable" });
+    assert.deepEqual(releaseChainStatus(stack, at(60)), { kind: "nothing_releasable" });
+  });
+
+  test("names the pending members holding the slice, ahead of its cooldown", () => {
+    const stack = [member("1"), inState(member("2"), "pending"), member("3", { phase: "waiting_ci" })];
+    const expected = { kind: "waiting_for_terminal", sliceSize: 1, taskIds: ["2", "3"] };
+    assert.deepEqual(releaseChainStatus(stack, at(0)), expected);
+    assert.deepEqual(releaseChainStatus(stack, at(60)), expected);
+  });
+
+  test("is not held by members that are awaiting approval, failed, paused or blocked", () => {
+    const stack = [
+      member("1"),
+      awaiting("2"),
+      member("3", { phase: "failed" }),
+      member("4", { phase: "paused" }),
+      inState(member("5"), "blocked"),
+    ];
+    assert.deepEqual(releaseChainStatus(stack, at(15)), { kind: "ready", sliceSize: 1 });
   });
 
   test("reports a release in progress whatever else is true of the chain", () => {
-    const releasing = { enteredAt: "2026-02-01T00:00:00.000Z", verified: null, landing: null, releasing: { startedAt: approvedAt } };
-    const stack = [member("1", { releaseCandidate: releasing }), member("2", { approval: null })];
-    assert.deepEqual(releaseChainStatus(stack, at(0)), { kind: "releasing" });
+    const releasing = { enteredAt: "2026-02-01T00:00:00.000Z", state: "pending" as const, verified: null, landing: null, releasing: { startedAt: approvedAt } };
+    const stack = [member("1", { releaseCandidate: releasing }), awaiting("2")];
+    assert.deepEqual(releaseChainStatus(stack, at(0)), { kind: "releasing", sliceSize: 1 });
   });
 
   test("words each status for the repository view", () => {
-    assert.equal(releaseChainText({ kind: "releasing" }, positions), "Releasing…");
-    assert.equal(releaseChainText({ kind: "waiting" }, positions), "Held until the top of the chain passes");
+    assert.equal(releaseChainText({ kind: "releasing", sliceSize: 2 }, positions), "Releasing…");
+    assert.equal(releaseChainText({ kind: "nothing_releasable" }, positions), "Nothing to release: #1 is not approved and ready");
+    assert.equal(releaseChainText({ kind: "ready", sliceSize: 1 }, positions), "#1 releases on the next check");
+    assert.equal(releaseChainText({ kind: "ready", sliceSize: 3 }, positions), "#1–#3 release together on the next check");
     assert.equal(
-      releaseChainText({ kind: "needs_approval", taskIds: ["2"] }, positions),
-      "Held: #2 needs approval again",
+      releaseChainText({ kind: "waiting_for_terminal", sliceSize: 1, taskIds: ["2"] }, positions),
+      "#1 held: waiting for #2 to settle",
     );
     assert.equal(
-      releaseChainText({ kind: "needs_approval", taskIds: ["1", "2", "3"] }, positions),
-      "Held: #1, #2 and #3 need approval again",
+      releaseChainText({ kind: "waiting_for_terminal", sliceSize: 2, taskIds: ["1", "2", "3"] }, positions),
+      "#1–#2 held: waiting for #1, #2 and #3 to settle",
     );
     assert.match(
-      releaseChainText({ kind: "cooling_down", readyAt: "2026-03-01T12:25:00.000Z" }, positions),
-      /^Releases together at \d\d:\d\d \(15 minute cooldown after the latest approval\)$/,
+      releaseChainText({ kind: "cooling_down", sliceSize: 2, readyAt: "2026-03-01T12:25:00.000Z" }, positions),
+      /^#1–#2 release together at \d\d:\d\d \(15 minute cooldown after the latest approval\)$/,
+    );
+    assert.match(
+      releaseChainText({ kind: "cooling_down", sliceSize: 1, readyAt: "2026-03-01T12:25:00.000Z" }, positions),
+      /^#1 releases at \d\d:\d\d \(15 minute cooldown after the latest approval\)$/,
     );
   });
 
-  test("words a single task's own cooldown for the task view", () => {
-    assert.match(taskCooldownText(member("1"), at(14)), /^Its own 15 minute cooldown ends at \d\d:\d\d\.$/);
-    assert.match(taskCooldownText(member("1"), at(15)), /^Its own 15 minute cooldown ended at \d\d:\d\d\.$/);
+  test("labels the threshold line with the slice above it", () => {
+    assert.equal(releaseThresholdText(0, 3, false), "Nothing is releasable yet: a release starts from #1");
+    assert.equal(releaseThresholdText(1, 3, false), "Released together: #1 above this line · held below");
+    assert.equal(releaseThresholdText(2, 3, false), "Released together: #1–#2 above this line · held below");
+    assert.equal(releaseThresholdText(3, 3, false), "Released together: #1–#3 above this line");
+    assert.equal(releaseThresholdText(2, 3, true), "Releasing now: #1–#2 above this line · held below");
+  });
+
+  test("names how many tasks an immediate release merges and how many it leaves", () => {
     assert.equal(
-      taskCooldownText(member("1", { approval: null }), at(0)),
-      "It needs approval again before its chain can release.",
+      releaseNowConfirmation(1, 1),
+      "Merge release candidate #1 into the main branch now, without waiting for the cooldown or for the other tasks to settle?",
     );
-    const releasing = { enteredAt: "2026-02-01T00:00:00.000Z", verified: null, landing: null, releasing: { startedAt: approvedAt } };
-    assert.equal(taskCooldownText(member("1", { releaseCandidate: releasing }), at(0)), "Its chain is releasing now.");
+    assert.equal(
+      releaseNowConfirmation(2, 3),
+      "Merge release candidates #1–#2 into the main branch now, without waiting for the cooldown or for the other tasks to settle? The task below the line stays in the pool.",
+    );
+    assert.match(releaseNowConfirmation(1, 4), /^Merge release candidate #1 into .* The 3 tasks below the line stay in the pool\.$/);
+  });
+
+  test("says in the task view whether a task is part of the next release, and why not", () => {
+    assert.match(
+      taskCooldownText(member("1"), at(14)),
+      /^It is ready: it releases with every ready task below it\. Its own 15 minute cooldown ends at \d\d:\d\d\.$/,
+    );
+    assert.match(taskCooldownText(member("1"), at(15)), /Its own 15 minute cooldown ended at \d\d:\d\d\.$/);
+    assert.equal(
+      taskCooldownText(awaiting("1"), at(0)),
+      "It needs approval again, so it and everything stacked on it stay out of the next release.",
+    );
+    assert.equal(
+      taskCooldownText(member("1", { phase: "failed" }), at(0)),
+      "It has failed, so it and everything stacked on it stay out of the next release until it is retried or removed.",
+    );
+    assert.equal(
+      taskCooldownText(member("1", { phase: "paused" }), at(0)),
+      "It is paused, so it and everything stacked on it stay out of the next release until it is resumed or removed.",
+    );
+    assert.equal(
+      taskCooldownText(inState(member("1"), "blocked"), at(0)),
+      "It is blocked behind a failed or paused task earlier in the chain, so it is not part of the next release.",
+    );
+    assert.equal(
+      taskCooldownText(member("1", { phase: "waiting_ci" }), at(0)),
+      "It is still being worked on, so it is not part of the next release and holds the automatic release until it settles.",
+    );
+    const releasing = { enteredAt: "2026-02-01T00:00:00.000Z", state: "pending" as const, verified: null, landing: null, releasing: { startedAt: approvedAt } };
+    assert.equal(taskCooldownText(member("1", { releaseCandidate: releasing }), at(0)), "It is releasing now.");
   });
 });
 
@@ -195,7 +374,10 @@ describe("tasks page release-candidate stack", () => {
       const topBox = (await top.boundingBox())!;
       const bottomBox = (await bottom.boundingBox())!;
       assert.ok(topBox.y + topBox.height <= bottomBox.y, "the release candidates sit above the other tasks");
-      assert.match((await top.locator("p").first().textContent())!, /held until every\s+member's 15 minute approval cooldown has passed and the top of the chain is\s+passing, then it merges into the main branch in one go/);
+      assert.match(
+        (await top.locator("p").first().textContent())!.replace(/\s+/g, " "),
+        /Once every member has settled \(ready, awaiting approval, failed, paused or blocked behind one of those\), the approved and ready members at the front of the chain merge into the main branch in one go after their 15 minute approval cooldown, from the top of this list down to the line\. Everything below the line stays in the pool for a later release\./,
+      );
       assert.equal(await page.getByTestId("release-candidates-empty").count(), 0);
       assert.equal(await page.getByTestId("other-tasks-empty").count(), 0);
     } finally {
@@ -203,37 +385,188 @@ describe("tasks page release-candidate stack", () => {
     }
   });
 
-  test("says which member is holding the chain, then when it releases, then that it is releasing", async () => {
+  async function stackLayout(page: import("playwright").Page): Promise<string[]> {
+    return page.getByTestId("release-candidate-stack").evaluate((list) =>
+      [...list.children].map((item) =>
+        item.getAttribute("data-testid") === "release-threshold"
+          ? `--- ${item.textContent!.trim()} ---`
+          : `${item.getAttribute("data-in-slice") === "true" ? "in" : "held"}: ${item.querySelector("h3")!.textContent!.trim()}`,
+      ),
+    );
+  }
+
+  const waitForStatus = (page: import("playwright").Page, kind: string) =>
+    page.waitForFunction(
+      (wanted) => document.querySelector('[data-testid="release-chain-status"]')?.getAttribute("data-status") === wanted,
+      kind,
+    );
+
+  test("draws the threshold line under the slice and moves it as the members settle, cool down and release", async () => {
     const page = await openRepo("example/repo");
     try {
       const status = page.getByTestId("release-chain-status");
-      assert.equal(await status.textContent(), "Held: #1 needs approval again");
+      const button = page.getByTestId("release-now");
+      assert.equal(await status.textContent(), "Nothing to release: #1 is not approved and ready");
+      assert.deepEqual(await stackLayout(page), [
+        "--- Nothing is releasable yet: a release starts from #1 ---",
+        "held: #1 Task 1",
+        "held: #2 Task 2",
+        "held: #3 Task 3",
+      ]);
+      assert.equal(await button.textContent(), "Release immediately");
+      assert.equal(await button.isDisabled(), true);
 
       const approvedAt = new Date();
-      harness.sendEvent("task-updated", { ...TASKS[2], phase: "waiting_release", approval: approvalAt(approvedAt.toISOString()) });
+      const approved = inState(TASKS[2], "releasable", { phase: "waiting_release", approval: approvalAt(approvedAt.toISOString()) });
+      harness.sendEvent("task-updated", approved);
       const readyAt = new Date(approvedAt.getTime() + RELEASE_COOLDOWN_MS).toISOString().slice(11, 16);
-      await page.waitForFunction(() => document.querySelector('[data-testid="release-chain-status"]')?.getAttribute("data-status") === "cooling_down");
-      assert.equal(await status.textContent(), `Releases together at ${readyAt} (15 minute cooldown after the latest approval)`);
+      await waitForStatus(page, "cooling_down");
+      assert.equal(await status.textContent(), `#1–#3 release together at ${readyAt} (15 minute cooldown after the latest approval)`);
+      assert.deepEqual(await stackLayout(page), [
+        "in: #1 Task 1",
+        "in: #2 Task 2",
+        "in: #3 Task 3",
+        "--- Released together: #1–#3 above this line ---",
+      ]);
+      assert.equal(await button.isDisabled(), false);
 
-      for (const task of EXAMPLE_REPO_STACK) {
+      harness.sendEvent("task-updated", { ...TASKS[4], phase: "waiting_ci" });
+      await waitForStatus(page, "waiting_for_terminal");
+      assert.equal(await status.textContent(), "#1 held: waiting for #2 to settle");
+      assert.deepEqual(await stackLayout(page), [
+        "in: #1 Task 1",
+        "--- Released together: #1 above this line · held below ---",
+        "held: #2 Task 2",
+        "held: #3 Task 3",
+      ]);
+      assert.equal(await button.isDisabled(), false);
+
+      harness.sendEvent("task-updated", TASKS[4]);
+      harness.sendEvent("task-updated", inState(TASKS[0], "awaiting_approval", AWAITING));
+      await page.waitForFunction(() => document.querySelector('[data-testid="release-threshold"]')?.getAttribute("data-slice-size") === "2");
+      assert.equal(await status.textContent(), `#1–#2 release together at ${readyAt} (15 minute cooldown after the latest approval)`);
+      assert.deepEqual(await stackLayout(page), [
+        "in: #1 Task 1",
+        "in: #2 Task 2",
+        "--- Released together: #1–#2 above this line · held below ---",
+        "held: #3 Task 3",
+      ]);
+
+      for (const task of [approved, TASKS[4]]) {
         harness.sendEvent("task-updated", {
           ...task,
-          approval: approvalAt(approvedAt.toISOString()),
           releaseCandidate: { ...task.releaseCandidate!, releasing: { startedAt: approvedAt.toISOString() } },
         });
       }
-      await page.waitForFunction(() => document.querySelector('[data-testid="release-chain-status"]')?.getAttribute("data-status") === "releasing");
+      await waitForStatus(page, "releasing");
       assert.equal(await status.textContent(), "Releasing…");
+      assert.deepEqual(await stackLayout(page), [
+        "in: #1 Task 1",
+        "in: #2 Task 2",
+        "--- Releasing now: #1–#2 above this line · held below ---",
+        "held: #3 Task 3",
+      ]);
+      assert.equal(await button.isDisabled(), true);
     } finally {
       for (const task of EXAMPLE_REPO_STACK) harness.sendEvent("task-updated", task);
       await page.close();
     }
   });
 
-  test("says a fully approved, cooled-down chain is held for its top to pass", async () => {
+  test("puts the line below a fully releasable, cooled-down chain and says it releases on the next check", async () => {
     const page = await openRepo("example/other");
     try {
-      assert.equal(await page.getByTestId("release-chain-status").textContent(), "Held until the top of the chain passes");
+      assert.equal(await page.getByTestId("release-chain-status").textContent(), "#1 releases on the next check");
+      assert.deepEqual(await stackLayout(page), ["in: #7 Task 7", "--- Released together: #1 above this line ---"]);
+      assert.equal(await page.getByTestId("release-now").isDisabled(), false);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("draws the line between the slice and the held members, visibly separating them", async () => {
+    const page = await openRepo("example/repo");
+    try {
+      harness.sendEvent("task-updated", inState(TASKS[2], "releasable", { phase: "waiting_release", approval: approvalAt(LONG_AGO) }));
+      harness.sendEvent("task-updated", inState(TASKS[4], "blocked"));
+      await waitForStatus(page, "ready");
+      assert.deepEqual(await stackLayout(page), [
+        "in: #1 Task 1",
+        "--- Released together: #1 above this line · held below ---",
+        "held: #2 Task 2",
+        "held: #3 Task 3",
+      ]);
+      const line = page.getByTestId("release-threshold");
+      assert.equal(await line.isVisible(), true);
+      assert.equal(await line.getAttribute("role"), "separator");
+      const cards = page.getByTestId("release-candidate-stack").locator("article");
+      const [first, second, lineBox] = [(await cards.nth(0).boundingBox())!, (await cards.nth(1).boundingBox())!, (await line.boundingBox())!];
+      assert.ok(first.y + first.height <= lineBox.y && lineBox.y + lineBox.height <= second.y, "the line sits between #1 and #2");
+
+      const states = async (title: string) =>
+        page.locator("article", { has: page.locator("h3", { hasText: title }) }).getByTestId("release-state").allTextContents();
+      assert.deepEqual(await states("#1 Task 1"), []);
+      assert.deepEqual(await states("#2 Task 2"), ["Blocked"]);
+      assert.deepEqual(await states("#3 Task 3"), []);
+    } finally {
+      for (const task of EXAMPLE_REPO_STACK) harness.sendEvent("task-updated", task);
+      await page.close();
+    }
+  });
+
+  test("Release immediately asks first, then tells the server to release the repository's slice", async () => {
+    const page = await openRepo("example/other");
+    try {
+      const posted: unknown[] = [];
+      const releasing = { ...TASKS[6], releaseCandidate: { ...TASKS[6].releaseCandidate!, releasing: { startedAt: LONG_AGO } } };
+      await page.route("**/api/release-candidates/release", async (route) => {
+        posted.push([route.request().method(), route.request().postDataJSON()]);
+        await route.fulfill({ json: [releasing] });
+      });
+      const dialogs: string[] = [];
+      let accept = false;
+      page.on("dialog", (dialog) => {
+        dialogs.push(dialog.message());
+        void (accept ? dialog.accept() : dialog.dismiss());
+      });
+      const button = page.getByTestId("release-now");
+
+      await button.click();
+      assert.deepEqual(dialogs, [
+        "Merge release candidate #1 into the main branch now, without waiting for the cooldown or for the other tasks to settle?",
+      ]);
+      assert.deepEqual(posted, []);
+      assert.equal(await page.getByTestId("release-chain-status").getAttribute("data-status"), "ready");
+
+      accept = true;
+      await button.click();
+      await waitForStatus(page, "releasing");
+
+      assert.deepEqual(posted, [["POST", { repoSource: "github", repoFullName: "example/other" }]]);
+      assert.equal(await page.getByTestId("release-chain-status").textContent(), "Releasing…");
+      assert.equal(await button.isDisabled(), true);
+      assert.equal(await page.getByTestId("release-now-error").count(), 0);
+    } finally {
+      harness.sendEvent("task-updated", TASKS[6]);
+      await page.close();
+    }
+  });
+
+  test("shows why the server refused an immediate release", async () => {
+    const page = await openRepo("example/other");
+    try {
+      await page.route("**/api/release-candidates/release", (route) =>
+        route.fulfill({ status: 409, json: { error: "A release is already in progress" } }),
+      );
+      page.on("dialog", (dialog) => void dialog.accept());
+
+      await page.getByTestId("release-now").click();
+
+      const error = page.getByTestId("release-now-error");
+      await error.waitFor({ timeout: 10_000 });
+      assert.equal(await error.textContent(), "A release is already in progress");
+      assert.equal(await page.getByTestId("release-chain-status").getAttribute("data-status"), "ready");
+      assert.equal(await page.getByTestId("release-now").isDisabled(), false);
     } finally {
       await page.close();
     }
@@ -315,7 +648,7 @@ describe("tasks page release-candidate stack", () => {
 
       const check = (await checkOn(page, "#2 Task 2"))!;
       assert.deepEqual([check.label, check.approved, check.visible], [REAPPROVAL, "false", true]);
-      assert.equal(await page.getByTestId("release-chain-status").textContent(), "Held: #1 and #2 need approval again");
+      assert.equal(await page.getByTestId("release-chain-status").textContent(), "Nothing to release: #1 is not approved and ready");
     } finally {
       harness.sendEvent("task-updated", TASKS[4]);
       await page.close();
@@ -329,14 +662,17 @@ describe("tasks page release-candidate stack", () => {
       const check = page.locator('h1 [data-testid="approved-check"]');
       await check.waitFor({ timeout: 10_000 });
       assert.equal(await check.getAttribute("aria-label"), "Approved");
-      assert.equal(await page.getByTestId("release-cooldown").textContent(), "Its own 15 minute cooldown ended at 00:15.");
+      assert.equal(
+        await page.getByTestId("release-cooldown").textContent(),
+        "It is ready: it releases with every ready task below it. Its own 15 minute cooldown ended at 00:15.",
+      );
 
       await page.goto(`${harness.origin}/tasks/1`, { waitUntil: "networkidle" });
       await check.waitFor({ timeout: 10_000 });
       assert.equal(await check.getAttribute("aria-label"), REAPPROVAL);
       assert.equal(
         await page.getByTestId("release-cooldown").textContent(),
-        "It needs approval again before its chain can release.",
+        "It needs approval again, so it and everything stacked on it stay out of the next release.",
       );
 
       await page.goto(`${harness.origin}/tasks/4`, { waitUntil: "networkidle" });

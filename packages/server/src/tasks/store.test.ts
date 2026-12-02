@@ -224,23 +224,41 @@ describe("TaskStore", () => {
 
   it("fails loudly on a task with a malformed releaseCandidate", () => {
     const stateDir = makeStateDir();
-    const releaseCandidate = { enteredAt: 5, verified: null, landing: null, releasing: null };
+    const releaseCandidate = { enteredAt: 5, state: "pending" as const, verified: null, landing: null, releasing: null };
     writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([{ ...makeTask(), releaseCandidate }]), "utf-8");
     assert.throws(() => new TaskStore(stateDir), /task task-1 has an invalid releaseCandidate/);
   });
 
   it("loads a release candidate stored before releases were batched as not releasing", () => {
     const stateDir = makeStateDir();
-    const releaseCandidate = { enteredAt: "2026-08-20T11:00:00.000Z", verified: null, landing: null };
+    const releaseCandidate = { enteredAt: "2026-08-20T11:00:00.000Z", state: "pending" as const, verified: null, landing: null };
     writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([{ ...makeTask(), releaseCandidate }]), "utf-8");
     const [task] = new TaskStore(stateDir).list();
     assert.deepEqual(task.releaseCandidate, { ...releaseCandidate, releasing: null });
   });
 
+  it("loads a release candidate stored before release states existed as pending", () => {
+    const stateDir = makeStateDir();
+    const releaseCandidate = { enteredAt: "2026-08-20T11:00:00.000Z", verified: null, landing: null, releasing: null };
+    writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([{ ...makeTask(), releaseCandidate }]), "utf-8");
+    const [task] = new TaskStore(stateDir).list();
+    assert.deepEqual(task.releaseCandidate, { ...releaseCandidate, state: "pending" });
+  });
+
+  for (const state of ["failed", "paused", "", 5, null]) {
+    it(`fails loudly on a release candidate whose state is ${JSON.stringify(state)}`, () => {
+      const stateDir = makeStateDir();
+      const releaseCandidate = { enteredAt: "2026-08-20T11:00:00.000Z", state, verified: null, landing: null, releasing: null };
+      writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([{ ...makeTask(), releaseCandidate }]), "utf-8");
+      assert.throws(() => new TaskStore(stateDir), /task task-1 has an invalid releaseCandidate/);
+    });
+  }
+
   it("persists a release in progress across instances", () => {
     const stateDir = makeStateDir();
     const releaseCandidate = {
       enteredAt: "2026-08-20T11:00:00.000Z",
+      state: "releasable" as const,
       verified: null,
       landing: null,
       releasing: { startedAt: "2026-08-20T11:30:00.000Z" },
@@ -252,7 +270,7 @@ describe("TaskStore", () => {
   for (const releasing of [{ startedAt: 5 }, {}, "2026-08-20T11:30:00.000Z", true]) {
     it(`fails loudly on a release candidate whose releasing is ${JSON.stringify(releasing)}`, () => {
       const stateDir = makeStateDir();
-      const releaseCandidate = { enteredAt: "2026-08-20T11:00:00.000Z", verified: null, landing: null, releasing };
+      const releaseCandidate = { enteredAt: "2026-08-20T11:00:00.000Z", state: "pending" as const, verified: null, landing: null, releasing };
       writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([{ ...makeTask(), releaseCandidate }]), "utf-8");
       assert.throws(() => new TaskStore(stateDir), /task task-1 has an invalid releaseCandidate/);
     });
