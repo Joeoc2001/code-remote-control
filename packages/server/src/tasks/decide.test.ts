@@ -1283,14 +1283,29 @@ describe("decide: release-candidate stack", () => {
   });
 
   it("spawns a rebase agent for a pending restack even when the forge reports the branch as current", async () => {
-    const task = reviewed({ restack: { excludeBranches: ["removed-branch"], requestedAt: "2026-08-20T09:00:00.000Z" } });
+    const task = reviewed({ restack: { excludeBranches: ["removed-branch"], requestedAt: "2026-08-20T09:00:00.000Z", agentRequired: true } });
     const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch" });
     const decision = await decide(task, reviewRequest, noDiffFetch, stackContext());
     assert.deepEqual(decision, { kind: "spawn", step: "rebase", headShaBefore: "abc123", diffHashBefore: null });
   });
 
+  it("lets the forge rebase a member whose pending restack only chooses the agent's prompt", async () => {
+    const task = reviewed({ restack: { excludeBranches: ["merged-branch"], requestedAt: "2026-08-20T09:00:00.000Z", agentRequired: false } });
+    const stack = stackContext({ position: "bottom", desiredBase: "main" });
+    assert.deepEqual(await decide(task, makeReviewRequest({ needsRebase: true }), noDiffFetch, stack), {
+      kind: "forge_rebase",
+      headSha: "abc123",
+    });
+    assert.deepEqual(await decide(task, makeReviewRequest({ hasConflicts: true, needsRebase: true }), noDiffFetch, stack), {
+      kind: "spawn",
+      step: "rebase",
+      headShaBefore: "abc123",
+      diffHashBefore: null,
+    });
+  });
+
   it("retargets a task removed from the stack back onto the main branch", async () => {
-    const task = reviewed({ releaseCandidate: null, restack: { excludeBranches: ["parent-branch"], requestedAt: "2026-08-20T09:00:00.000Z" } });
+    const task = reviewed({ releaseCandidate: null, restack: { excludeBranches: ["parent-branch"], requestedAt: "2026-08-20T09:00:00.000Z", agentRequired: true } });
     const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch" });
     const decision = await decide(
       task,
@@ -1325,7 +1340,7 @@ describe("decide: release-candidate stack", () => {
 
     it("does not send an agent to resolve conflicts or to restack either", async () => {
       assert.deepEqual(await decide(outsider(), makeReviewRequest({ hasConflicts: true }), noDiffFetch, draining()), HELD);
-      const restack = { excludeBranches: ["feature-9"], requestedAt: APPROVED_AT };
+      const restack = { excludeBranches: ["feature-9"], requestedAt: APPROVED_AT, agentRequired: true };
       assert.deepEqual(
         await decide(outsider({ restack }), makeReviewRequest(), noDiffFetch, draining({ desiredBase: "main" })),
         HELD,
@@ -1526,7 +1541,7 @@ describe("decide: release-candidate stack", () => {
     });
 
     it("holds the restack owed by a releasing member above the bottom until its turn to land", async () => {
-      const restack = { excludeBranches: ["merged-branch"], requestedAt: APPROVED_AT };
+      const restack = { excludeBranches: ["merged-branch"], requestedAt: APPROVED_AT, agentRequired: true };
       const stack = stackContext({ releaseInProgress: true });
       const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch" });
       assert.deepEqual(await decide(landed({ restack }), reviewRequest, noDiffFetch, stack), {
@@ -1535,6 +1550,16 @@ describe("decide: release-candidate stack", () => {
       });
       const idle = reviewed({ restack });
       assert.deepEqual(await decide(idle, reviewRequest, noDiffFetch, stackContext()), REBASE_AGENT);
+    });
+
+    it("holds a releasing member above the bottom whose pending restack needs no agent from the forge rebase too", async () => {
+      const restack = { excludeBranches: ["merged-branch"], requestedAt: APPROVED_AT, agentRequired: false };
+      const stack = stackContext({ releaseInProgress: true });
+      const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch", needsRebase: true });
+      assert.deepEqual(await decide(landed({ restack }), reviewRequest, noDiffFetch, stack), {
+        kind: "noop",
+        phase: "waiting_release",
+      });
     });
 
     it("still waits for approval when it has none", async () => {

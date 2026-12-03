@@ -451,6 +451,7 @@ export interface ReleaseCandidate {
 export interface TaskRestack {
   excludeBranches: string[];
   requestedAt: string;
+  agentRequired: boolean;
 }
 
 export interface TaskForgeRebase {

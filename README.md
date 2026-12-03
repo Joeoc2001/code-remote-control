@@ -544,12 +544,16 @@ the stack: its approval is withdrawn, its PR/MR is retargeted to the main
 branch, and it re-enters at the top of the stack if it is approved again.
 Removing or deleting a task leaves its commits in the branches above it (and
 the commits of the tasks below in its own branch), so those tasks each get a
-rebase agent told which branches' commits to drop. With
+rebase agent told which branches' commits to drop. On GitLab with
 `merge_method: "squash"` the same restack is required of the remaining stack
 after each merge that could not be followed by an immediate landing, because
-a forge's server-side rebase cannot drop the parent's un-squashed commits. A
-member of a release in progress does not act on it until it is the bottom of
-the chain, where it usually lands, or is restacked by CRC, without an agent.
+GitLab's server-side rebase cannot drop the parent's un-squashed commits. On
+GitHub a squash merge only records which branches' commits to drop: a member
+that merges main in cleanly is still brought up to date by the forge without
+an agent, and the restack prompt is used only when an agent is needed anyway
+(the member conflicts, or the forge's update failed or timed out). A member of
+a release in progress does not act on either until it is the bottom of the
+chain, where it usually lands, or is restacked by CRC, without an agent.
 
 The Tasks page has a repository filter (kept in the URL as `?repo=`). With a
 repository selected the page is split in two: **Release candidates** on top

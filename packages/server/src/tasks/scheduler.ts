@@ -50,7 +50,7 @@ import {
   type TaskDecision,
   WAITING_FOR_PARENT,
 } from "./decide.js";
-import { enterReleaseCandidates, requireRestack, startRelease } from "./release-candidates.js";
+import { enterReleaseCandidates, requireRestack, restackNeedsAgent, startRelease } from "./release-candidates.js";
 
 export const TASK_TICK_INTERVAL_MS = 30_000;
 export const STALL_POKE_INTERVAL_MS = 30 * 60 * 1000;
@@ -272,7 +272,7 @@ async function markReviewRequestMerged(deps: SchedulerDeps, task: Task): Promise
     const dependants = releaseCandidateStack(deps.store.list(), task).filter((candidate) => candidate.id !== task.id);
     if (dependants.length > 0 && (await mergesBySquash(deps))) {
       for (const dependant of dependants) {
-        requireRestack(dependant, [sourceBranchOf(task)], deps.now());
+        requireRestack(dependant, [sourceBranchOf(task)], deps.now(), task.repoSource === "gitlab");
         saveTask(deps, dependant);
       }
     }
@@ -653,6 +653,9 @@ function settleForgeRebase(deps: SchedulerDeps, task: Task, reviewRequest: RepoR
   const headMoved = task.forgeRebase.headSha !== reviewRequest.headSha;
   const upToDate = reviewRequest.mergeStateKnown && !reviewRequest.needsRebase;
   if (!headMoved && !upToDate) return;
+  if (task.restack !== null && !task.restack.agentRequired && task.restack.requestedAt <= task.forgeRebase.requestedAt) {
+    task.restack = null;
+  }
   task.forgeRebase = null;
   saveTask(deps, task);
 }
@@ -717,7 +720,7 @@ function evaluatedReleaseState(
     return waiting && isHeldByParent(deps, task, pass) ? "blocked" : "pending";
   }
   const unapproved = decision.kind === "revoke_approval" || decision.kind === "noop";
-  return reachedApproval && unapproved && task.restack === null ? "awaiting_approval" : "pending";
+  return reachedApproval && unapproved && !restackNeedsAgent(task) ? "awaiting_approval" : "pending";
 }
 
 function recordReleaseStates(deps: SchedulerDeps, repo: RepoRef, evaluated: Map<string, ReleaseState>): void {
@@ -751,7 +754,12 @@ async function mergeReviewRequest(
   const sameContent = async (shaA: string, shaB: string) =>
     shaA === shaB || (await forge.haveSameTree(task.repoFullName, shaA, shaB));
   const mergedHeadSha = reviewRequest.headSha;
-  if (!(await sameContent(verified.parentHeadSha, mergedHeadSha)) || !(await sameContent(mergeSha, mergedHeadSha))) return;
+  try {
+    if (!(await sameContent(verified.parentHeadSha, mergedHeadSha)) || !(await sameContent(mergeSha, mergedHeadSha))) return;
+  } catch (err) {
+    await recordTaskError(deps, next, err);
+    return;
+  }
   next.releaseCandidate.landing = { mainSha: mergeSha, headSha: verified.headSha, refusedHeadSha: null };
   saveTask(deps, next);
 }
@@ -1209,12 +1217,12 @@ export async function runTaskSchedulerTick(deps: SchedulerDeps): Promise<void> {
         }
         const { stack, parentHeadSha } = await stackContextFor(deps, forge, task, settled, defaultBranch);
         const decision = await decide(task, reviewRequest, diffHashFetcher(forge, task), stack);
-        if (reviewRequest && task.restack === null && reachedApprovalStage(decision)) {
+        if (reviewRequest && !restackNeedsAgent(task) && reachedApprovalStage(decision)) {
           settled.set(task.id, { headSha: reviewRequest.headSha });
           if (stack.parentSettled) recordVerification(deps, task, reviewRequest, parentHeadSha);
         }
         await executeDecision(deps, forge, task, decision, reviewRequest);
-        if (reviewRequest && decision.kind === "merge" && stack.parentSettled && (task.restack === null || isReleasing(task))) {
+        if (reviewRequest && decision.kind === "merge" && stack.parentSettled && (!restackNeedsAgent(task) || isReleasing(task))) {
           pass.mergeReady.set(task.id, reviewRequest);
         }
         pass.releaseStates.set(task.id, evaluatedReleaseState(deps, task, decision, stack, pass));

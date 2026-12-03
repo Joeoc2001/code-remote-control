@@ -340,6 +340,21 @@ describe("TaskStore", () => {
     assert.throws(() => new TaskStore(stateDir), /task task-1 has an invalid forgeRebase/);
   });
 
+  it("loads a restack stored before restacks could be left to the forge as requiring an agent", () => {
+    const stateDir = makeStateDir();
+    const restack = { excludeBranches: ["feature-12"], requestedAt: "2026-08-20T09:00:00.000Z" };
+    writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([{ ...makeTask(), restack }]), "utf-8");
+    const [task] = new TaskStore(stateDir).list();
+    assert.deepEqual(task.restack, { ...restack, agentRequired: true });
+  });
+
+  it("fails loudly on a task whose restack has a malformed agentRequired", () => {
+    const stateDir = makeStateDir();
+    const restack = { excludeBranches: ["feature-12"], requestedAt: "2026-08-20T09:00:00.000Z", agentRequired: "yes" };
+    writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([{ ...makeTask(), restack }]), "utf-8");
+    assert.throws(() => new TaskStore(stateDir), /task task-1 has an invalid restack/);
+  });
+
   it("fails loudly on a task with a malformed restack", () => {
     const stateDir = makeStateDir();
     const restack = { excludeBranches: "feature" };

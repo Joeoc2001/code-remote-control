@@ -1,6 +1,7 @@
 import type { RepoReviewRequest, Task, TaskAttempt, TaskPhase, TaskStep } from "../types.js";
 import { isStdinPlaceholderBody } from "../forge/body.js";
 import { timestampMs } from "../forge/timestamp.js";
+import { restackNeedsAgent } from "./release-candidates.js";
 
 export const PER_STEP_SPAWN_CAP = 3;
 export const TOTAL_SPAWN_CAP = 12;
@@ -130,7 +131,7 @@ export function isReleasing(task: Task): boolean {
 function rebaseDecision(task: Task, reviewRequest: RepoReviewRequest, stack: StackContext): TaskDecision | null {
   if (!reviewRequest.mergeStateKnown) return null;
   const { headSha } = reviewRequest;
-  const needsAgent = task.restack !== null || reviewRequest.hasConflicts;
+  const needsAgent = restackNeedsAgent(task) || reviewRequest.hasConflicts;
   if (!needsAgent && !reviewRequest.needsRebase) return null;
   if (stack.releaseInProgress && !isReleasing(task)) return waitKeepingApprovalStage(task, "waiting_release");
   if (!stack.parentSettled) return WAITING_FOR_PARENT;
