@@ -429,6 +429,7 @@ export interface ReleaseCandidateVerification {
 export interface ReleaseCandidateLanding {
   mainSha: string;
   headSha: string;
+  refusedHeadSha: string | null;
 }
 
 export interface ReleaseCandidateReleasing {

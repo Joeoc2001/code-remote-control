@@ -9,8 +9,10 @@ import {
   fetchPullRequestApprovals,
   fetchPullRequestClosingReferences,
   fetchPullRequestDiffHash,
+  haveSameGitHubTree,
   mergePullRequest,
   rebasePullRequest,
+  restackPullRequestOnto,
   retargetPullRequest,
   unapprovePullRequest,
 } from "./github.js";
@@ -24,8 +26,10 @@ import {
   fetchMergeRequestDiffHash,
   fetchOpenIssuesAndWorkItems,
   fetchOpenMergeRequests,
+  haveSameGitLabTree,
   mergeMergeRequest,
   rebaseMergeRequest,
+  restackMergeRequestOnto,
   retargetMergeRequest,
   unapproveMergeRequest,
 } from "./gitlab.js";
@@ -36,6 +40,11 @@ export interface ReviewRequestApproval {
   headSha: string;
   fromFork: boolean;
   humanApprovedAt: string | null;
+}
+
+export interface RestackTarget {
+  headSha: string;
+  ontoSha: string;
 }
 
 export interface Forge {
@@ -52,6 +61,8 @@ export interface Forge {
   retarget(repoFullName: string, id: string, branch: string): Promise<void>;
   getDefaultBranch(repoFullName: string): Promise<string>;
   getBranchSha(repoFullName: string, branch: string): Promise<string>;
+  haveSameTree(repoFullName: string, shaA: string, shaB: string): Promise<boolean>;
+  restackOnto(repoFullName: string, id: string, target: RestackTarget): Promise<string>;
 }
 
 const githubForge: Forge = {
@@ -68,6 +79,8 @@ const githubForge: Forge = {
   retarget: retargetPullRequest,
   getDefaultBranch: fetchGitHubDefaultBranch,
   getBranchSha: fetchGitHubBranchSha,
+  haveSameTree: haveSameGitHubTree,
+  restackOnto: restackPullRequestOnto,
 };
 
 const gitlabForge: Forge = {
@@ -84,6 +97,8 @@ const gitlabForge: Forge = {
   retarget: retargetMergeRequest,
   getDefaultBranch: fetchGitLabDefaultBranch,
   getBranchSha: fetchGitLabBranchSha,
+  haveSameTree: haveSameGitLabTree,
+  restackOnto: restackMergeRequestOnto,
 };
 
 export function getForge(source: RepoSource): Forge {

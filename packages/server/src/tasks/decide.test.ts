@@ -11,6 +11,7 @@ import {
   REVIEW_CYCLE_CAP,
   type StackContext,
   STANDALONE_STACK,
+  type TaskDecision,
   TOTAL_SPAWN_CAP,
 } from "./decide.js";
 import { makeAttempt, makeLinkedTask, makeReviewRequest, makeTask, makeTextTask } from "../testing/fixtures.js";
@@ -1223,6 +1224,8 @@ describe("decide: release-candidate stack", () => {
       parentSettled: true,
       releaseInProgress: false,
       mainTipSha: async () => "main-tip",
+      sameTree: async () => false,
+      mergesBySquash: async () => false,
       now: () => NOW,
       ...overrides,
     };
@@ -1380,7 +1383,7 @@ describe("decide: release-candidate stack", () => {
   describe("landing straight after the parent merged", () => {
     const landed = (overrides: Partial<Task> = {}) =>
       reviewed({
-        releaseCandidate: { ...candidate, landing: { mainSha: "main-tip", headSha: "abc123" }, releasing: { startedAt: APPROVED_AT } },
+        releaseCandidate: { ...candidate, landing: { mainSha: "main-tip", headSha: "abc123", refusedHeadSha: null }, releasing: { startedAt: APPROVED_AT } },
         approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: REVIEWED_DIFF, carriesTo: null, rebasingFrom: null },
         ...overrides,
       });
@@ -1395,7 +1398,7 @@ describe("decide: release-candidate stack", () => {
 
     it("ignores the landing of a task that is not part of a release in progress", async () => {
       const idle = landed({
-        releaseCandidate: { ...candidate, landing: { mainSha: "main-tip", headSha: "abc123" }, releasing: null },
+        releaseCandidate: { ...candidate, landing: { mainSha: "main-tip", headSha: "abc123", refusedHeadSha: null }, releasing: null },
       });
       assert.deepEqual(await decide(idle, stale(), noDiffFetch, bottom()), { kind: "forge_rebase", headSha: "abc123" });
     });
@@ -1413,6 +1416,125 @@ describe("decide: release-candidate stack", () => {
     it("does not land onto main while it conflicts", async () => {
       const decision = await decide(landed(), stale({ hasConflicts: true }), noDiffFetch, bottom());
       assert.deepEqual(decision, { kind: "spawn", step: "rebase", headShaBefore: "abc123", diffHashBefore: null });
+    });
+
+    const sameTreeAs = (...pair: string[]) => async (shaA: string, shaB: string) => {
+      assert.deepEqual([shaA, shaB], pair);
+      return true;
+    };
+    const squashing = (overrides: Partial<StackContext> = {}) => bottom({ mergesBySquash: async () => true, ...overrides });
+    const refusedAt = (refusedHeadSha: string, overrides: Partial<Task> = {}) =>
+      landed({
+        releaseCandidate: {
+          ...candidate,
+          landing: { mainSha: "main-tip", headSha: "abc123", refusedHeadSha },
+          releasing: { startedAt: APPROVED_AT },
+        },
+        ...overrides,
+      });
+    const RESTACK: TaskDecision = { kind: "forge_restack", headSha: "abc123", ontoSha: "main-tip" };
+    const REBASE_AGENT: TaskDecision = { kind: "spawn", step: "rebase", headShaBefore: "abc123", diffHashBefore: null };
+
+    it("lands a head whose commit changed but whose tree is the verified one, without waiting for CI", async () => {
+      const stack = bottom({ sameTree: sameTreeAs("abc123", "def456") });
+      const decision = await decide(landed(), stale({ headSha: "def456" }), async () => REVIEWED_DIFF, stack);
+      assert.deepEqual(decision, { kind: "mark_reviewed", headSha: "def456", diffHash: REVIEWED_DIFF });
+
+      const reapproved = landed({
+        lastReviewedSha: "def456",
+        approval: { approvedAt: APPROVED_AT, headSha: "def456", diffHash: REVIEWED_DIFF, carriesTo: null, rebasingFrom: null },
+      });
+      assert.deepEqual(await decide(reapproved, stale({ headSha: "def456" }), noDiffFetch, stack), { kind: "merge" });
+    });
+
+    it("does not compare trees once something else landed on main", async () => {
+      const stack = bottom({
+        mainTipSha: async () => "someone-elses",
+        sameTree: async () => {
+          throw new Error("sameTree should not have been called");
+        },
+      });
+      const decision = await decide(landed(), stale({ headSha: "def456" }), noDiffFetch, stack);
+      assert.deepEqual(decision, { kind: "forge_rebase", headSha: "def456" });
+    });
+
+    it("restacks a conflicting member on the forge when it squashes on GitHub", async () => {
+      assert.deepEqual(await decide(landed(), stale({ hasConflicts: true }), noDiffFetch, squashing()), RESTACK);
+    });
+
+    it("restacks a member the forge refused to merge at this head when it squashes on GitHub", async () => {
+      assert.deepEqual(await decide(refusedAt("abc123"), stale(), noDiffFetch, squashing()), RESTACK);
+    });
+
+    it("restacks a conflicting head that differs from the verified one only by commit", async () => {
+      const stack = squashing({ sameTree: sameTreeAs("abc123", "def456") });
+      const decision = await decide(landed(), stale({ headSha: "def456", hasConflicts: true }), noDiffFetch, stack);
+      assert.deepEqual(decision, { kind: "forge_restack", headSha: "def456", ontoSha: "main-tip" });
+    });
+
+    it("falls back to a rebase for a refused member where it cannot restack", async () => {
+      const decision = await decide(refusedAt("abc123"), stale(), noDiffFetch, bottom());
+      assert.deepEqual(decision, { kind: "forge_rebase", headSha: "abc123" });
+    });
+
+    it("still lands a head other than the one the forge refused", async () => {
+      assert.deepEqual(await decide(refusedAt("before-restack"), stale(), noDiffFetch, squashing()), { kind: "merge" });
+    });
+
+    it("restacks only once: a restacked head that still conflicts goes to a rebase agent", async () => {
+      const decision = await decide(refusedAt("before-restack"), stale({ hasConflicts: true }), noDiffFetch, squashing());
+      assert.deepEqual(decision, REBASE_AGENT);
+    });
+
+    for (const [name, mergesBySquash] of [["merge commits or rebases", false], ["squashes", true]] as const) {
+      it(`does not restack a conflicting GitLab member when the forge ${name}`, async () => {
+        const stack = bottom({ mergesBySquash: async () => mergesBySquash });
+        const decision = await decide(landed({ repoSource: "gitlab" }), stale({ hasConflicts: true }), noDiffFetch, stack);
+        assert.deepEqual(decision, REBASE_AGENT);
+      });
+    }
+
+    it("does not restack when the forge does not squash", async () => {
+      assert.deepEqual(await decide(landed(), stale({ hasConflicts: true }), noDiffFetch, bottom()), REBASE_AGENT);
+    });
+
+    it("does not restack once something else landed on main", async () => {
+      const stack = squashing({ mainTipSha: async () => "someone-elses" });
+      assert.deepEqual(await decide(landed(), stale({ hasConflicts: true }), noDiffFetch, stack), REBASE_AGENT);
+    });
+
+    it("does not restack a head whose tree is not the verified one", async () => {
+      const decision = await decide(landed(), stale({ headSha: "def456", hasConflicts: true }), noDiffFetch, squashing());
+      assert.deepEqual(decision, { ...REBASE_AGENT, headShaBefore: "def456" });
+    });
+
+    it("does not restack a member that is not part of a release in progress", async () => {
+      const idle = landed({
+        releaseCandidate: { ...candidate, landing: { mainSha: "main-tip", headSha: "abc123", refusedHeadSha: null }, releasing: null },
+      });
+      assert.deepEqual(await decide(idle, stale({ hasConflicts: true }), noDiffFetch, squashing()), REBASE_AGENT);
+    });
+
+    it("does not restack a member that is not the bottom of the chain", async () => {
+      const stack = squashing({ position: "stacked", desiredBase: "main" });
+      assert.deepEqual(await decide(landed(), stale({ hasConflicts: true }), noDiffFetch, stack), REBASE_AGENT);
+    });
+
+    it("does not restack while the forge has not settled the merge state", async () => {
+      const decision = await decide(landed(), stale({ hasConflicts: true, mergeStateKnown: false }), noDiffFetch, squashing());
+      assert.deepEqual(decision, { kind: "noop", phase: "waiting_ci" });
+    });
+
+    it("holds the restack owed by a releasing member above the bottom until its turn to land", async () => {
+      const restack = { excludeBranches: ["merged-branch"], requestedAt: APPROVED_AT };
+      const stack = stackContext({ releaseInProgress: true });
+      const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch" });
+      assert.deepEqual(await decide(landed({ restack }), reviewRequest, noDiffFetch, stack), {
+        kind: "noop",
+        phase: "waiting_release",
+      });
+      const idle = reviewed({ restack });
+      assert.deepEqual(await decide(idle, reviewRequest, noDiffFetch, stackContext()), REBASE_AGENT);
     });
 
     it("still waits for approval when it has none", async () => {

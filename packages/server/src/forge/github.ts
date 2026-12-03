@@ -9,7 +9,7 @@ import { GITHUB_AGENT_TOKEN, GITHUB_MERGE_TOKEN, loadConfigurations, type ForgeT
 import { hashDiffText } from "./diff-hash.js";
 import { isStdinPlaceholderBody } from "./body.js";
 import { latestTimestamp } from "./timestamp.js";
-import type { ReviewRequestApproval } from "./index.js";
+import type { RestackTarget, ReviewRequestApproval } from "./index.js";
 
 const MAX_PAGES = 10;
 const PULL_REQUESTS_PER_PAGE = 25;
@@ -569,6 +569,67 @@ export async function fetchGitHubBranchSha(repoFullName: string, branch: string)
     throw new Error(`GitHub branch ${repoFullName}@${branch} reported no commit sha`);
   }
   return commit.sha;
+}
+
+async function fetchGitHubTreeSha(repoFullName: string, sha: string): Promise<string> {
+  const response = await githubRest(GITHUB_AGENT_TOKEN, "GET", `/repos/${repoFullName}/git/commits/${sha}`);
+  const { tree } = (await response.json()) as { tree?: { sha?: unknown } };
+  if (typeof tree?.sha !== "string" || tree.sha === "") {
+    throw new Error(`GitHub commit ${repoFullName}@${sha} reported no tree sha`);
+  }
+  return tree.sha;
+}
+
+export async function haveSameGitHubTree(repoFullName: string, shaA: string, shaB: string): Promise<boolean> {
+  const [treeA, treeB] = await Promise.all([
+    fetchGitHubTreeSha(repoFullName, shaA),
+    fetchGitHubTreeSha(repoFullName, shaB),
+  ]);
+  return treeA === treeB;
+}
+
+async function fetchPullRequestHead(
+  repoFullName: string,
+  id: string,
+): Promise<{ title: string; branch: string; headSha: string }> {
+  const response = await githubRest(GITHUB_AGENT_TOKEN, "GET", `/repos/${repoFullName}/pulls/${id}`);
+  const { title, head } = (await response.json()) as { title?: unknown; head?: { ref?: unknown; sha?: unknown } };
+  if (typeof title !== "string" || typeof head?.ref !== "string" || typeof head.sha !== "string") {
+    throw new Error(`GitHub pull request ${repoFullName}#${id} reported no title, head branch or head sha`);
+  }
+  return { title, branch: head.ref, headSha: head.sha };
+}
+
+async function requirePullRequestHead(
+  repoFullName: string,
+  id: string,
+  { headSha, ontoSha }: RestackTarget,
+): Promise<{ title: string; branch: string }> {
+  const pullRequest = await fetchPullRequestHead(repoFullName, id);
+  if (pullRequest.headSha !== headSha) {
+    throw new Error(
+      `${repoFullName}#${id} moved from ${headSha} to ${pullRequest.headSha} while it was being restacked onto ${ontoSha}`,
+    );
+  }
+  return pullRequest;
+}
+
+export async function restackPullRequestOnto(repoFullName: string, id: string, target: RestackTarget): Promise<string> {
+  const { title } = await requirePullRequestHead(repoFullName, id, target);
+  const tree = await fetchGitHubTreeSha(repoFullName, target.headSha);
+  const created = await githubRest(GITHUB_AGENT_TOKEN, "POST", `/repos/${repoFullName}/git/commits`, {
+    message: title,
+    tree,
+    parents: [target.ontoSha],
+  });
+  const { sha } = (await created.json()) as { sha?: unknown };
+  if (typeof sha !== "string" || sha === "") {
+    throw new Error(`GitHub created the restacked commit of ${repoFullName}#${id} without reporting its sha`);
+  }
+  const { branch } = await requirePullRequestHead(repoFullName, id, target);
+  const ref = branch.split("/").map(encodeURIComponent).join("/");
+  await githubRest(GITHUB_AGENT_TOKEN, "PATCH", `/repos/${repoFullName}/git/refs/heads/${ref}`, { sha, force: true });
+  return sha;
 }
 
 export async function approvePullRequest(repoFullName: string, id: string, headSha: string): Promise<void> {

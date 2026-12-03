@@ -488,12 +488,36 @@ the chain is held and its approved front is released as one batch:
 - Then the slice is released in one go. Only the bottom task ever
   merges, and only into the main branch: CRC never merges a task into its
   parent's branch. After each merge the next task is retargeted to the main
-  branch and, if it was green on top of exactly the head that just merged and
-  the main branch's tip is still the commit that merge produced, it merges
-  too without rebasing or waiting for CI again, and so on up the slice within
-  the same tick. Forges recompute mergeability asynchronously after a
-  retarget, so when one has not finished the release simply continues on the
-  following ticks.
+  branch and, if it was green on top of the content that just merged and the
+  main branch's tip is still the commit that merge produced, it merges too
+  without rebasing or waiting for CI again, and so on up the slice within the
+  same tick. Forges recompute mergeability asynchronously after a retarget,
+  so when one has not finished the release simply continues on the following
+  ticks.
+- "The content that just merged" is judged by **git tree, not by commit**.
+  A squash merge (or a rebase merge) puts a new commit on the main branch
+  that shares no history with the tasks stacked above it, but whose files are
+  exactly those of the branch that merged. So the next task keeps its
+  shortcut when the head it was verified on has the same tree as the head
+  that merged, and the commit the merge produced has that tree too: the
+  task's own tree is then exactly "main plus its change", which is what CI
+  already passed on and what was reviewed. The same rule applies to the task
+  itself: a head that differs from the verified one only by commit (a rebase
+  or restack that changed no file) still merges without a CI wait.
+- With `merge_method: "squash"` on GitHub, a task in the release that the
+  forge will not merge as it stands (it reports conflicts with the squashed
+  commit, or it refused the merge, for example because the branch must be up
+  to date) is **restacked by CRC itself**: one new commit carrying the task's
+  verified tree, parented on the main branch's tip, is force-pushed to its
+  branch. Nothing about its content changes, so its review and approval carry
+  over to the new head and it merges without an agent, a rebase or a CI wait.
+  This is done at most once per task; if the forge refuses the restacked head
+  as well (typically because branch protection requires status checks on
+  it), the task waits for CI like any other. The task's commits are collapsed
+  into one, which is why this is only done when the merge squashes them
+  anyway. GitLab has no API to create a commit from an existing tree, so
+  there a conflicting task still gets the restack agent, but merges without a
+  CI wait afterwards when the agent's result has the verified tree.
 - The members above the slice stay in the chain. Once the slice has landed
   the new bottom is retargeted to the main branch and they form the next
   batch. A failed or paused member left at the bottom is not touched until it
@@ -501,8 +525,9 @@ the chain is held and its approved front is released as one batch:
 - A release in progress is stored on its members, so it survives a server
   restart. Its members have already passed the cooldown and terminal-state
   gates and are not held by them again. If anything else landed on the main branch
-  in between, or the forge refuses a merge, the member is brought up to date
-  with the main branch and waits for CI once before merging.
+  in between, or the forge refuses a merge that CRC cannot or could not fix
+  by restacking, the member is brought up to date with the main branch and
+  waits for CI once before merging.
 - While a release is in progress, **no other task in the repository is
   rebased**: tasks outside the chain, and tasks approved after the release
   started, wait and rebase once after the last member has landed instead of
@@ -519,10 +544,12 @@ the stack: its approval is withdrawn, its PR/MR is retargeted to the main
 branch, and it re-enters at the top of the stack if it is approved again.
 Removing or deleting a task leaves its commits in the branches above it (and
 the commits of the tasks below in its own branch), so those tasks each get a
-rebase agent told which branches' commits to drop. On GitLab with
+rebase agent told which branches' commits to drop. With
 `merge_method: "squash"` the same restack is required of the remaining stack
 after each merge that could not be followed by an immediate landing, because
-GitLab's server-side rebase cannot drop the parent's un-squashed commits.
+a forge's server-side rebase cannot drop the parent's un-squashed commits. A
+member of a release in progress does not act on it until it is the bottom of
+the chain, where it usually lands, or is restacked by CRC, without an agent.
 
 The Tasks page has a repository filter (kept in the URL as `?repo=`). With a
 repository selected the page is split in two: **Release candidates** on top

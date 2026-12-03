@@ -38,7 +38,7 @@ function candidate(id: string, minute: number, overrides: Partial<Task> = {}): T
       enteredAt: `2026-08-20T11:0${minute}:00.000Z`,
       state: "releasable",
       verified: { headSha: `head-${id}`, parentHeadSha: null },
-      landing: { mainSha: "main-tip", headSha: `head-${id}` },
+      landing: { mainSha: "main-tip", headSha: `head-${id}`, refusedHeadSha: null },
       releasing: null,
     },
     ...overrides,
