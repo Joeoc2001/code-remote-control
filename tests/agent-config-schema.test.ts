@@ -7,6 +7,11 @@ const base = {
   git: { email: "bot@example.com", username: "bot" },
 };
 
+const GEMINI_OAUTH = {
+  auth_method: "consumer",
+  token: { access_token: "ya29.access", refresh_token: "1//refresh", token_type: "Bearer", expiry: "2026-12-03T09:00:00Z" },
+};
+
 function resolve(file: Record<string, unknown>) {
   return resolveConfigFile(configFileSchema.parse({ ...base, ...file })).configurations;
 }
@@ -72,6 +77,93 @@ describe("agent selection in configurations", () => {
       () => resolve({ oauth: { accessToken: "token" }, configurations: [{ name: "gemini", agent: "antigravity" }] }),
       /Configuration 'gemini' uses the antigravity agent but has no gemini block and no top-level gemini default is set/,
     );
+  });
+
+  test("an antigravity configuration can sign in with a Google account token instead of an API key", () => {
+    const [resolved] = resolve({
+      configurations: [{ name: "subscription", agent: "antigravity", gemini: { oauth: GEMINI_OAUTH } }],
+    });
+
+    assert.deepEqual(resolved.agent === "antigravity" && resolved.gemini, { oauth: GEMINI_OAUTH });
+  });
+
+  test("the Google account token keeps every field of the captured file, including ones the schema does not name", () => {
+    const captured = {
+      ...GEMINI_OAUTH,
+      user_tier: "g1-pro-tier",
+      project_id: "my-project",
+      token: { ...GEMINI_OAUTH.token, id_token: "id", scope: "openid email" },
+    };
+    const [resolved] = resolve({ configurations: [{ name: "subscription", agent: "antigravity", gemini: { oauth: captured } }] });
+
+    assert.deepEqual(resolved.agent === "antigravity" && resolved.gemini, { oauth: captured });
+  });
+
+  test("antigravity configurations inherit a top-level Google account token", () => {
+    const [resolved] = resolve({ gemini: { oauth: GEMINI_OAUTH }, configurations: [{ name: "subscription", agent: "antigravity" }] });
+
+    assert.deepEqual(resolved.agent === "antigravity" && resolved.gemini, { oauth: GEMINI_OAUTH });
+  });
+
+  test("a configuration's own Google account token replaces the top-level one wholesale", () => {
+    const own = { auth_method: "gcp", project_id: "p", token: { refresh_token: "own-refresh" } };
+    const [resolved] = resolve({
+      gemini: { oauth: GEMINI_OAUTH },
+      configurations: [{ name: "subscription", agent: "antigravity", gemini: { oauth: own } }],
+    });
+
+    assert.deepEqual(resolved.agent === "antigravity" && resolved.gemini, { oauth: own });
+  });
+
+  test("a gemini block with both an API key and a Google account token is rejected", () => {
+    assert.throws(
+      () => resolve({ configurations: [{ name: "x", agent: "antigravity", gemini: { api_key: "key", oauth: GEMINI_OAUTH } }] }),
+      /a gemini block must set exactly one of api_key or oauth/,
+    );
+    assert.throws(
+      () => resolve({ oauth: { accessToken: "token" }, gemini: { api_key: "key", oauth: GEMINI_OAUTH }, configurations: [{ name: "x" }] }),
+      /a gemini block must set exactly one of api_key or oauth/,
+    );
+  });
+
+  test("a gemini block with neither an API key nor a Google account token is rejected", () => {
+    assert.throws(
+      () => resolve({ configurations: [{ name: "x", agent: "antigravity", gemini: {} }] }),
+      /a gemini block must set exactly one of api_key or oauth/,
+    );
+  });
+
+  test("mixing a top-level API key with a configuration's Google account token fails at load time, naming the configuration", () => {
+    for (const [topLevel, own] of [
+      [{ api_key: "key" }, { oauth: GEMINI_OAUTH }],
+      [{ oauth: GEMINI_OAUTH }, { api_key: "key" }],
+    ]) {
+      assert.throws(
+        () => resolve({ gemini: topLevel, configurations: [{ name: "mixed", agent: "antigravity", gemini: own }] }),
+        /Configuration 'mixed' ends up with both gemini\.api_key and gemini\.oauth once the top-level gemini default is merged in/,
+      );
+    }
+  });
+
+  test("a mixed top-level default does not break claude configurations that never use it", () => {
+    assert.doesNotThrow(() =>
+      resolve({
+        oauth: { accessToken: "token" },
+        gemini: { api_key: "key" },
+        configurations: [{ name: "claude", gemini: { oauth: GEMINI_OAUTH } }, { name: "api", agent: "antigravity" }],
+      }),
+    );
+  });
+
+  test("rejects a Google account token that could not sign in: no auth method, no token, or no refresh token", () => {
+    const withOauth = (oauth: unknown) => () => resolve({ configurations: [{ name: "x", agent: "antigravity", gemini: { oauth } }] });
+
+    assert.throws(withOauth({ token: GEMINI_OAUTH.token }));
+    assert.throws(withOauth({ auth_method: "", token: GEMINI_OAUTH.token }));
+    assert.throws(withOauth({ auth_method: "consumer" }));
+    assert.throws(withOauth({ auth_method: "consumer", token: { access_token: "ya29.access" } }));
+    assert.throws(withOauth({ auth_method: "consumer", token: { refresh_token: "" } }));
+    assert.throws(withOauth("1//refresh"));
   });
 
   test("an antigravity configuration does not need an oauth block", () => {

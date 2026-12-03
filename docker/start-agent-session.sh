@@ -55,6 +55,14 @@ has_previous_session() {
   esac
 }
 
+if [ "$AGENT" = "antigravity" ] && [ -z "${GEMINI_API_KEY:-}" ]; then
+  echo "Checking the Antigravity Google sign-in..."
+  if ! agy usage; then
+    echo "Error: Antigravity has no Gemini API key and its Google sign-in could not be verified -- either the sign-in was rejected or Google could not be reached. If it was a network problem, restart this container once the network is back; only if the sign-in is missing, revoked or expired, capture a fresh gemini.oauth token for this configuration and recreate the container" >&2
+    exit 1
+  fi
+fi
+
 if has_previous_session; then
   if previous_task_finished; then
     echo "Found a previous $AGENT_LABEL transcript for a task that already finished -- reopening it without prompting the agent..."

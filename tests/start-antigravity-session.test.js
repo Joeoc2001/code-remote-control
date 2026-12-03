@@ -84,6 +84,58 @@ describe("start-agent-session.sh launching Antigravity", () => {
   });
 });
 
+describe("start-agent-session.sh checking the Antigravity Google sign-in", () => {
+  test("checks the sign-in with agy usage before launching when no Gemini API key is set", () => {
+    const result = startAntigravity({ initialPrompt: "task", agyUsageOutput: "Plan: Google AI Pro" });
+
+    assert.equal(result.error, null);
+    assert.deepEqual(result.agyUsageArgv, ["usage"]);
+    assert.match(result.stdout, /Checking the Antigravity Google sign-in/);
+    assert.match(result.stdout, /Plan: Google AI Pro/);
+    assert.deepEqual(result.claudeArgv, ["--dangerously-skip-permissions", "--prompt-interactive", "task"]);
+  });
+
+  test("exits non-zero without starting a session when the sign-in cannot be verified, relaying the CLI's message", () => {
+    const result = startAntigravity({
+      initialPrompt: "task",
+      agyUsageExitStatus: 1,
+      agyUsageOutput: "Error: Please sign in to view account usage.",
+    });
+
+    assert.notEqual(result.error, null);
+    assert.equal(result.error.status, 1);
+    assert.match(result.stdout, /Error: Please sign in to view account usage\./);
+    assert.match(String(result.error.stderr), /Google sign-in could not be verified -- either the sign-in was rejected or Google could not be reached\. If it was a network problem, restart this container once the network is back; only if the sign-in is missing, revoked or expired, capture a fresh gemini\.oauth token/);
+    assert.equal(result.tmuxArgv, null);
+    assert.equal(result.claudeArgv, null);
+    assert.equal(result.sessionStartedAt, null);
+  });
+
+  test("refuses to resume a previous conversation when the sign-in cannot be verified", () => {
+    const result = startAntigravity({ lastConversations: WORKSPACE_CONVERSATION, agyUsageExitStatus: 1 });
+
+    assert.notEqual(result.error, null);
+    assert.equal(result.tmuxArgv, null);
+  });
+
+  test("skips the sign-in check for a container that authenticates with a Gemini API key", () => {
+    const result = startAntigravity({ initialPrompt: "task", geminiApiKey: "gemini-key", agyUsageExitStatus: 1 });
+
+    assert.equal(result.error, null);
+    assert.equal(result.agyUsageArgv, null);
+    assert.doesNotMatch(result.stdout, /Google sign-in/);
+    assert.deepEqual(result.claudeArgv, ["--dangerously-skip-permissions", "--prompt-interactive", "task"]);
+  });
+
+  test("never runs the sign-in check for a claude container", () => {
+    const result = startSession({ agent: "claude", initialPrompt: "task" });
+
+    assert.equal(result.error, null);
+    assert.equal(result.agyUsageArgv, null);
+    assert.doesNotMatch(result.stdout, /Google sign-in/);
+  });
+});
+
 describe("start-agent-session.sh choosing the agent", () => {
   test("launches claude, not agy, for a claude container even when an Antigravity conversation exists", () => {
     const result = startSession({ agent: "claude", lastConversations: WORKSPACE_CONVERSATION, initialPrompt: "task" });

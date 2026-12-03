@@ -35,6 +35,15 @@ printf '%s' "\${CRC_INITIAL_PROMPT-}" > "$CRC_TEST_DIR/claude-initial-prompt-env
 exit "\${CRC_TEST_CLAUDE_EXIT_STATUS:-0}"
 `;
 
+const AGY_STUB = `#!/bin/bash
+${RECORD_ARGV}
+if [ "$1" = "usage" ]; then
+  record_argv "$CRC_TEST_DIR/agy-usage-argv" "$@"
+  printf '%s\\n' "\${CRC_TEST_AGY_USAGE_OUTPUT:-Signed in}"
+  exit "\${CRC_TEST_AGY_USAGE_EXIT_STATUS:-0}"
+fi
+${CLAUDE_STUB.split("\n").slice(1).join("\n")}`;
+
 function writeStub(dir, name, body) {
   const file = path.join(dir, name);
   writeFileSync(file, body);
@@ -50,11 +59,15 @@ function prepare({
   claudeExitStatus,
   agent = "claude",
   lastConversations,
+  geminiApiKey,
+  agyUsageExitStatus,
+  agyUsageOutput,
 }) {
   const root = mkdtempSync(path.join(os.tmpdir(), "crc-session-test-"));
   const bin = path.join(root, "bin");
   mkdirSync(bin);
-  writeStub(bin, agent === "antigravity" ? "agy" : "claude", CLAUDE_STUB);
+  if (agent === "antigravity") writeStub(bin, "agy", AGY_STUB);
+  else writeStub(bin, "claude", CLAUDE_STUB);
 
   const transcriptDir = path.join(root, "projects", "-workspace");
   if (createTranscriptDir) {
@@ -90,6 +103,9 @@ function prepare({
   if (agent !== null) env.CRC_AGENT = agent;
   if (initialPrompt !== undefined) env.CRC_INITIAL_PROMPT = initialPrompt;
   if (claudeExitStatus !== undefined) env.CRC_TEST_CLAUDE_EXIT_STATUS = String(claudeExitStatus);
+  if (geminiApiKey !== undefined) env.GEMINI_API_KEY = geminiApiKey;
+  if (agyUsageExitStatus !== undefined) env.CRC_TEST_AGY_USAGE_EXIT_STATUS = String(agyUsageExitStatus);
+  if (agyUsageOutput !== undefined) env.CRC_TEST_AGY_USAGE_OUTPUT = agyUsageOutput;
 
   return { root, bin, transcriptDir, env };
 }
@@ -110,6 +126,7 @@ function collect(root) {
   return {
     tmuxArgv: read("tmux-argv", readArgv),
     claudeArgv: read("claude-argv", readArgv),
+    agyUsageArgv: read("agy-usage-argv", readArgv),
     claudeResumePromptEnv: read("claude-resume-prompt-env", (file) => readFileSync(file, "utf-8")),
     claudeInitialPromptEnv: read("claude-initial-prompt-env", (file) => readFileSync(file, "utf-8")),
     sessionStartedAt: read("crc-session-started-at", (file) => readFileSync(file, "utf-8")),
