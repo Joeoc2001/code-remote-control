@@ -19,6 +19,12 @@ const PHASE_STYLES: Record<TaskPhase, { label: string; className: string; dotCla
     dotClassName: "bg-amber-300",
     pulse: true,
   },
+  rebasing: {
+    label: "Rebasing",
+    className: "border-amber-800/80 bg-amber-500/10 text-amber-300",
+    dotClassName: "bg-amber-300",
+    pulse: true,
+  },
   waiting_approval: {
     label: "Needs approval",
     className: "border-violet-800/80 bg-violet-500/10 text-violet-300",

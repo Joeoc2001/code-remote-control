@@ -75,6 +75,8 @@ describe("mapPullRequestNode", () => {
       hasConflicts: false,
       needsRebase: false,
       mergeStateKnown: true,
+      rebaseInProgress: false,
+      rebaseError: null,
       humanApprovedAt: null,
       hasUnresolvedComments: false,
       hasPlaceholderComment: false,

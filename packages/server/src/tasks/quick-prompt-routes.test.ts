@@ -133,6 +133,7 @@ describe("quick-prompt routes", () => {
       approvalCancelledAt: null,
       releaseCandidate: null,
       restack: null,
+      forgeRebase: null,
       activeContainerId: null,
       activeStep: null,
       attemptsByStep: { create_issue: 0, implement: 0, fix_ci: 0, rebase: 0, review: 0, address_comments: 0 },

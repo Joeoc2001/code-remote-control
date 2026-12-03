@@ -276,6 +276,28 @@ describe("TaskStore", () => {
     });
   }
 
+  it("loads a task stored before forge rebases were recorded with none requested", () => {
+    const stateDir = makeStateDir();
+    const { forgeRebase: _forgeRebase, ...stored } = makeTask();
+    writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([stored]), "utf-8");
+    const [task] = new TaskStore(stateDir).list();
+    assert.equal(task.forgeRebase, null);
+  });
+
+  it("round-trips a recorded forge rebase", () => {
+    const stateDir = makeStateDir();
+    const forgeRebase = { headSha: "abc123", requestedAt: "2026-08-20T12:00:00.000Z" };
+    new TaskStore(stateDir).save(makeTask({ forgeRebase }));
+    assert.deepEqual(new TaskStore(stateDir).list()[0].forgeRebase, forgeRebase);
+  });
+
+  it("fails loudly on a task with a malformed forgeRebase", () => {
+    const stateDir = makeStateDir();
+    const forgeRebase = { headSha: "abc123" };
+    writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([{ ...makeTask(), forgeRebase }]), "utf-8");
+    assert.throws(() => new TaskStore(stateDir), /task task-1 has an invalid forgeRebase/);
+  });
+
   it("fails loudly on a task with a malformed restack", () => {
     const stateDir = makeStateDir();
     const restack = { excludeBranches: "feature" };

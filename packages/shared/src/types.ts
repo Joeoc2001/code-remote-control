@@ -338,6 +338,8 @@ export interface RepoReviewRequest {
   hasConflicts: boolean;
   needsRebase: boolean;
   mergeStateKnown: boolean;
+  rebaseInProgress: boolean;
+  rebaseError: string | null;
   humanApprovedAt: string | null;
   hasUnresolvedComments: boolean;
   hasPlaceholderComment: boolean;
@@ -351,6 +353,7 @@ export type TaskPhase =
   | "spawning"
   | "agent_running"
   | "waiting_ci"
+  | "rebasing"
   | "waiting_approval"
   | "waiting_release"
   | "merging"
@@ -424,6 +427,11 @@ export interface TaskRestack {
   requestedAt: string;
 }
 
+export interface TaskForgeRebase {
+  headSha: string;
+  requestedAt: string;
+}
+
 export interface TaskReviewRequestRef {
   id: string;
   url: string;
@@ -460,6 +468,7 @@ export interface Task {
   approvalCancelledAt: string | null;
   releaseCandidate: ReleaseCandidate | null;
   restack: TaskRestack | null;
+  forgeRebase: TaskForgeRebase | null;
   activeContainerId: string | null;
   activeStep: TaskStep | null;
   attemptsByStep: Record<TaskStep, number>;

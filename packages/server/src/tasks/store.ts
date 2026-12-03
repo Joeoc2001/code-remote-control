@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ClosureNotice, ReleaseCandidate, ReleaseState, Task, TaskApproval, TaskAttempt, TaskRestack } from "../types.js";
+import type { ClosureNotice, ReleaseCandidate, ReleaseState, Task, TaskApproval, TaskAttempt, TaskForgeRebase, TaskRestack } from "../types.js";
 
 function isMissingFileError(err: unknown): boolean {
   return (err as NodeJS.ErrnoException).code === "ENOENT";
@@ -12,8 +12,8 @@ type StoredAttempt = Omit<TaskAttempt, "pokeCount" | "lastPokedAt" | "resumedAt"
 type StoredReleaseCandidate = Omit<ReleaseCandidate, "releasing" | "state"> &
   Partial<Pick<ReleaseCandidate, "releasing" | "state">>;
 
-type StoredTask = Omit<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "releaseCandidate" | "restack" | "attempts"> &
-  Partial<Pick<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "restack">> & {
+type StoredTask = Omit<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "releaseCandidate" | "restack" | "forgeRebase" | "attempts"> &
+  Partial<Pick<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "restack" | "forgeRebase">> & {
     attempts: StoredAttempt[];
     releaseCandidate?: StoredReleaseCandidate | null;
   };
@@ -84,6 +84,15 @@ function isValidRestack(restack: TaskRestack | null): boolean {
   );
 }
 
+function isValidForgeRebase(forgeRebase: TaskForgeRebase | null): boolean {
+  if (forgeRebase === null) return true;
+  return (
+    typeof forgeRebase === "object" &&
+    typeof forgeRebase.headSha === "string" &&
+    typeof forgeRebase.requestedAt === "string"
+  );
+}
+
 function migrateReleaseCandidate(stored: StoredReleaseCandidate | null | undefined): ReleaseCandidate | null {
   if (stored === null || stored === undefined) return null;
   return { ...stored, state: stored.state === undefined ? "pending" : stored.state, releasing: stored.releasing ?? null };
@@ -101,6 +110,7 @@ function migrateTask(stored: StoredTask, tasksPath: string): Task {
     approvalCancelledAt: stored.approvalCancelledAt ?? null,
     releaseCandidate: migrateReleaseCandidate(stored.releaseCandidate),
     restack: stored.restack ?? null,
+    forgeRebase: stored.forgeRebase ?? null,
   };
   if (
     !Array.isArray(task.completedStages) ||
@@ -129,6 +139,9 @@ function migrateTask(stored: StoredTask, tasksPath: string): Task {
   }
   if (!isValidRestack(task.restack)) {
     throw new Error(`Task store file ${tasksPath} is malformed: task ${task.id} has an invalid restack`);
+  }
+  if (!isValidForgeRebase(task.forgeRebase)) {
+    throw new Error(`Task store file ${tasksPath} is malformed: task ${task.id} has an invalid forgeRebase`);
   }
   if (task.quickPromptId !== null && typeof task.quickPromptId !== "string") {
     throw new Error(`Task store file ${tasksPath} is malformed: task ${task.id} has an invalid quickPromptId`);
