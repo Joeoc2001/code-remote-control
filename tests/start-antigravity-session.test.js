@@ -95,7 +95,7 @@ describe("start-agent-session.sh checking the Antigravity Google sign-in", () =>
     assert.deepEqual(result.claudeArgv, ["--dangerously-skip-permissions", "--prompt-interactive", "task"]);
   });
 
-  test("exits non-zero without starting a session when the sign-in is rejected, relaying the CLI's message", () => {
+  test("exits non-zero without starting a session when the sign-in cannot be verified, relaying the CLI's message", () => {
     const result = startAntigravity({
       initialPrompt: "task",
       agyUsageExitStatus: 1,
@@ -105,13 +105,13 @@ describe("start-agent-session.sh checking the Antigravity Google sign-in", () =>
     assert.notEqual(result.error, null);
     assert.equal(result.error.status, 1);
     assert.match(result.stdout, /Error: Please sign in to view account usage\./);
-    assert.match(String(result.error.stderr), /Google sign-in was rejected -- capture a fresh gemini\.oauth token/);
+    assert.match(String(result.error.stderr), /Google sign-in could not be verified -- either the sign-in was rejected or Google could not be reached\. If it was a network problem, restart this container once the network is back; only if the sign-in is missing, revoked or expired, capture a fresh gemini\.oauth token/);
     assert.equal(result.tmuxArgv, null);
     assert.equal(result.claudeArgv, null);
     assert.equal(result.sessionStartedAt, null);
   });
 
-  test("refuses to resume a previous conversation when the sign-in is rejected", () => {
+  test("refuses to resume a previous conversation when the sign-in cannot be verified", () => {
     const result = startAntigravity({ lastConversations: WORKSPACE_CONVERSATION, agyUsageExitStatus: 1 });
 
     assert.notEqual(result.error, null);

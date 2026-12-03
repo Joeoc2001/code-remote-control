@@ -173,8 +173,12 @@ itself, so the copy in the configuration only needs a valid refresh token. The
 subscription quota is shared by every container signed in to the same account.
 A signed-out `agy` waits at a login screen instead of exiting, so a container
 with no `GEMINI_API_KEY` runs `agy usage` before starting the session and exits
-with the CLI's message if the sign-in is missing, revoked or expired — capture
-a fresh token and recreate the container.
+with the CLI's message if the sign-in could not be verified. `agy usage` fails
+the same way whether the sign-in was rejected or Google could not be reached,
+so if it was a network problem (for example, after a host reboot before the
+network is up), restart the container once the network is back. Only if the
+sign-in is missing, revoked or expired, capture a fresh token and recreate the
+container — recreating it discards the work in `/workspace`.
 
 The optional `antigravity` block is merged into the container's
 `~/.gemini/antigravity-cli/settings.json`; the server forces
