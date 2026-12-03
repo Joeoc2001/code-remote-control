@@ -5330,6 +5330,29 @@ describe("scheduler: release-candidate stack", () => {
     assert.deepEqual(harness.restacked, []);
   });
 
+  it("retries the merge of an up-to-date squash member at the same head after a failed merge call, without restacking it", async () => {
+    const task = landedCandidate("13", { mainSha: "main-tip" });
+    const harness = makeHarness({
+      tasks: [task],
+      snapshot: [pullRequest("13")],
+      forgeApprovedIds: ["13"],
+      configFile: SQUASH_CONFIG,
+      mergeError: new Error("502 Bad Gateway"),
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.error, "502 Bad Gateway");
+    assert.deepEqual(task.releaseCandidate?.landing, { mainSha: "main-tip", headSha: "head-13", refusedHeadSha: "head-13" });
+
+    harness.options.mergeError = undefined;
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["13"]);
+    assert.deepEqual(harness.restacked, []);
+    assert.deepEqual(harness.rebased, []);
+    assert.deepEqual(harness.created, []);
+  });
+
   it("restacks a squash member once after the forge refused its merge, then merges it without a rebase or a CI wait", async () => {
     const task = landedCandidate("13", { mainSha: "main-tip" });
     const snapshot = stackedPullRequests(["13"]);

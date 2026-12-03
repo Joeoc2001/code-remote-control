@@ -506,8 +506,8 @@ the chain is held and its approved front is released as one batch:
   or restack that changed no file) still merges without a CI wait.
 - With `merge_method: "squash"` on GitHub, a task in the release that the
   forge will not merge as it stands (it reports conflicts with the squashed
-  commit, or it refused the merge, for example because the branch must be up
-  to date) is **restacked by CRC itself**: one new commit carrying the task's
+  commit, or it refused the merge while the forge reports the branch as
+  behind the main branch) is **restacked by CRC itself**: one new commit carrying the task's
   verified tree, parented on the main branch's tip, is force-pushed to its
   branch. Nothing about its content changes, so its review and approval carry
   over to the new head and it merges without an agent, a rebase or a CI wait.
@@ -518,6 +518,10 @@ the chain is held and its approved front is released as one batch:
   anyway. GitLab has no API to create a commit from an existing tree, so
   there a conflicting task still gets the restack agent, but merges without a
   CI wait afterwards when the agent's result has the verified tree.
+- A refused merge of a task that neither conflicts nor is behind (a forge
+  error, a rate limit, a failing required check) is not restacked: the merge
+  is retried at the same head on the next tick, and a second refusal drops the
+  shortcut.
 - The members above the slice stay in the chain. Once the slice has landed
   the new bottom is retargeted to the main branch and they form the next
   batch. A failed or paused member left at the bottom is not touched until it

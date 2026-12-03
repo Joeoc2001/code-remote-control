@@ -155,7 +155,8 @@ async function landingOutcome(task: Task, reviewRequest: RepoReviewRequest, stac
   if ((await stack.mainTipSha()) !== landing.mainSha) return "none";
   if (landing.headSha !== headSha && !(await stack.sameTree(landing.headSha, headSha))) return "none";
   const { refusedHeadSha } = landing;
-  if (!reviewRequest.hasConflicts && refusedHeadSha !== headSha) return "landed";
+  const refusedWhileBehind = refusedHeadSha === headSha && reviewRequest.needsRebase;
+  if (!reviewRequest.hasConflicts && !refusedWhileBehind) return "landed";
   const restackSpent = refusedHeadSha !== null && refusedHeadSha !== headSha;
   if (restackSpent || task.repoSource !== "github" || !(await stack.mergesBySquash())) return "none";
   return "restack";

@@ -1481,6 +1481,11 @@ describe("decide: release-candidate stack", () => {
       assert.deepEqual(await decide(refusedAt("abc123"), stale(), noDiffFetch, squashing()), RESTACK);
     });
 
+    it("retries the merge of a refused member that is neither conflicting nor behind, instead of restacking it", async () => {
+      const upToDate = stale({ needsRebase: false });
+      assert.deepEqual(await decide(refusedAt("abc123"), upToDate, noDiffFetch, squashing()), { kind: "merge" });
+    });
+
     it("restacks a conflicting head that differs from the verified one only by commit", async () => {
       const stack = squashing({ sameTree: sameTreeAs("abc123", "def456") });
       const decision = await decide(landed(), stale({ headSha: "def456", hasConflicts: true }), noDiffFetch, stack);
