@@ -73,6 +73,7 @@ describe("approval poll", () => {
 
   const BUSY_TASKS: Array<{ name: string; task: Partial<Task> }> = [
     { name: "waiting on CI", task: { phase: "waiting_ci" } },
+    { name: "waiting on a forge rebase", task: { phase: "rebasing" } },
     { name: "still being reviewed for the first time", task: { phase: "spawning", lastReviewedSha: null } },
     {
       name: "running an agent",

@@ -41,6 +41,7 @@ export type {
   Task,
   TaskApproval,
   TaskAttempt,
+  TaskForgeRebase,
   TaskPhase,
   TaskReviewRequestRef,
   TaskRestack,

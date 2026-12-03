@@ -6,6 +6,7 @@ export const PER_STEP_SPAWN_CAP = 3;
 export const TOTAL_SPAWN_CAP = 12;
 export const REVIEW_CYCLE_CAP = 3;
 export const NIT_THREAD_REVIEW_LIMIT = 2;
+export const FORGE_REBASE_TIMEOUT_MS = 5 * 60 * 1000;
 
 if (NIT_THREAD_REVIEW_LIMIT >= REVIEW_CYCLE_CAP) {
   throw new Error(
@@ -15,6 +16,7 @@ if (NIT_THREAD_REVIEW_LIMIT >= REVIEW_CYCLE_CAP) {
 
 const PER_STEP_CAPPED_STEPS: readonly TaskStep[] = ["fix_ci", "rebase"];
 const REVIEW_CYCLE_STEPS: readonly TaskStep[] = ["review", "address_comments"];
+const APPROVAL_STAGE_PHASES: readonly TaskPhase[] = ["waiting_approval", "waiting_release"];
 
 export interface StackContext {
   position: "standalone" | "bottom" | "stacked";
@@ -22,6 +24,7 @@ export interface StackContext {
   parentSettled: boolean;
   releaseInProgress: boolean;
   mainTipSha(): Promise<string>;
+  now(): Date;
 }
 
 export const STANDALONE_STACK: StackContext = {
@@ -32,6 +35,7 @@ export const STANDALONE_STACK: StackContext = {
   mainTipSha: async () => {
     throw new Error("A standalone task has no release-candidate landing to check against the main branch");
   },
+  now: () => new Date(),
 };
 
 export type TaskDecision =
@@ -72,7 +76,7 @@ function trailingReviewCycles(task: Task): number {
 
 function reviewCycleExhausted(task: Task, step: TaskStep): boolean {
   if (step !== "address_comments") return false;
-  if (task.phase === "waiting_approval" || task.phase === "waiting_release") return false;
+  if (APPROVAL_STAGE_PHASES.includes(task.phase)) return false;
   return trailingReviewCycles(task) >= REVIEW_CYCLE_CAP;
 }
 
@@ -104,7 +108,11 @@ function spawn(
 }
 
 export const WAITING_FOR_PARENT: TaskDecision = { kind: "noop", phase: "waiting_release" };
-const HELD_FOR_RELEASE: TaskDecision = { kind: "noop", phase: null };
+const REBASING: TaskDecision = { kind: "noop", phase: "rebasing" };
+
+function waitKeepingApprovalStage(task: Task, phase: TaskPhase): TaskDecision {
+  return { kind: "noop", phase: APPROVAL_STAGE_PHASES.includes(task.phase) ? task.phase : phase };
+}
 
 export function isReleasing(task: Task): boolean {
   return (task.releaseCandidate?.releasing ?? null) !== null;
@@ -115,12 +123,15 @@ function rebaseDecision(task: Task, reviewRequest: RepoReviewRequest, stack: Sta
   const { headSha } = reviewRequest;
   const needsAgent = task.restack !== null || reviewRequest.hasConflicts;
   if (!needsAgent && !reviewRequest.needsRebase) return null;
-  if (stack.releaseInProgress && !isReleasing(task)) return HELD_FOR_RELEASE;
+  if (stack.releaseInProgress && !isReleasing(task)) return waitKeepingApprovalStage(task, "waiting_release");
   if (!stack.parentSettled) return WAITING_FOR_PARENT;
-  if (needsAgent) return spawn(task, "rebase", headSha);
-  return task.releaseCandidate !== null || task.repoSource === "gitlab"
-    ? { kind: "forge_rebase", headSha }
-    : spawn(task, "rebase", headSha);
+  const forgeCanRebase = task.releaseCandidate !== null || task.repoSource === "gitlab";
+  if (needsAgent || !forgeCanRebase) return spawn(task, "rebase", headSha);
+  const requested = task.forgeRebase?.headSha === headSha ? task.forgeRebase : null;
+  if (requested === null) return { kind: "forge_rebase", headSha };
+  if (reviewRequest.rebaseInProgress) return REBASING;
+  const timedOut = stack.now().getTime() - timestampMs(requested.requestedAt) >= FORGE_REBASE_TIMEOUT_MS;
+  return reviewRequest.rebaseError !== null || timedOut ? spawn(task, "rebase", headSha) : REBASING;
 }
 
 async function hasLanded(task: Task, reviewRequest: RepoReviewRequest, stack: StackContext): Promise<boolean> {
@@ -141,7 +152,7 @@ function ciAndRebaseDecision(task: Task, reviewRequest: RepoReviewRequest, stack
   }
 
   if (!reviewRequest.mergeStateKnown) {
-    return { kind: "noop", phase: null };
+    return waitKeepingApprovalStage(task, "waiting_ci");
   }
 
   return rebaseDecision(task, reviewRequest, stack);

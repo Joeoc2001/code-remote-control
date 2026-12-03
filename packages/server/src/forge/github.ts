@@ -339,6 +339,8 @@ export function mapPullRequestNode(node: GitHubPullRequestNode, viewerLogin: str
     hasConflicts: node.mergeable === "CONFLICTING",
     needsRebase: node.mergeStateStatus === "BEHIND" || node.viewerCanUpdateBranch,
     mergeStateKnown: node.mergeable !== "UNKNOWN" && node.mergeStateStatus !== "UNKNOWN",
+    rebaseInProgress: false,
+    rebaseError: null,
     humanApprovedAt: latestHumanApprovalAt(node, viewerLogin),
     hasUnresolvedComments: node.reviewThreads.nodes.some((thread) => !thread.isResolved),
     hasPlaceholderComment: [

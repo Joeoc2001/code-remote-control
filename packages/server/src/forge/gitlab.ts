@@ -310,6 +310,8 @@ export interface GitLabMergeRequestDetail {
   sha: string;
   has_conflicts: boolean;
   diverged_commits_count?: number;
+  rebase_in_progress?: boolean;
+  merge_error?: string | null;
   detailed_merge_status?: string;
   merge_status?: string;
   head_pipeline: { status: string } | null;
@@ -379,6 +381,8 @@ export function mapMergeRequestDetail(
     hasConflicts: detail.has_conflicts,
     needsRebase: (detail.diverged_commits_count ?? 0) > 0,
     mergeStateKnown: !UNSETTLED_MERGE_STATUSES.has(mergeStatus),
+    rebaseInProgress: detail.rebase_in_progress ?? false,
+    rebaseError: detail.merge_error?.trim() || null,
     humanApprovedAt,
     hasUnresolvedComments: discussions.hasUnresolvedComments,
     hasPlaceholderComment: discussions.hasPlaceholderComment,
@@ -393,7 +397,7 @@ async function buildMergeRequest(
   const [detailResponse, discussions, humanApprovedAt] = await Promise.all([
     gitlabRequest(
       "GET",
-      `${apiBase}/api/v4/projects/${encodedProject}/merge_requests/${mergeRequestIid}?include_diverged_commits_count=true`,
+      `${apiBase}/api/v4/projects/${encodedProject}/merge_requests/${mergeRequestIid}?include_diverged_commits_count=true&include_rebase_in_progress=true`,
     ),
     fetchDiscussionSummary(apiBase, encodedProject, mergeRequestIid),
     fetchHumanApprovedAt(apiBase, encodedProject, mergeRequestIid),

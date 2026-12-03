@@ -93,10 +93,33 @@ describe("mapMergeRequestDetail", () => {
       hasConflicts: false,
       needsRebase: false,
       mergeStateKnown: true,
+      rebaseInProgress: false,
+      rebaseError: null,
       humanApprovedAt: "2026-03-01T12:00:00Z",
       hasUnresolvedComments: false,
       hasPlaceholderComment: false,
     });
+  });
+
+  it("reports a rebase GitLab is still running", () => {
+    const item = mapMergeRequestDetail(makeDetail({ rebase_in_progress: true }), noDiscussionFlags, null);
+    assert.equal(item.rebaseInProgress, true);
+    assert.equal(item.rebaseError, null);
+  });
+
+  it("reports the error a failed rebase left on the merge request", () => {
+    const item = mapMergeRequestDetail(
+      makeDetail({ rebase_in_progress: false, merge_error: "Rebase failed: Rebase locally, resolve all conflicts, then push the branch." }),
+      noDiscussionFlags,
+      null,
+    );
+    assert.equal(item.rebaseInProgress, false);
+    assert.equal(item.rebaseError, "Rebase failed: Rebase locally, resolve all conflicts, then push the branch.");
+  });
+
+  it("treats a null or blank merge error as no rebase error", () => {
+    assert.equal(mapMergeRequestDetail(makeDetail({ merge_error: null }), noDiscussionFlags, null).rebaseError, null);
+    assert.equal(mapMergeRequestDetail(makeDetail({ merge_error: "  " }), noDiscussionFlags, null).rebaseError, null);
   });
 
   it("maps the source branch and flags merge requests from forks", () => {

@@ -9,7 +9,7 @@ export const APPROVAL_POLL_INTERVAL_MS = 30_000;
 
 export type ApprovalPollDeps = Pick<SchedulerDeps, "store" | "getForge" | "broadcastTaskUpdated" | "now">;
 
-const IDLE_PHASES: readonly TaskPhase[] = ["waiting_ci", "waiting_approval", "waiting_release"];
+const IDLE_PHASES: readonly TaskPhase[] = ["waiting_ci", "rebasing", "waiting_approval", "waiting_release"];
 
 interface Sighting {
   taskId: string;

@@ -37,6 +37,8 @@ function reviewRequest(number: number, title: string): RepoReviewRequest {
     hasConflicts: false,
     needsRebase: false,
     mergeStateKnown: true,
+    rebaseInProgress: false,
+    rebaseError: null,
     humanApprovedAt: null,
     hasUnresolvedComments: false,
     hasPlaceholderComment: false,

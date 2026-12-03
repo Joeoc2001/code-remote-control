@@ -305,6 +305,7 @@ function startNextStage(deps: SchedulerDeps, task: Task, workItem: RepoWorkItem)
   task.lastReviewedDiffHash = null;
   task.approval = null;
   task.approvalCancelledAt = null;
+  task.forgeRebase = null;
   task.mergedAt = null;
   task.attemptsByStep = Object.fromEntries(TASK_STEPS.map((step) => [step, 0])) as Record<TaskStep, number>;
   task.consecutiveErrors = 0;
@@ -648,6 +649,15 @@ function adoptRebasedHead(deps: SchedulerDeps, task: Task, reviewRequest: RepoRe
   saveTask(deps, task);
 }
 
+function settleForgeRebase(deps: SchedulerDeps, task: Task, reviewRequest: RepoReviewRequest): void {
+  if (task.forgeRebase === null) return;
+  const headMoved = task.forgeRebase.headSha !== reviewRequest.headSha;
+  const upToDate = reviewRequest.mergeStateKnown && !reviewRequest.needsRebase;
+  if (!headMoved && !upToDate) return;
+  task.forgeRebase = null;
+  saveTask(deps, task);
+}
+
 type RepoRef = Pick<Task, "repoSource" | "repoFullName">;
 
 interface RepoPass {
@@ -810,7 +820,8 @@ async function executeDecision(
         task.approval.carriesTo = null;
         task.approval.rebasingFrom = decision.headSha;
       }
-      task.phase = "waiting_ci";
+      task.forgeRebase = { headSha: decision.headSha, requestedAt: deps.now().toISOString() };
+      task.phase = "rebasing";
       clearTaskError(task);
       saveTask(deps, task);
       return;
@@ -881,7 +892,7 @@ async function stackContextFor(
   const releaseInProgress = candidates.some(isReleasing);
   const index = candidates.findIndex((candidate) => candidate.id === task.id);
   if (index === -1 && task.restack === null) {
-    return { stack: { ...STANDALONE_STACK, releaseInProgress }, parentHeadSha: null };
+    return { stack: { ...STANDALONE_STACK, releaseInProgress, now: deps.now }, parentHeadSha: null };
   }
   if (index <= 0) {
     return {
@@ -891,6 +902,7 @@ async function stackContextFor(
         parentSettled: true,
         releaseInProgress,
         mainTipSha,
+        now: deps.now,
       },
       parentHeadSha: null,
     };
@@ -904,6 +916,7 @@ async function stackContextFor(
       parentSettled: parentState !== null,
       releaseInProgress,
       mainTipSha,
+      now: deps.now,
     },
     parentHeadSha: parentState?.headSha ?? null,
   };
@@ -1154,7 +1167,10 @@ export async function runTaskSchedulerTick(deps: SchedulerDeps): Promise<void> {
             (await forge.getReviewRequest(repoFullName, linkedId));
         }
         if (!isSchedulable(task)) continue;
-        if (reviewRequest) adoptRebasedHead(deps, task, reviewRequest);
+        if (reviewRequest) {
+          adoptRebasedHead(deps, task, reviewRequest);
+          settleForgeRebase(deps, task, reviewRequest);
+        }
         const { stack, parentHeadSha } = await stackContextFor(deps, forge, task, settled, defaultBranch);
         const decision = await decide(task, reviewRequest, diffHashFetcher(forge, task), stack);
         if (reviewRequest && task.restack === null && reachedApprovalStage(decision)) {

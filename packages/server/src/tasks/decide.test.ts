@@ -4,16 +4,19 @@ import type { RepoReviewRequest, Task, TaskAttempt } from "../types.js";
 import {
   completedReviews,
   decide,
+  FORGE_REBASE_TIMEOUT_MS,
   NIT_THREAD_REVIEW_LIMIT,
   PER_STEP_SPAWN_CAP,
   reachedApprovalStage,
   REVIEW_CYCLE_CAP,
   type StackContext,
+  STANDALONE_STACK,
   TOTAL_SPAWN_CAP,
 } from "./decide.js";
 import { makeAttempt, makeLinkedTask, makeReviewRequest, makeTask, makeTextTask } from "../testing/fixtures.js";
 import { makeNewTask } from "./new-task.js";
 
+const NOW = new Date("2026-08-20T12:00:00.000Z");
 const CHANGED_DIFF = "sha256-of-a-different-diff";
 const REVIEWED_DIFF = "sha256-of-the-reviewed-diff";
 
@@ -368,8 +371,118 @@ describe("decide: unknown merge state", () => {
   it("waits until the forge has computed mergeability", async () => {
     assert.deepEqual(
       await decide(makeLinkedTask(), makeReviewRequest({ mergeStateKnown: false }), noDiffFetch),
-      { kind: "noop", phase: null },
+      { kind: "noop", phase: "waiting_ci" },
     );
+  });
+
+  for (const stale of ["spawning", "agent_running", "rebasing"] as const) {
+    it(`replaces a stale '${stale}' label while it waits`, async () => {
+      const decision = await decide(makeLinkedTask({ phase: stale }), makeReviewRequest({ mergeStateKnown: false }), noDiffFetch);
+      assert.deepEqual(decision, { kind: "noop", phase: "waiting_ci" });
+    });
+  }
+
+  for (const kept of ["waiting_approval", "waiting_release"] as const) {
+    it(`keeps a task in '${kept}' there while it waits`, async () => {
+      const decision = await decide(makeLinkedTask({ phase: kept }), makeReviewRequest({ mergeStateKnown: false }), noDiffFetch);
+      assert.deepEqual(decision, { kind: "noop", phase: kept });
+    });
+  }
+});
+
+describe("decide: the outcome of a requested forge rebase", () => {
+  const REQUESTED_AT = "2026-08-20T11:59:00.000Z";
+  const requested = (overrides: Partial<Task> = {}) =>
+    makeLinkedTask({ repoSource: "gitlab", forgeRebase: { headSha: "abc123", requestedAt: REQUESTED_AT }, ...overrides });
+  const behind = (overrides: Partial<RepoReviewRequest> = {}) =>
+    makeReviewRequest({ kind: "merge_request", needsRebase: true, ...overrides });
+  const at = (now: Date): StackContext => ({ ...STANDALONE_STACK, now: () => now });
+  const REBASING = { kind: "noop", phase: "rebasing" };
+  const REBASE_AGENT = { kind: "spawn", step: "rebase", headShaBefore: "abc123", diffHashBefore: null };
+  const timeoutAt = new Date(Date.parse(REQUESTED_AT) + FORGE_REBASE_TIMEOUT_MS);
+
+  it("requests the rebase when none was requested for this head", async () => {
+    const task = makeLinkedTask({ repoSource: "gitlab" });
+    assert.deepEqual(await decide(task, behind(), noDiffFetch, at(NOW)), { kind: "forge_rebase", headSha: "abc123" });
+  });
+
+  it("does not request it again while the forge reports the rebase in progress", async () => {
+    assert.deepEqual(await decide(requested(), behind({ rebaseInProgress: true }), noDiffFetch, at(NOW)), REBASING);
+  });
+
+  it("keeps waiting on an in-progress rebase past the timeout and past a leftover error", async () => {
+    const reviewRequest = behind({ rebaseInProgress: true, rebaseError: "Rebase failed" });
+    assert.deepEqual(await decide(requested(), reviewRequest, noDiffFetch, at(timeoutAt)), REBASING);
+  });
+
+  it("does not request it again while the outcome is not yet known", async () => {
+    assert.deepEqual(await decide(requested(), behind(), noDiffFetch, at(NOW)), REBASING);
+  });
+
+  it("waits on the requested rebase while CI is still running", async () => {
+    assert.deepEqual(await decide(requested(), behind({ ciState: "running" }), noDiffFetch, at(NOW)), REBASING);
+  });
+
+  it("sends a rebase agent when the forge reports that the rebase failed", async () => {
+    const reviewRequest = behind({ rebaseError: "Rebase failed: Rebase locally, resolve all conflicts, then push the branch." });
+    assert.deepEqual(await decide(requested(), reviewRequest, noDiffFetch, at(NOW)), REBASE_AGENT);
+  });
+
+  it("does not trust a rebase error on a head it never asked the forge to rebase", async () => {
+    const task = requested({ forgeRebase: { headSha: "older000", requestedAt: REQUESTED_AT } });
+    const reviewRequest = behind({ rebaseError: "Rebase failed" });
+    assert.deepEqual(await decide(task, reviewRequest, noDiffFetch, at(NOW)), { kind: "forge_rebase", headSha: "abc123" });
+    assert.deepEqual(await decide(makeLinkedTask({ repoSource: "gitlab" }), reviewRequest, noDiffFetch, at(NOW)), {
+      kind: "forge_rebase",
+      headSha: "abc123",
+    });
+  });
+
+  it("keeps waiting until just before the timeout", async () => {
+    const justBefore = new Date(timeoutAt.getTime() - 1);
+    assert.deepEqual(await decide(requested(), behind(), noDiffFetch, at(justBefore)), REBASING);
+  });
+
+  it("sends a rebase agent once the request is older than the timeout and the head has not moved", async () => {
+    assert.deepEqual(await decide(requested(), behind(), noDiffFetch, at(timeoutAt)), REBASE_AGENT);
+  });
+
+  it("requests a fresh forge rebase once the head has moved and the MR is behind again", async () => {
+    const reviewRequest = behind({ headSha: "def456", rebaseError: "Rebase failed" });
+    assert.deepEqual(await decide(requested(), reviewRequest, noDiffFetch, at(timeoutAt)), {
+      kind: "forge_rebase",
+      headSha: "def456",
+    });
+  });
+
+  it("applies to a GitHub release candidate too", async () => {
+    const releaseCandidate = { enteredAt: REQUESTED_AT, state: "pending" as const, verified: null, landing: null, releasing: null };
+    const task = requested({ repoSource: "github", releaseCandidate });
+    const reviewRequest = makeReviewRequest({ needsRebase: true });
+    const stack = { ...at(NOW), position: "bottom" as const, desiredBase: "main" };
+    assert.deepEqual(await decide(task, reviewRequest, noDiffFetch, stack), REBASING);
+    assert.deepEqual(await decide(task, reviewRequest, noDiffFetch, { ...stack, now: () => timeoutAt }), REBASE_AGENT);
+  });
+
+  it("fails the task once the rebase agents it fell back to hit their spawn cap", async () => {
+    const task = requested({
+      attemptsByStep: { create_issue: 0, implement: 1, fix_ci: 0, rebase: PER_STEP_SPAWN_CAP, review: 0, address_comments: 0 },
+    });
+    const decision = await decide(task, behind({ rebaseError: "Rebase failed" }), noDiffFetch, at(NOW));
+    assert.equal(decision.kind, "fail");
+    assert.match(decision.kind === "fail" ? decision.reason : "", /Step 'rebase' hit its spawn cap/);
+  });
+
+  it("still holds for a draining release and for an unsettled parent before looking at the outcome", async () => {
+    const reviewRequest = behind({ rebaseError: "Rebase failed" });
+    assert.deepEqual(await decide(requested(), reviewRequest, noDiffFetch, { ...at(timeoutAt), releaseInProgress: true }), {
+      kind: "noop",
+      phase: "waiting_release",
+    });
+    assert.deepEqual(await decide(requested(), reviewRequest, noDiffFetch, { ...at(timeoutAt), parentSettled: false }), {
+      kind: "noop",
+      phase: "waiting_release",
+    });
   });
 });
 
@@ -1110,6 +1223,7 @@ describe("decide: release-candidate stack", () => {
       parentSettled: true,
       releaseInProgress: false,
       mainTipSha: async () => "main-tip",
+      now: () => NOW,
       ...overrides,
     };
   }
@@ -1188,7 +1302,7 @@ describe("decide: release-candidate stack", () => {
     const draining = (overrides: Partial<StackContext> = {}) =>
       stackContext({ position: "standalone", desiredBase: null, releaseInProgress: true, ...overrides });
     const outsider = (overrides: Partial<Task> = {}) => reviewed({ releaseCandidate: null, ...overrides });
-    const HELD = { kind: "noop", phase: null };
+    const HELD = { kind: "noop", phase: "waiting_release" };
 
     it("does not send a rebase agent to a GitHub task outside the stack", async () => {
       const reviewRequest = makeReviewRequest({ needsRebase: true });
@@ -1218,6 +1332,17 @@ describe("decide: release-candidate stack", () => {
     it("does not rebase a stale task whose CI is still running", async () => {
       const reviewRequest = makeReviewRequest({ needsRebase: true, ciState: "running" });
       assert.deepEqual(await decide(outsider(), reviewRequest, noDiffFetch, draining()), HELD);
+    });
+
+    it("keeps a held task that is waiting on approval labelled that way", async () => {
+      const reviewRequest = makeReviewRequest({ needsRebase: true });
+      const waiting = outsider({ phase: "waiting_approval" });
+      assert.deepEqual(await decide(waiting, reviewRequest, noDiffFetch, draining()), { kind: "noop", phase: "waiting_approval" });
+    });
+
+    it("replaces a held task's stale waiting-on-CI label", async () => {
+      const reviewRequest = makeReviewRequest({ needsRebase: true });
+      assert.deepEqual(await decide(outsider({ phase: "waiting_ci" }), reviewRequest, noDiffFetch, draining()), HELD);
     });
 
     it("holds a task that joined the stack after the release started", async () => {
