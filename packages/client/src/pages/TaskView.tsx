@@ -100,7 +100,7 @@ function ReleaseCandidateSummary({
         other approved PRs/MRs. Once every member has settled, the approved and ready members at the front of the
         chain merge into the main branch in one go after their {RELEASE_COOLDOWN_MINUTES} minute approval cooldown.{" "}
         <span data-testid="release-cooldown">{taskCooldownText(task, new Date())}</span>
-        {task.restack && (
+        {task.restack?.agentRequired && (
           <span className="text-teal-300/80">
             {" "}
             Waiting for an agent to rebuild its branch without {task.restack.excludeBranches.join(", ")}.
