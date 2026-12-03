@@ -9,7 +9,9 @@ A web app for managing Docker containers that each run a coding agent — Claude
 - A Claude OAuth token per configuration (run `claude setup-token`, or copy the
   `claudeAiOauth` block from a logged-in `~/.claude/.credentials.json`) for
   configurations that run Claude Code
-- A Gemini API key per configuration that runs the Antigravity CLI
+- A Gemini API key (billed per token) or a captured Google sign-in token
+  (billed to the account's subscription) per configuration that runs the
+  Antigravity CLI
 
 ## Setup
 
@@ -113,13 +115,69 @@ autonomous permission mode). Put any Claude Code settings here, e.g. `model`.
 
 ### Antigravity configurations
 
-An `antigravity` configuration authenticates with the Gemini API key in
-`gemini.api_key`, which the server passes to the container as `GEMINI_API_KEY`
-(billed per token through the Gemini API; the Google-account login is not
-supported because the CLI keeps it in the OS keyring, which the container does
-not have). The optional `antigravity` block is merged into the container's
+An `antigravity` configuration authenticates in one of two ways, chosen by
+which key its `gemini` block sets — exactly one of them, or the configuration is
+rejected at load time (a configuration-level block is merged over the top-level
+`gemini` default, so a top-level `api_key` cannot be combined with a
+configuration-level `oauth` or vice versa):
+
+- `gemini.api_key` — a Gemini API key, billed per token through the Gemini API.
+  The server passes it to the container as `GEMINI_API_KEY` and forces
+  `modelProvider: "gemini"` in the CLI settings (without it the CLI ignores the
+  key).
+- `gemini.oauth` — a Google sign-in, billed to that account's subscription
+  quota. The block is the content of the token file the CLI writes after a
+  sign-in; the server writes it verbatim to
+  `~/.gemini/antigravity-cli/antigravity-oauth-token` (mode `0600`) inside the
+  container, sets no `GEMINI_API_KEY`, and removes any `modelProvider` from the
+  settings so the CLI uses the signed-in account.
+
+To capture a sign-in token, sign in once in any container or machine that has
+`agy` but no D-Bus session bus (the CLI then stores the sign-in in a file
+instead of the OS keyring), with `GEMINI_API_KEY` unset and no `modelProvider`
+in `~/.gemini/antigravity-cli/settings.json`:
+
+1. Run `agy` and choose a login method: "Google OAuth" for a personal Google AI
+   plan, or "Use a Google Cloud project" and then "Gemini subscription" for a
+   licence held through Google Cloud.
+2. Open the printed URL, sign in, and paste the authorization code back into
+   the terminal.
+3. Check `agy usage` reports the plan you expect.
+4. Copy the JSON in `~/.gemini/antigravity-cli/antigravity-oauth-token` into the
+   configuration's `gemini.oauth` block.
+
+The block must carry `auth_method` (`consumer` for a personal account, `gcp`
+for a Google Cloud project) and `token.refresh_token`; every other field of the
+file is passed through untouched. The tokens can be kept in the secrets file:
+
+```json
+{
+  "name": "gemini-subscription",
+  "agent": "antigravity",
+  "gemini": {
+    "oauth": {
+      "auth_method": "consumer",
+      "token": {
+        "access_token": "${secret:GEMINI_ACCESS_TOKEN}",
+        "refresh_token": "${secret:GEMINI_REFRESH_TOKEN}",
+        "token_type": "Bearer",
+        "expiry": "2026-01-01T00:00:00Z"
+      }
+    }
+  }
+}
+```
+
+Each container gets its own copy of the token and refreshes its access token
+itself, so the copy in the configuration only needs a valid refresh token. The
+subscription quota is shared by every container signed in to the same account.
+A signed-out `agy` waits at a login screen instead of exiting, so a container
+with no `GEMINI_API_KEY` runs `agy usage` before starting the session and exits
+with the CLI's message if the sign-in is missing, revoked or expired — capture
+a fresh token and recreate the container.
+
+The optional `antigravity` block is merged into the container's
 `~/.gemini/antigravity-cli/settings.json`; the server forces
-`modelProvider: "gemini"` (without it the CLI ignores the API key),
 `toolPermission: "always-proceed"`, `/workspace` in `trustedWorkspaces`, and
 adds `command(*)`, `write_file(*)`, `read_file(*)`, `read_url(*)` and `mcp(*)`
 to `permissions.allow`. It also writes

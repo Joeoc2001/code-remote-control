@@ -26,6 +26,19 @@ const ANTIGRAVITY_CONFIG: ResolvedAntigravityConfig = {
   antigravity: { model: "gemini-3.1-pro", permissions: { allow: ["command(git *)"], deny: ["command(rm -rf *)"] } },
 };
 
+const GEMINI_OAUTH = {
+  auth_method: "consumer",
+  user_tier: "g1-pro-tier",
+  token: { access_token: "ya29.access", refresh_token: "1//refresh", token_type: "Bearer", expiry: "2026-12-03T09:00:00Z" },
+};
+
+const ANTIGRAVITY_SUBSCRIPTION_CONFIG: ResolvedAntigravityConfig = {
+  name: "gemini-subscription",
+  agent: "antigravity",
+  gemini: { oauth: GEMINI_OAUTH },
+  antigravity: { model: "gemini-3.1-pro", modelProvider: "gemini" },
+};
+
 function fileJson(setup: HarnessSetup, filePath: string): Record<string, unknown> {
   const file = setup.files.find((candidate) => candidate.path === filePath);
   assert.ok(file, `${filePath} is not injected; got ${setup.files.map((candidate) => candidate.path).join(", ")}`);
@@ -110,12 +123,15 @@ describe("antigravity harness setup", () => {
   });
 
   it("forces the API-key provider, unattended permissions and workspace trust over the antigravity block", () => {
-    const settings = buildAntigravitySettings({
-      modelProvider: "google",
-      toolPermission: "request-review",
-      trustedWorkspaces: ["/data"],
-      model: "gemini-3.1-pro",
-    });
+    const settings = buildAntigravitySettings(
+      {
+        modelProvider: "google",
+        toolPermission: "request-review",
+        trustedWorkspaces: ["/data"],
+        model: "gemini-3.1-pro",
+      },
+      "api_key",
+    );
 
     assert.equal(settings.modelProvider, "gemini");
     assert.equal(settings.toolPermission, "always-proceed");
@@ -124,8 +140,8 @@ describe("antigravity harness setup", () => {
   });
 
   it("defaults the colour scheme to dark but lets the antigravity block choose another", () => {
-    assert.equal(buildAntigravitySettings(undefined).colorScheme, "dark");
-    assert.equal(buildAntigravitySettings({ colorScheme: "tokyo night" }).colorScheme, "tokyo night");
+    assert.equal(buildAntigravitySettings(undefined, "api_key").colorScheme, "dark");
+    assert.equal(buildAntigravitySettings({ colorScheme: "tokyo night" }, "api_key").colorScheme, "tokyo night");
   });
 
   it("adds the forced allow rules to the configured permissions without dropping any", () => {
@@ -136,7 +152,7 @@ describe("antigravity harness setup", () => {
   });
 
   it("does not list /workspace twice when the block already trusts it", () => {
-    assert.deepEqual(buildAntigravitySettings({ trustedWorkspaces: ["/workspace"] }).trustedWorkspaces, ["/workspace"]);
+    assert.deepEqual(buildAntigravitySettings({ trustedWorkspaces: ["/workspace"] }, "api_key").trustedWorkspaces, ["/workspace"]);
   });
 
   it("marks onboarding complete so the TUI does not stop on the first-run screens", () => {
@@ -150,6 +166,54 @@ describe("antigravity harness setup", () => {
   it("writes the hooks to the global hooks file, not into settings", () => {
     assert.deepEqual(fileJson(setup, "root/.gemini/config/hooks.json"), buildAntigravityHooks());
     assert.equal(fileJson(setup, "root/.gemini/antigravity-cli/settings.json").hooks, undefined);
+  });
+});
+
+describe("antigravity harness setup signed in with a Google account", () => {
+  const TOKEN_PATH = "root/.gemini/antigravity-cli/antigravity-oauth-token";
+  const setup = buildHarnessSetup(ANTIGRAVITY_SUBSCRIPTION_CONFIG);
+
+  it("injects the token verbatim where the CLI keeps its file-based sign-in, readable only by its owner", () => {
+    assert.deepEqual(fileJson(setup, TOKEN_PATH), GEMINI_OAUTH);
+    assert.equal(fileMode(setup, TOKEN_PATH), 0o600);
+  });
+
+  it("injects the same settings, onboarding and hooks files as an API-key container", () => {
+    assert.deepEqual(
+      setup.files.map((file) => file.path),
+      [...buildHarnessSetup(ANTIGRAVITY_CONFIG).files.map((file) => file.path), TOKEN_PATH],
+    );
+    assert.deepEqual(fileJson(setup, "root/.gemini/config/hooks.json"), buildAntigravityHooks());
+  });
+
+  it("passes no Gemini API key, so the start script checks the sign-in instead", () => {
+    assert.deepEqual(setup.env, {});
+  });
+
+  it("leaves the provider unset so the CLI bills the signed-in account, even when the antigravity block names one", () => {
+    const settings = fileJson(setup, "root/.gemini/antigravity-cli/settings.json");
+
+    assert.ok(!("modelProvider" in settings));
+    assert.ok(!("modelProvider" in buildAntigravitySettings({ modelProvider: "gemini" }, "oauth")));
+    assert.equal(settings.model, "gemini-3.1-pro");
+  });
+
+  it("still forces unattended permissions and workspace trust", () => {
+    const settings = fileJson(setup, "root/.gemini/antigravity-cli/settings.json");
+
+    assert.equal(settings.toolPermission, "always-proceed");
+    assert.deepEqual(settings.trustedWorkspaces, ["/workspace"]);
+    assert.deepEqual((settings.permissions as Record<string, unknown>).allow, ["command(*)", "write_file(*)", "read_file(*)", "read_url(*)", "mcp(*)"]);
+  });
+
+  it("keeps the token out of every other file", () => {
+    for (const file of setup.files.filter((candidate) => candidate.path !== TOKEN_PATH)) {
+      assert.ok(!file.content.toString("utf-8").includes("1//refresh"), `${file.path} contains the refresh token`);
+    }
+  });
+
+  it("an API-key container gets no token file", () => {
+    assert.ok(!buildHarnessSetup(ANTIGRAVITY_CONFIG).files.some((file) => file.path === TOKEN_PATH));
   });
 });
 

@@ -129,9 +129,21 @@ export const claudeOauthSchema = z.object({
 
 export const agentKindSchema = z.enum(["claude", "antigravity"]);
 
-export const geminiAuthSchema = z.object({
-  api_key: z.string().min(1),
+export const geminiOauthSchema = z.looseObject({
+  auth_method: z.string().min(1),
+  token: z.looseObject({
+    refresh_token: z.string().min(1),
+  }),
 });
+
+export const geminiAuthSchema = z
+  .object({
+    api_key: z.string().min(1).optional(),
+    oauth: geminiOauthSchema.optional(),
+  })
+  .refine((gemini) => (gemini.api_key === undefined) !== (gemini.oauth === undefined), {
+    message: "a gemini block must set exactly one of api_key or oauth",
+  });
 
 const configDefaultsSchema = z.object({
   agent: agentKindSchema.optional(),
@@ -162,7 +174,9 @@ export type MergeMethod = z.infer<typeof mergeMethodSchema>;
 export type DockerConfig = z.infer<typeof dockerConfigSchema>;
 export type ClaudeOauth = z.infer<typeof claudeOauthSchema>;
 export type AgentKind = z.infer<typeof agentKindSchema>;
+export type GeminiOauth = z.infer<typeof geminiOauthSchema>;
 export type GeminiAuth = z.infer<typeof geminiAuthSchema>;
+export type ResolvedGeminiAuth = { api_key: string } | { oauth: GeminiOauth };
 export type ConfigDefaults = z.infer<typeof configDefaultsSchema>;
 export type EnvironmentConfig = z.infer<typeof environmentConfigSchema>;
 export type ConfigFile = z.infer<typeof configFileSchema>;
@@ -188,7 +202,7 @@ export type ResolvedClaudeConfig = ResolvedConfigBase & {
 
 export type ResolvedAntigravityConfig = ResolvedConfigBase & {
   agent: "antigravity";
-  gemini: GeminiAuth;
+  gemini: ResolvedGeminiAuth;
   antigravity?: Record<string, unknown>;
 };
 
@@ -203,6 +217,22 @@ function mergeBlock<T extends object>(defaults: T | undefined, override: T | und
   return { ...defaults, ...override };
 }
 
+function resolveGeminiAuth(configName: string, gemini: GeminiAuth | undefined): ResolvedGeminiAuth {
+  if (!gemini) {
+    throw new Error(
+      `Configuration '${configName}' uses the antigravity agent but has no gemini block and no top-level gemini default is set`,
+    );
+  }
+  if (gemini.api_key !== undefined && gemini.oauth !== undefined) {
+    throw new Error(
+      `Configuration '${configName}' ends up with both gemini.api_key and gemini.oauth once the top-level gemini default is merged in; set exactly one of them`,
+    );
+  }
+  if (gemini.oauth !== undefined) return { oauth: gemini.oauth };
+  if (gemini.api_key !== undefined) return { api_key: gemini.api_key };
+  throw new Error(`Configuration '${configName}' has a gemini block with neither api_key nor oauth`);
+}
+
 export function resolveEnvironmentConfig(
   defaults: ConfigDefaults,
   config: EnvironmentConfig,
@@ -215,12 +245,7 @@ export function resolveEnvironmentConfig(
   const agent = config.agent ?? defaults.agent ?? DEFAULT_AGENT_KIND;
 
   if (agent === "antigravity") {
-    const gemini = mergeBlock(defaults.gemini, config.gemini);
-    if (!gemini) {
-      throw new Error(
-        `Configuration '${config.name}' uses the antigravity agent but has no gemini block and no top-level gemini default is set`,
-      );
-    }
+    const gemini = resolveGeminiAuth(config.name, mergeBlock(defaults.gemini, config.gemini));
     return { ...base, agent, gemini, antigravity: mergeBlock(defaults.antigravity, config.antigravity) };
   }
 
