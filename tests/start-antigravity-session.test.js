@@ -85,7 +85,7 @@ describe("start-agent-session.sh launching Antigravity", () => {
 });
 
 describe("start-agent-session.sh checking the Antigravity Google sign-in", () => {
-  test("checks the sign-in with agy usage before launching when no Gemini API key is set", () => {
+  test("checks the sign-in with agy usage before launching a container that signs in with Google", () => {
     const result = startAntigravity({ initialPrompt: "task", agyUsageOutput: "Plan: Google AI Pro" });
 
     assert.equal(result.error, null);
@@ -125,6 +125,42 @@ describe("start-agent-session.sh checking the Antigravity Google sign-in", () =>
     assert.equal(result.agyUsageArgv, null);
     assert.doesNotMatch(result.stdout, /Google sign-in/);
     assert.deepEqual(result.claudeArgv, ["--dangerously-skip-permissions", "--prompt-interactive", "task"]);
+  });
+
+  test("still checks the sign-in when a Google sign-in container also has a Gemini API key in its environment", () => {
+    const result = startAntigravity({ antigravityAuth: "oauth", geminiApiKey: "stray-key", agyUsageExitStatus: 1 });
+
+    assert.notEqual(result.error, null);
+    assert.equal(result.error.status, 1);
+    assert.deepEqual(result.agyUsageArgv, ["usage"]);
+    assert.match(String(result.error.stderr), /Google sign-in could not be verified/);
+    assert.equal(result.tmuxArgv, null);
+  });
+
+  test("fails loudly when an API-key container has no Gemini API key", () => {
+    const result = startAntigravity({ antigravityAuth: "api_key" });
+
+    assert.notEqual(result.error, null);
+    assert.match(String(result.error.stderr), /GEMINI_API_KEY must be set/);
+    assert.equal(result.agyUsageArgv, null);
+    assert.equal(result.tmuxArgv, null);
+  });
+
+  test("fails loudly when the container does not say how Antigravity authenticates", () => {
+    const result = startAntigravity({ antigravityAuth: null, geminiApiKey: "gemini-key" });
+
+    assert.notEqual(result.error, null);
+    assert.match(String(result.error.stderr), /CRC_ANTIGRAVITY_AUTH must say how Antigravity authenticates/);
+    assert.equal(result.tmuxArgv, null);
+  });
+
+  test("fails loudly for an authentication mode it does not know", () => {
+    const result = startAntigravity({ antigravityAuth: "adc", geminiApiKey: "gemini-key" });
+
+    assert.notEqual(result.error, null);
+    assert.match(String(result.error.stderr), /unknown CRC_ANTIGRAVITY_AUTH 'adc'/);
+    assert.equal(result.agyUsageArgv, null);
+    assert.equal(result.tmuxArgv, null);
   });
 
   test("never runs the sign-in check for a claude container", () => {

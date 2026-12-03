@@ -171,14 +171,22 @@ file is passed through untouched. The tokens can be kept in the secrets file:
 Each container gets its own copy of the token and refreshes its access token
 itself, so the copy in the configuration only needs a valid refresh token. The
 subscription quota is shared by every container signed in to the same account.
-A signed-out `agy` waits at a login screen instead of exiting, so a container
-with no `GEMINI_API_KEY` runs `agy usage` before starting the session and exits
-with the CLI's message if the sign-in could not be verified. `agy usage` fails
+A signed-out `agy` waits at a login screen instead of exiting, so the server
+marks each Antigravity container with how it authenticates
+(`CRC_ANTIGRAVITY_AUTH`), and a Google sign-in container runs `agy usage` before
+starting the session and exits with the CLI's message if the sign-in could not
+be verified — even if its `env` block happens to set `GEMINI_API_KEY`. `agy usage` fails
 the same way whether the sign-in was rejected or Google could not be reached,
 so if it was a network problem (for example, after a host reboot before the
 network is up), restart the container once the network is back. Only if the
 sign-in is missing, revoked or expired, capture a fresh token and recreate the
 container — recreating it discards the work in `/workspace`.
+
+This sign-in path has only been exercised against the real CLI with fake
+tokens. The first time you use a real one, check that a second container started
+from the same configuration is accepted without a prompt, that both keep working
+side by side, and that they still work after the access token expires (about an
+hour).
 
 The optional `antigravity` block is merged into the container's
 `~/.gemini/antigravity-cli/settings.json`; the server forces
@@ -186,7 +194,8 @@ The optional `antigravity` block is merged into the container's
 adds `command(*)`, `write_file(*)`, `read_file(*)`, `read_url(*)` and `mcp(*)`
 to `permissions.allow`. It also writes
 `~/.gemini/antigravity-cli/cache/onboarding.json` with onboarding marked
-complete, which skips the CLI's first-run colour-scheme and Terms of Service
+complete (the enterprise onboarding too when the sign-in's `auth_method` is
+`gcp`), which skips the CLI's first-run colour-scheme and Terms of Service
 screens — by configuring an `antigravity` configuration you are accepting
 Google's Antigravity CLI terms yourself.
 
