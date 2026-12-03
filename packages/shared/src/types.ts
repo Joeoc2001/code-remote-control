@@ -429,6 +429,7 @@ export interface ReleaseCandidateVerification {
 export interface ReleaseCandidateLanding {
   mainSha: string;
   headSha: string;
+  refusedHeadSha: string | null;
 }
 
 export interface ReleaseCandidateReleasing {
@@ -450,6 +451,7 @@ export interface ReleaseCandidate {
 export interface TaskRestack {
   excludeBranches: string[];
   requestedAt: string;
+  agentRequired: boolean;
 }
 
 export interface TaskForgeRebase {

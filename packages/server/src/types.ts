@@ -35,6 +35,7 @@ export type {
   RepoReviewRequest,
   RepoSource,
   ReleaseCandidate,
+  ReleaseCandidateLanding,
   ReviewRequestCiState,
   ReviewRequestState,
   SSEEvent,

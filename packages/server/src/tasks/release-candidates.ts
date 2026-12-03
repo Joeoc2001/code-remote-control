@@ -14,12 +14,17 @@ export function enterReleaseCandidates(task: Task, now: Date): void {
   task.releaseCandidate = { enteredAt: now.toISOString(), state: "pending", verified: null, landing: null, releasing: null };
 }
 
-export function requireRestack(task: Task, excludeBranches: string[], now: Date): void {
+export function requireRestack(task: Task, excludeBranches: string[], now: Date, agentRequired = true): void {
   if (excludeBranches.length === 0) return;
   task.restack = {
     excludeBranches: [...new Set([...(task.restack?.excludeBranches ?? []), ...excludeBranches])],
     requestedAt: now.toISOString(),
+    agentRequired: agentRequired || (task.restack?.agentRequired ?? false),
   };
+}
+
+export function restackNeedsAgent(task: Task): boolean {
+  return task.restack?.agentRequired ?? false;
 }
 
 export function leaveReleaseCandidates(allTasks: Task[], task: Task, now: Date): Task[] {

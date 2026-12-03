@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ClosureNotice, ReleaseCandidate, ReleaseState, Task, TaskApproval, TaskAttempt, TaskForgeRebase, TaskRestack } from "../types.js";
+import type { ClosureNotice, ReleaseCandidate, ReleaseCandidateLanding, ReleaseState, Task, TaskApproval, TaskAttempt, TaskForgeRebase, TaskRestack } from "../types.js";
 
 function isMissingFileError(err: unknown): boolean {
   return (err as NodeJS.ErrnoException).code === "ENOENT";
@@ -9,12 +9,18 @@ function isMissingFileError(err: unknown): boolean {
 type StoredAttempt = Omit<TaskAttempt, "pokeCount" | "lastPokedAt" | "resumedAt" | "isMaterial" | "closureNotice"> &
   Partial<Pick<TaskAttempt, "pokeCount" | "lastPokedAt" | "resumedAt" | "isMaterial" | "closureNotice">>;
 
-type StoredReleaseCandidate = Omit<ReleaseCandidate, "releasing" | "state"> &
-  Partial<Pick<ReleaseCandidate, "releasing" | "state">>;
+type StoredLanding = Omit<ReleaseCandidateLanding, "refusedHeadSha"> &
+  Partial<Pick<ReleaseCandidateLanding, "refusedHeadSha">>;
+
+type StoredReleaseCandidate = Omit<ReleaseCandidate, "releasing" | "state" | "landing"> &
+  Partial<Pick<ReleaseCandidate, "releasing" | "state">> & { landing: StoredLanding | null };
+
+type StoredRestack = Omit<TaskRestack, "agentRequired"> & Partial<Pick<TaskRestack, "agentRequired">>;
 
 type StoredTask = Omit<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "releaseCandidate" | "restack" | "forgeRebase" | "attempts"> &
-  Partial<Pick<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "restack" | "forgeRebase">> & {
+  Partial<Pick<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "forgeRebase">> & {
     attempts: StoredAttempt[];
+    restack?: StoredRestack | null;
     releaseCandidate?: StoredReleaseCandidate | null;
   };
 
@@ -70,7 +76,10 @@ function isValidReleaseCandidate(candidate: ReleaseCandidate | null): boolean {
     RELEASE_STATES.includes(candidate.state) &&
     (releasing === null || (typeof releasing === "object" && typeof releasing.startedAt === "string")) &&
     (verified === null || (typeof verified.headSha === "string" && isNullableString(verified.parentHeadSha))) &&
-    (landing === null || (typeof landing.mainSha === "string" && typeof landing.headSha === "string"))
+    (landing === null ||
+      (typeof landing.mainSha === "string" &&
+        typeof landing.headSha === "string" &&
+        isNullableString(landing.refusedHeadSha)))
   );
 }
 
@@ -79,6 +88,7 @@ function isValidRestack(restack: TaskRestack | null): boolean {
   return (
     typeof restack === "object" &&
     typeof restack.requestedAt === "string" &&
+    typeof restack.agentRequired === "boolean" &&
     Array.isArray(restack.excludeBranches) &&
     restack.excludeBranches.every((branch) => typeof branch === "string")
   );
@@ -93,9 +103,24 @@ function isValidForgeRebase(forgeRebase: TaskForgeRebase | null): boolean {
   );
 }
 
+function migrateLanding(stored: StoredLanding | null): ReleaseCandidateLanding | null {
+  if (stored === null || typeof stored !== "object") return stored;
+  return { ...stored, refusedHeadSha: stored.refusedHeadSha === undefined ? null : stored.refusedHeadSha };
+}
+
+function migrateRestack(stored: StoredRestack | null | undefined): TaskRestack | null {
+  if (stored === null || stored === undefined || typeof stored !== "object") return stored ?? null;
+  return { ...stored, agentRequired: stored.agentRequired === undefined ? true : stored.agentRequired };
+}
+
 function migrateReleaseCandidate(stored: StoredReleaseCandidate | null | undefined): ReleaseCandidate | null {
   if (stored === null || stored === undefined) return null;
-  return { ...stored, state: stored.state === undefined ? "pending" : stored.state, releasing: stored.releasing ?? null };
+  return {
+    ...stored,
+    state: stored.state === undefined ? "pending" : stored.state,
+    landing: migrateLanding(stored.landing),
+    releasing: stored.releasing ?? null,
+  };
 }
 
 function migrateTask(stored: StoredTask, tasksPath: string): Task {
@@ -109,7 +134,7 @@ function migrateTask(stored: StoredTask, tasksPath: string): Task {
     approval: stored.approval ?? null,
     approvalCancelledAt: stored.approvalCancelledAt ?? null,
     releaseCandidate: migrateReleaseCandidate(stored.releaseCandidate),
-    restack: stored.restack ?? null,
+    restack: migrateRestack(stored.restack),
     forgeRebase: stored.forgeRebase ?? null,
   };
   if (

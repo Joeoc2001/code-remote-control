@@ -50,7 +50,7 @@ import {
   type TaskDecision,
   WAITING_FOR_PARENT,
 } from "./decide.js";
-import { enterReleaseCandidates, requireRestack, startRelease } from "./release-candidates.js";
+import { enterReleaseCandidates, requireRestack, restackNeedsAgent, startRelease } from "./release-candidates.js";
 
 export const TASK_TICK_INTERVAL_MS = 30_000;
 export const STALL_POKE_INTERVAL_MS = 30 * 60 * 1000;
@@ -263,17 +263,16 @@ function sourceBranchOf(task: Task): string {
   return task.reviewRequest.sourceBranch;
 }
 
-async function leavesForeignCommitsWhenMerged(deps: SchedulerDeps, task: Task): Promise<boolean> {
-  if (task.repoSource !== "gitlab") return false;
+async function mergesBySquash(deps: SchedulerDeps): Promise<boolean> {
   return (await deps.loadConfigurations()).merge_method === "squash";
 }
 
 async function markReviewRequestMerged(deps: SchedulerDeps, task: Task): Promise<void> {
   if (task.releaseCandidate !== null) {
     const dependants = releaseCandidateStack(deps.store.list(), task).filter((candidate) => candidate.id !== task.id);
-    if (dependants.length > 0 && (await leavesForeignCommitsWhenMerged(deps, task))) {
+    if (dependants.length > 0 && (await mergesBySquash(deps))) {
       for (const dependant of dependants) {
-        requireRestack(dependant, [sourceBranchOf(task)], deps.now());
+        requireRestack(dependant, [sourceBranchOf(task)], deps.now(), task.repoSource === "gitlab");
         saveTask(deps, dependant);
       }
     }
@@ -654,6 +653,9 @@ function settleForgeRebase(deps: SchedulerDeps, task: Task, reviewRequest: RepoR
   const headMoved = task.forgeRebase.headSha !== reviewRequest.headSha;
   const upToDate = reviewRequest.mergeStateKnown && !reviewRequest.needsRebase;
   if (!headMoved && !upToDate) return;
+  if (task.restack !== null && !task.restack.agentRequired && task.restack.requestedAt <= task.forgeRebase.requestedAt) {
+    task.restack = null;
+  }
   task.forgeRebase = null;
   saveTask(deps, task);
 }
@@ -718,7 +720,7 @@ function evaluatedReleaseState(
     return waiting && isHeldByParent(deps, task, pass) ? "blocked" : "pending";
   }
   const unapproved = decision.kind === "revoke_approval" || decision.kind === "noop";
-  return reachedApproval && unapproved && task.restack === null ? "awaiting_approval" : "pending";
+  return reachedApproval && unapproved && !restackNeedsAgent(task) ? "awaiting_approval" : "pending";
 }
 
 function recordReleaseStates(deps: SchedulerDeps, repo: RepoRef, evaluated: Map<string, ReleaseState>): void {
@@ -742,19 +744,31 @@ async function mergeReviewRequest(
   try {
     mergeSha = await forge.merge(task.repoFullName, sourceReviewRequestId(task));
   } catch (err) {
-    if (task.releaseCandidate?.landing) {
-      task.releaseCandidate.landing = null;
-      saveTask(deps, task);
-    }
+    recordRefusedLanding(deps, task, reviewRequest.headSha);
     throw err;
   }
   const next = releaseCandidateStack(deps.store.list(), task)[1];
-  const verified = next?.releaseCandidate?.verified ?? null;
-  if (next?.releaseCandidate && verified !== null && verified.parentHeadSha === reviewRequest.headSha) {
-    next.releaseCandidate.landing = { mainSha: mergeSha, headSha: verified.headSha };
-    saveTask(deps, next);
-  }
   await markReviewRequestMerged(deps, task);
+  const verified = next?.releaseCandidate?.verified ?? null;
+  if (!next?.releaseCandidate || verified === null || verified.parentHeadSha === null) return;
+  const sameContent = async (shaA: string, shaB: string) =>
+    shaA === shaB || (await forge.haveSameTree(task.repoFullName, shaA, shaB));
+  const mergedHeadSha = reviewRequest.headSha;
+  try {
+    if (!(await sameContent(verified.parentHeadSha, mergedHeadSha)) || !(await sameContent(mergeSha, mergedHeadSha))) return;
+  } catch (err) {
+    await recordTaskError(deps, next, err);
+    return;
+  }
+  next.releaseCandidate.landing = { mainSha: mergeSha, headSha: verified.headSha, refusedHeadSha: null };
+  saveTask(deps, next);
+}
+
+function recordRefusedLanding(deps: SchedulerDeps, task: Task, headSha: string): void {
+  const candidate = task.releaseCandidate;
+  if (!candidate?.landing) return;
+  candidate.landing = candidate.landing.refusedHeadSha === null ? { ...candidate.landing, refusedHeadSha: headSha } : null;
+  saveTask(deps, task);
 }
 
 function sourceReviewRequestId(task: Task): string {
@@ -826,6 +840,25 @@ async function executeDecision(
       saveTask(deps, task);
       return;
     }
+    case "forge_restack": {
+      const landing = task.releaseCandidate?.landing;
+      if (!landing) {
+        throw new Error(`Task ${task.id} cannot be restacked without a release-candidate landing`);
+      }
+      const { headSha, ontoSha } = decision;
+      const restackedSha = await forge.restackOnto(task.repoFullName, sourceReviewRequestId(task), { headSha, ontoSha });
+      task.releaseCandidate!.landing = { ...landing, headSha: restackedSha, refusedHeadSha: headSha };
+      if (task.lastReviewedSha === headSha) task.lastReviewedSha = restackedSha;
+      if (approvalCoversHead(task.approval, headSha)) {
+        task.approval.carriesTo = restackedSha;
+        task.approval.rebasingFrom = null;
+      }
+      task.restack = null;
+      task.phase = "rebasing";
+      clearTaskError(task);
+      saveTask(deps, task);
+      return;
+    }
     case "record_approval": {
       task.approval = {
         approvedAt: task.approval?.approvedAt ?? deps.now().toISOString(),
@@ -888,6 +921,8 @@ async function stackContextFor(
   defaultBranch: () => Promise<string>,
 ): Promise<{ stack: StackContext; parentHeadSha: string | null }> {
   const mainTipSha = async () => forge.getBranchSha(task.repoFullName, await defaultBranch());
+  const sameTree = (shaA: string, shaB: string) => forge.haveSameTree(task.repoFullName, shaA, shaB);
+  const landing = { mainTipSha, sameTree, mergesBySquash: () => mergesBySquash(deps) };
   const candidates = releaseCandidateStack(deps.store.list(), task);
   const releaseInProgress = candidates.some(isReleasing);
   const index = candidates.findIndex((candidate) => candidate.id === task.id);
@@ -901,7 +936,7 @@ async function stackContextFor(
         desiredBase: await defaultBranch(),
         parentSettled: true,
         releaseInProgress,
-        mainTipSha,
+        ...landing,
         now: deps.now,
       },
       parentHeadSha: null,
@@ -915,7 +950,7 @@ async function stackContextFor(
       desiredBase: sourceBranchOf(parent),
       parentSettled: parentState !== null,
       releaseInProgress,
-      mainTipSha,
+      ...landing,
       now: deps.now,
     },
     parentHeadSha: parentState?.headSha ?? null,
@@ -940,6 +975,14 @@ function repoKey(repo: RepoRef): string {
   return `${repo.repoSource}:${repo.repoFullName}`;
 }
 
+const LANDING_STEPS: ReadonlyArray<TaskDecision["kind"]> = [
+  "retarget",
+  "forge_restack",
+  "mark_reviewed",
+  "record_approval",
+  "pin_approval",
+];
+
 async function landNextMember(
   deps: SchedulerDeps,
   forge: Forge,
@@ -951,14 +994,15 @@ async function landNextMember(
     const { stack } = await stackContextFor(deps, forge, task, new Map(), defaultBranch);
     return decide(task, reviewRequest, diffHashFetcher(forge, task), stack);
   };
-  let reviewRequest = await fetchState();
-  let decision = await decideNow(reviewRequest);
-  if (decision.kind === "retarget") {
+  const taken = new Set<TaskDecision["kind"]>();
+  for (;;) {
+    const reviewRequest = await fetchState();
+    const decision = await decideNow(reviewRequest);
+    if (decision.kind === "merge") return reviewRequest;
+    if (!LANDING_STEPS.includes(decision.kind) || taken.has(decision.kind)) return null;
+    taken.add(decision.kind);
     await executeDecision(deps, forge, task, decision, reviewRequest);
-    reviewRequest = await fetchState();
-    decision = await decideNow(reviewRequest);
   }
-  return decision.kind === "merge" ? reviewRequest : null;
 }
 
 async function releaseChain(
@@ -1173,12 +1217,12 @@ export async function runTaskSchedulerTick(deps: SchedulerDeps): Promise<void> {
         }
         const { stack, parentHeadSha } = await stackContextFor(deps, forge, task, settled, defaultBranch);
         const decision = await decide(task, reviewRequest, diffHashFetcher(forge, task), stack);
-        if (reviewRequest && task.restack === null && reachedApprovalStage(decision)) {
+        if (reviewRequest && !restackNeedsAgent(task) && reachedApprovalStage(decision)) {
           settled.set(task.id, { headSha: reviewRequest.headSha });
           if (stack.parentSettled) recordVerification(deps, task, reviewRequest, parentHeadSha);
         }
         await executeDecision(deps, forge, task, decision, reviewRequest);
-        if (reviewRequest && decision.kind === "merge" && stack.parentSettled && (task.restack === null || isReleasing(task))) {
+        if (reviewRequest && decision.kind === "merge" && stack.parentSettled && (!restackNeedsAgent(task) || isReleasing(task))) {
           pass.mergeReady.set(task.id, reviewRequest);
         }
         pass.releaseStates.set(task.id, evaluatedReleaseState(deps, task, decision, stack, pass));

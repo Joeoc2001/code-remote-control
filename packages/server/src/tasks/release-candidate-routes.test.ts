@@ -38,7 +38,7 @@ function candidate(id: string, minute: number, overrides: Partial<Task> = {}): T
       enteredAt: `2026-08-20T11:0${minute}:00.000Z`,
       state: "releasable",
       verified: { headSha: `head-${id}`, parentHeadSha: null },
-      landing: { mainSha: "main-tip", headSha: `head-${id}` },
+      landing: { mainSha: "main-tip", headSha: `head-${id}`, refusedHeadSha: null },
       releasing: null,
     },
     ...overrides,
@@ -88,7 +88,7 @@ describe("removing tasks from the release-candidate stack", () => {
       }),
     );
     taskStore.save(candidate("14", 2));
-    taskStore.save(candidate("15", 3, { restack: { excludeBranches: ["feature-9"], requestedAt: "2026-08-20T09:00:00.000Z" } }));
+    taskStore.save(candidate("15", 3, { restack: { excludeBranches: ["feature-9"], requestedAt: "2026-08-20T09:00:00.000Z", agentRequired: true } }));
 
     const before = Date.now();
     const res = await request("PATCH", "13", { releaseCandidate: "remove" });

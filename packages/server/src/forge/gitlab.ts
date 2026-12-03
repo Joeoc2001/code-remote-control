@@ -9,7 +9,7 @@ import { GITLAB_AGENT_TOKEN, GITLAB_MERGE_TOKEN, loadConfigurations, type ForgeT
 import { hashDiffText } from "./diff-hash.js";
 import { isStdinPlaceholderBody } from "./body.js";
 import { latestTimestamp } from "./timestamp.js";
-import type { ReviewRequestApproval } from "./index.js";
+import type { RestackTarget, ReviewRequestApproval } from "./index.js";
 
 const MAX_PAGES = 10;
 const CACHE_TTL_MS = 5 * 60 * 1000;
@@ -626,6 +626,33 @@ export async function fetchGitLabBranchSha(repoFullName: string, branch: string)
     throw new Error(`GitLab branch ${repoFullName}@${branch} reported no commit sha`);
   }
   return commit.id;
+}
+
+export async function haveSameGitLabTree(repoFullName: string, shaA: string, shaB: string): Promise<boolean> {
+  const apiBase = await gitlabApiBase();
+  const query = new URLSearchParams({ from: shaA, to: shaB, straight: "true" });
+  const response = await gitlabRequest(
+    "GET",
+    `${apiBase}/api/v4/projects/${encodeURIComponent(repoFullName)}/repository/compare?${query}`,
+  );
+  const { diffs, compare_timeout: timedOut } = (await response.json()) as {
+    diffs?: unknown;
+    compare_timeout?: unknown;
+  };
+  if (!Array.isArray(diffs) || typeof timedOut !== "boolean") {
+    throw new Error(`GitLab comparison of ${repoFullName} ${shaA}..${shaB} reported no diffs or compare_timeout`);
+  }
+  return diffs.length === 0 && !timedOut;
+}
+
+export async function restackMergeRequestOnto(
+  repoFullName: string,
+  id: string,
+  { headSha, ontoSha }: RestackTarget,
+): Promise<string> {
+  throw new Error(
+    `GitLab cannot restack ${repoFullName}!${id} from ${headSha} onto ${ontoSha}: its API cannot create a commit from an existing tree`,
+  );
 }
 
 export async function approveMergeRequest(repoFullName: string, id: string, headSha: string): Promise<void> {

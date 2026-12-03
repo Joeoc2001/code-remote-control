@@ -1,6 +1,7 @@
 import type { RepoReviewRequest, Task, TaskAttempt, TaskPhase, TaskStep } from "../types.js";
 import { isStdinPlaceholderBody } from "../forge/body.js";
 import { timestampMs } from "../forge/timestamp.js";
+import { restackNeedsAgent } from "./release-candidates.js";
 
 export const PER_STEP_SPAWN_CAP = 3;
 export const TOTAL_SPAWN_CAP = 12;
@@ -24,6 +25,8 @@ export interface StackContext {
   parentSettled: boolean;
   releaseInProgress: boolean;
   mainTipSha(): Promise<string>;
+  sameTree(shaA: string, shaB: string): Promise<boolean>;
+  mergesBySquash(): Promise<boolean>;
   now(): Date;
 }
 
@@ -35,6 +38,12 @@ export const STANDALONE_STACK: StackContext = {
   mainTipSha: async () => {
     throw new Error("A standalone task has no release-candidate landing to check against the main branch");
   },
+  sameTree: async () => {
+    throw new Error("A standalone task has no release-candidate landing whose content could be compared");
+  },
+  mergesBySquash: async () => {
+    throw new Error("A standalone task has no release-candidate landing to restack");
+  },
   now: () => new Date(),
 };
 
@@ -43,6 +52,7 @@ export type TaskDecision =
   | { kind: "spawn"; step: TaskStep; headShaBefore: string | null; diffHashBefore: string | null }
   | { kind: "mark_reviewed"; headSha: string; diffHash: string }
   | { kind: "forge_rebase"; headSha: string }
+  | { kind: "forge_restack"; headSha: string; ontoSha: string }
   | { kind: "retarget"; branch: string }
   | { kind: "record_approval"; headSha: string; diffHash: string | null }
   | { kind: "pin_approval"; headSha: string; diffHash: string | null }
@@ -121,10 +131,11 @@ export function isReleasing(task: Task): boolean {
 function rebaseDecision(task: Task, reviewRequest: RepoReviewRequest, stack: StackContext): TaskDecision | null {
   if (!reviewRequest.mergeStateKnown) return null;
   const { headSha } = reviewRequest;
-  const needsAgent = task.restack !== null || reviewRequest.hasConflicts;
+  const needsAgent = restackNeedsAgent(task) || reviewRequest.hasConflicts;
   if (!needsAgent && !reviewRequest.needsRebase) return null;
   if (stack.releaseInProgress && !isReleasing(task)) return waitKeepingApprovalStage(task, "waiting_release");
   if (!stack.parentSettled) return WAITING_FOR_PARENT;
+  if (task.restack !== null && stack.position === "stacked" && isReleasing(task)) return WAITING_FOR_PARENT;
   const forgeCanRebase = task.releaseCandidate !== null || task.repoSource === "gitlab";
   if (needsAgent || !forgeCanRebase) return spawn(task, "rebase", headSha);
   const requested = task.forgeRebase?.headSha === headSha ? task.forgeRebase : null;
@@ -134,12 +145,21 @@ function rebaseDecision(task: Task, reviewRequest: RepoReviewRequest, stack: Sta
   return reviewRequest.rebaseError !== null || timedOut ? spawn(task, "rebase", headSha) : REBASING;
 }
 
-async function hasLanded(task: Task, reviewRequest: RepoReviewRequest, stack: StackContext): Promise<boolean> {
+type LandingOutcome = "landed" | "restack" | "none";
+
+async function landingOutcome(task: Task, reviewRequest: RepoReviewRequest, stack: StackContext): Promise<LandingOutcome> {
   const landing = task.releaseCandidate?.landing ?? null;
-  if (stack.position !== "bottom" || landing === null || !isReleasing(task)) return false;
-  if (landing.headSha !== reviewRequest.headSha) return false;
-  if (!reviewRequest.mergeStateKnown || reviewRequest.hasConflicts) return false;
-  return (await stack.mainTipSha()) === landing.mainSha;
+  if (stack.position !== "bottom" || landing === null || !isReleasing(task)) return "none";
+  if (!reviewRequest.mergeStateKnown) return "none";
+  const { headSha } = reviewRequest;
+  if ((await stack.mainTipSha()) !== landing.mainSha) return "none";
+  if (landing.headSha !== headSha && !(await stack.sameTree(landing.headSha, headSha))) return "none";
+  const { refusedHeadSha } = landing;
+  const refusedWhileBehind = refusedHeadSha === headSha && reviewRequest.needsRebase;
+  if (!reviewRequest.hasConflicts && !refusedWhileBehind) return "landed";
+  const restackSpent = refusedHeadSha !== null && refusedHeadSha !== headSha;
+  if (restackSpent || task.repoSource !== "github" || !(await stack.mergesBySquash())) return "none";
+  return "restack";
 }
 
 function ciAndRebaseDecision(task: Task, reviewRequest: RepoReviewRequest, stack: StackContext): TaskDecision | null {
@@ -275,7 +295,11 @@ export async function decide(
     return stack.parentSettled ? { kind: "retarget", branch: stack.desiredBase } : WAITING_FOR_PARENT;
   }
 
-  if (!(await hasLanded(task, reviewRequest, stack))) {
+  const landing = await landingOutcome(task, reviewRequest, stack);
+  if (landing === "restack") {
+    return { kind: "forge_restack", headSha: reviewRequest.headSha, ontoSha: task.releaseCandidate!.landing!.mainSha };
+  }
+  if (landing === "none") {
     const blocked = ciAndRebaseDecision(task, reviewRequest, stack);
     if (blocked) return blocked;
   }

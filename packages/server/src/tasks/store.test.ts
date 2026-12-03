@@ -254,6 +254,48 @@ describe("TaskStore", () => {
     });
   }
 
+  it("loads a landing stored before refused heads were recorded with none refused", () => {
+    const stateDir = makeStateDir();
+    const releaseCandidate = {
+      enteredAt: "2026-08-20T11:00:00.000Z",
+      state: "pending" as const,
+      verified: null,
+      landing: { mainSha: "main-1", headSha: "head-1" },
+      releasing: null,
+    };
+    writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([{ ...makeTask(), releaseCandidate }]), "utf-8");
+    const [task] = new TaskStore(stateDir).list();
+    assert.deepEqual(task.releaseCandidate?.landing, { mainSha: "main-1", headSha: "head-1", refusedHeadSha: null });
+  });
+
+  it("persists a landing's refused head across instances", () => {
+    const stateDir = makeStateDir();
+    const releaseCandidate = {
+      enteredAt: "2026-08-20T11:00:00.000Z",
+      state: "pending" as const,
+      verified: null,
+      landing: { mainSha: "main-1", headSha: "head-2", refusedHeadSha: "head-1" },
+      releasing: { startedAt: "2026-08-20T11:30:00.000Z" },
+    };
+    new TaskStore(stateDir).save(makeTask({ releaseCandidate }));
+    assert.deepEqual(new TaskStore(stateDir).list()[0].releaseCandidate, releaseCandidate);
+  });
+
+  for (const landing of [
+    { mainSha: "main-1", headSha: "head-1", refusedHeadSha: 5 },
+    { mainSha: "main-1", headSha: "head-1", refusedHeadSha: true },
+    { mainSha: "main-1", refusedHeadSha: null },
+    { headSha: "head-1", refusedHeadSha: null },
+    "main-1",
+  ]) {
+    it(`fails loudly on a release candidate whose landing is ${JSON.stringify(landing)}`, () => {
+      const stateDir = makeStateDir();
+      const releaseCandidate = { enteredAt: "2026-08-20T11:00:00.000Z", state: "pending" as const, verified: null, landing, releasing: null };
+      writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([{ ...makeTask(), releaseCandidate }]), "utf-8");
+      assert.throws(() => new TaskStore(stateDir), /task task-1 has an invalid releaseCandidate/);
+    });
+  }
+
   it("persists a release in progress across instances", () => {
     const stateDir = makeStateDir();
     const releaseCandidate = {
@@ -296,6 +338,21 @@ describe("TaskStore", () => {
     const forgeRebase = { headSha: "abc123" };
     writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([{ ...makeTask(), forgeRebase }]), "utf-8");
     assert.throws(() => new TaskStore(stateDir), /task task-1 has an invalid forgeRebase/);
+  });
+
+  it("loads a restack stored before restacks could be left to the forge as requiring an agent", () => {
+    const stateDir = makeStateDir();
+    const restack = { excludeBranches: ["feature-12"], requestedAt: "2026-08-20T09:00:00.000Z" };
+    writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([{ ...makeTask(), restack }]), "utf-8");
+    const [task] = new TaskStore(stateDir).list();
+    assert.deepEqual(task.restack, { ...restack, agentRequired: true });
+  });
+
+  it("fails loudly on a task whose restack has a malformed agentRequired", () => {
+    const stateDir = makeStateDir();
+    const restack = { excludeBranches: ["feature-12"], requestedAt: "2026-08-20T09:00:00.000Z", agentRequired: "yes" };
+    writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([{ ...makeTask(), restack }]), "utf-8");
+    assert.throws(() => new TaskStore(stateDir), /task task-1 has an invalid restack/);
   });
 
   it("fails loudly on a task with a malformed restack", () => {
