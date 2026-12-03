@@ -150,7 +150,7 @@ describe("agent selection in configurations", () => {
       resolve({
         oauth: { accessToken: "token" },
         gemini: { api_key: "key" },
-        configurations: [{ name: "claude" }, { name: "api", agent: "antigravity" }],
+        configurations: [{ name: "claude", gemini: { oauth: GEMINI_OAUTH } }, { name: "api", agent: "antigravity" }],
       }),
     );
   });
