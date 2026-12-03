@@ -60,6 +60,7 @@ function prepare({
   agent = "claude",
   lastConversations,
   geminiApiKey,
+  antigravityAuth = geminiApiKey === undefined ? "oauth" : "api_key",
   agyUsageExitStatus,
   agyUsageOutput,
 }) {
@@ -103,6 +104,7 @@ function prepare({
   if (agent !== null) env.CRC_AGENT = agent;
   if (initialPrompt !== undefined) env.CRC_INITIAL_PROMPT = initialPrompt;
   if (claudeExitStatus !== undefined) env.CRC_TEST_CLAUDE_EXIT_STATUS = String(claudeExitStatus);
+  if (agent === "antigravity" && antigravityAuth !== null) env.CRC_ANTIGRAVITY_AUTH = antigravityAuth;
   if (geminiApiKey !== undefined) env.GEMINI_API_KEY = geminiApiKey;
   if (agyUsageExitStatus !== undefined) env.CRC_TEST_AGY_USAGE_EXIT_STATUS = String(agyUsageExitStatus);
   if (agyUsageOutput !== undefined) env.CRC_TEST_AGY_USAGE_OUTPUT = agyUsageOutput;

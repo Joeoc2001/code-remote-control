@@ -55,12 +55,24 @@ has_previous_session() {
   esac
 }
 
-if [ "$AGENT" = "antigravity" ] && [ -z "${GEMINI_API_KEY:-}" ]; then
+verify_antigravity_sign_in() {
   echo "Checking the Antigravity Google sign-in..."
   if ! agy usage; then
-    echo "Error: Antigravity has no Gemini API key and its Google sign-in could not be verified -- either the sign-in was rejected or Google could not be reached. If it was a network problem, restart this container once the network is back; only if the sign-in is missing, revoked or expired, capture a fresh gemini.oauth token for this configuration and recreate the container" >&2
+    echo "Error: the Antigravity Google sign-in could not be verified -- either the sign-in was rejected or Google could not be reached. If it was a network problem, restart this container once the network is back; only if the sign-in is missing, revoked or expired, capture a fresh gemini.oauth token for this configuration and recreate the container" >&2
     exit 1
   fi
+}
+
+if [ "$AGENT" = "antigravity" ]; then
+  ANTIGRAVITY_AUTH="${CRC_ANTIGRAVITY_AUTH:?CRC_ANTIGRAVITY_AUTH must say how Antigravity authenticates (api_key or oauth)}"
+  case "$ANTIGRAVITY_AUTH" in
+    oauth) verify_antigravity_sign_in ;;
+    api_key) : "${GEMINI_API_KEY:?GEMINI_API_KEY must be set for an Antigravity container that authenticates with an API key}" ;;
+    *)
+      echo "Error: unknown CRC_ANTIGRAVITY_AUTH '$ANTIGRAVITY_AUTH' (expected api_key or oauth)" >&2
+      exit 1
+      ;;
+  esac
 fi
 
 if has_previous_session; then
