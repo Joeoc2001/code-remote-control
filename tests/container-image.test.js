@@ -100,6 +100,10 @@ describe("env container wiring", () => {
     assert.equal(execFileSync("bash", ["-c", script], { env: { PATH: process.env.PATH, CRC_TMUX_SESSION: "crc" } }).toString().trim(), "crc");
   });
 
+  test("ttyd does not prompt before the watchdog reloads a live terminal", () => {
+    assert.match(entrypoint, /^ttyd [^\n]*(?:\\\n[^\n]*)*-t disableLeaveAlert=true/m);
+  });
+
   test("the entrypoint no longer launches claude itself", () => {
     assert.ok(!entrypoint.includes("CRC_INITIAL_PROMPT"));
     assert.ok(!/tmux new-session/.test(entrypoint));

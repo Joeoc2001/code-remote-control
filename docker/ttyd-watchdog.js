@@ -136,7 +136,10 @@
       return win
         .fetch(tokenUrl(win.location), { cache: "no-store", credentials: "same-origin", signal: controller.signal })
         .then(function (res) {
-          return res.ok;
+          if (!res.ok) return false;
+          return res.json().then(function (body) {
+            return body !== null && typeof body === "object" && typeof body.token === "string";
+          });
         })
         .catch(function () {
           return false;

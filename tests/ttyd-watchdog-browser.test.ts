@@ -19,10 +19,24 @@ const FAKE_TTYD_CLIENT = `
   var wsUrl = (location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + path + "/ws";
   var tokenUrl = location.protocol + "//" + location.host + path + "/token";
   var doReconnect = true;
+  var socket = null;
+  function onWindowUnload(event) {
+    event.preventDefault();
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      var message = "Close terminal? this will also terminate the command.";
+      event.returnValue = message;
+      return message;
+    }
+    return undefined;
+  }
+  window.addEventListener("beforeunload", onWindowUnload);
   function status(text) { document.getElementById("status").textContent = text; }
   function refreshToken() { return fetch(tokenUrl).then(function () {}, function () {}); }
   function connect() {
-    var socket = new WebSocket(wsUrl, ["tty"]);
+    socket = new WebSocket(wsUrl, ["tty"]);
+    socket.onmessage = function (event) {
+      if (JSON.parse(event.data).disableLeaveAlert) window.removeEventListener("beforeunload", onWindowUnload);
+    };
     socket.onopen = function () { doReconnect = true; status("connected"); };
     socket.onerror = function () { doReconnect = false; };
     socket.onclose = function (event) {
@@ -40,6 +54,7 @@ const FAKE_TTYD_CLIENT = `
 `;
 
 type UpgradeMode = "accept" | "refuse" | "hang";
+type TokenMode = "ok" | "unavailable" | "html";
 
 interface FakeTtyd {
   origin: string;
@@ -48,7 +63,8 @@ interface FakeTtyd {
   handshakes: number;
   upgradeMode: UpgradeMode;
   hangNextUpgrades: number;
-  tokenOk: boolean;
+  tokenMode: TokenMode;
+  disableLeaveAlert: boolean;
   openSockets: Set<Socket>;
   heldSockets: Set<Socket>;
 }
@@ -82,7 +98,8 @@ function startFakeTtyd(html: string): Promise<{ server: Server; state: FakeTtyd 
     handshakes: 0,
     upgradeMode: "accept",
     hangNextUpgrades: 0,
-    tokenOk: true,
+    tokenMode: "ok",
+    disableLeaveAlert: true,
     openSockets: new Set(),
     heldSockets: new Set(),
   };
@@ -91,7 +108,8 @@ function startFakeTtyd(html: string): Promise<{ server: Server; state: FakeTtyd 
     const path = new URL(req.url ?? "/", "http://localhost").pathname;
     if (path === "/token") {
       state.tokenRequests += 1;
-      if (state.tokenOk) res.writeHead(200, { "Content-Type": "application/json" }).end('{"token":""}');
+      if (state.tokenMode === "ok") res.writeHead(200, { "Content-Type": "application/json" }).end('{"token":""}');
+      else if (state.tokenMode === "html") res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end("<!doctype html><title>CRC</title>");
       else res.writeHead(503).end();
       return;
     }
@@ -125,6 +143,8 @@ function startFakeTtyd(html: string): Promise<{ server: Server; state: FakeTtyd 
         `Sec-WebSocket-Accept: ${acceptKey(key)}\r\nSec-WebSocket-Protocol: tty\r\n\r\n`,
     );
     state.handshakes += 1;
+    const preferences = Buffer.from(JSON.stringify({ disableLeaveAlert: state.disableLeaveAlert }));
+    socket.write(Buffer.concat([Buffer.from([0x81, preferences.length]), preferences]));
     state.openSockets.add(socket);
     socket.resume();
     socket.on("end", () => socket.end());
@@ -184,7 +204,7 @@ describe("ttyd reconnect watchdog in a browser", () => {
   beforeEach(async () => {
     await page?.close();
     for (const socket of [...ttyd.openSockets, ...ttyd.heldSockets]) socket.destroy();
-    Object.assign(ttyd, { loads: 0, tokenRequests: 0, handshakes: 0, upgradeMode: "accept", hangNextUpgrades: 0, tokenOk: true });
+    Object.assign(ttyd, { loads: 0, tokenRequests: 0, handshakes: 0, upgradeMode: "accept", hangNextUpgrades: 0, tokenMode: "ok", disableLeaveAlert: true });
     page = await browser.newPage();
   });
 
@@ -198,7 +218,7 @@ describe("ttyd reconnect watchdog in a browser", () => {
     await openTerminal();
 
     ttyd.upgradeMode = "refuse";
-    ttyd.tokenOk = false;
+    ttyd.tokenMode = "unavailable";
     killOpenSockets(ttyd);
 
     await page.getByText("Press Enter to Reconnect").waitFor({ timeout: 5000 });
@@ -206,7 +226,7 @@ describe("ttyd reconnect watchdog in a browser", () => {
     assert.equal(ttyd.loads, 1, "reloaded while the server was unreachable");
 
     ttyd.upgradeMode = "accept";
-    ttyd.tokenOk = true;
+    ttyd.tokenMode = "ok";
     await waitFor(() => ttyd.loads === 2 && ttyd.openSockets.size === 1, 15000, "a reload into an open socket");
     await page.getByText("connected").waitFor();
     assert.equal(await page.locator("#crc-reconnect-status").count(), 0);
@@ -244,6 +264,59 @@ describe("ttyd reconnect watchdog in a browser", () => {
     });
 
     await waitFor(() => ttyd.loads === 2 && ttyd.openSockets.size === 1, 5000, "a reload after a bfcache restore");
+  });
+
+  test("does not reload when /token answers with a page that is not ttyd's", async () => {
+    await openTerminal();
+
+    ttyd.upgradeMode = "refuse";
+    ttyd.tokenMode = "html";
+    killOpenSockets(ttyd);
+
+    await page.getByText("Reconnecting (attempt 3)...").waitFor({ timeout: 10000 });
+    assert.ok(ttyd.tokenRequests > 1, "never probed /token");
+    assert.equal(ttyd.loads, 1, "reloaded on a /token answer that was not ttyd's");
+
+    ttyd.upgradeMode = "accept";
+    ttyd.tokenMode = "ok";
+    await waitFor(() => ttyd.loads === 2 && ttyd.openSockets.size === 1, 15000, "a reload once ttyd answers /token");
+  });
+
+  test("reloads a live terminal the user has typed into without a leave prompt", async () => {
+    const dialogs: string[] = [];
+    page.on("dialog", (dialog) => dialogs.push(dialog.type()));
+    await openTerminal();
+    await page.locator("#status").click();
+    await page.keyboard.type("ls");
+
+    await page.evaluate(() => {
+      const event = new Event("pageshow");
+      Object.defineProperty(event, "persisted", { value: true });
+      window.dispatchEvent(event);
+    });
+
+    await waitFor(() => ttyd.loads === 2 && ttyd.openSockets.size === 1, 5000, "a reload of the live terminal");
+    assert.deepEqual(dialogs, []);
+  });
+
+  test("the fake ttyd client blocks that reload when the leave alert is left on", async () => {
+    ttyd.disableLeaveAlert = false;
+    const dialogs: string[] = [];
+    page.on("dialog", (dialog) => dialogs.push(dialog.type()));
+    await openTerminal();
+    await page.locator("#status").click();
+    await page.keyboard.type("ls");
+
+    await page.evaluate(() => {
+      const event = new Event("pageshow");
+      Object.defineProperty(event, "persisted", { value: true });
+      window.dispatchEvent(event);
+    });
+
+    await waitFor(() => dialogs.length === 1, 5000, "the leave prompt");
+    await page.waitForTimeout(2000);
+    assert.deepEqual(dialogs, ["beforeunload"]);
+    assert.equal(ttyd.loads, 1);
   });
 
   test("waits while hidden and recovers as soon as the page is visible again", async () => {
