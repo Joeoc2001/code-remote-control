@@ -22,6 +22,7 @@ import type {
   UpdateQuickPromptRequest,
   UpdateTaskRequest,
 } from "./types";
+import { openEventStream } from "./eventStream";
 
 const BASE = "/api";
 
@@ -312,47 +313,27 @@ export interface EventHandlers {
 }
 
 export function subscribeToEvents(handlers: EventHandlers): () => void {
-  const eventSource = new EventSource(`${BASE}/events`);
-  let wasConnected = false;
-
-  eventSource.addEventListener("container-updated", (event) => {
-    handlers.onContainerUpdated?.(JSON.parse(event.data) as ManagedContainer);
-  });
-
-  eventSource.addEventListener("container-removed", (event) => {
-    const { id } = JSON.parse(event.data) as { id: string };
-    handlers.onContainerRemoved?.(id);
-  });
-
-  eventSource.addEventListener("task-updated", (event) => {
-    handlers.onTaskUpdated?.(JSON.parse(event.data) as Task);
-  });
-
-  eventSource.addEventListener("task-removed", (event) => {
-    const { id } = JSON.parse(event.data) as { id: string };
-    handlers.onTaskRemoved?.(id);
-  });
-
-  eventSource.addEventListener("quick-prompt-updated", (event) => {
-    handlers.onQuickPromptUpdated?.(JSON.parse(event.data) as QuickPrompt);
-  });
-
-  eventSource.addEventListener("quick-prompt-removed", (event) => {
-    const { id } = JSON.parse(event.data) as { id: string };
-    handlers.onQuickPromptRemoved?.(id);
-  });
-
-  eventSource.onopen = () => {
-    handlers.onConnectionError?.(true);
-    if (wasConnected && handlers.onReconnect) {
-      handlers.onReconnect();
-    }
-    wasConnected = true;
-  };
-
-  eventSource.onerror = () => {
-    handlers.onConnectionError?.(false);
-  };
-
-  return () => eventSource.close();
+  return openEventStream(
+    {
+      createSource: () => new EventSource(`${BASE}/events`),
+      window,
+      document,
+      now: () => Date.now(),
+    },
+    {
+      "container-updated": (data) => handlers.onContainerUpdated?.(JSON.parse(data) as ManagedContainer),
+      "container-removed": (data) => handlers.onContainerRemoved?.((JSON.parse(data) as { id: string }).id),
+      "task-updated": (data) => handlers.onTaskUpdated?.(JSON.parse(data) as Task),
+      "task-removed": (data) => handlers.onTaskRemoved?.((JSON.parse(data) as { id: string }).id),
+      "quick-prompt-updated": (data) => handlers.onQuickPromptUpdated?.(JSON.parse(data) as QuickPrompt),
+      "quick-prompt-removed": (data) => handlers.onQuickPromptRemoved?.((JSON.parse(data) as { id: string }).id),
+    },
+    {
+      onOpen: (reopened) => {
+        handlers.onConnectionError?.(true);
+        if (reopened) handlers.onReconnect?.();
+      },
+      onError: () => handlers.onConnectionError?.(false),
+    },
+  );
 }

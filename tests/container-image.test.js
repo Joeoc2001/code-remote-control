@@ -17,6 +17,10 @@ function copyDestination(source) {
 }
 
 describe("env container wiring", () => {
+  test("the base image is pinned by digest, so an upstream push cannot silently change it", () => {
+    assert.match(dockerfile.split("\n")[0], /^FROM ghcr\.io\/joeoc2001\/build-box:[0-9a-f]{40}@sha256:[0-9a-f]{64}$/);
+  });
+
   test("entrypoint.sh is valid bash", () => {
     execFileSync("bash", ["-n", path.join(repoRoot, "docker", "entrypoint.sh")]);
   });
@@ -94,6 +98,10 @@ describe("env container wiring", () => {
       (err) => /CRC_TMUX_SESSION must name/.test(String(err.stderr)),
     );
     assert.equal(execFileSync("bash", ["-c", script], { env: { PATH: process.env.PATH, CRC_TMUX_SESSION: "crc" } }).toString().trim(), "crc");
+  });
+
+  test("ttyd does not prompt before the watchdog reloads a live terminal", () => {
+    assert.match(entrypoint, /^ttyd [^\n]*(?:\\\n[^\n]*)*-t disableLeaveAlert=true/m);
   });
 
   test("the entrypoint no longer launches claude itself", () => {
