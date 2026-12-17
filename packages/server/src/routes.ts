@@ -538,7 +538,7 @@ router.get("/api/events", (req, res) => {
   addSSEClient({ id: clientId, res });
 
   const heartbeat = setInterval(() => {
-    res.write(":heartbeat\n\n");
+    res.write("event: heartbeat\ndata: {}\n\n");
   }, 30000);
 
   req.on("close", () => {

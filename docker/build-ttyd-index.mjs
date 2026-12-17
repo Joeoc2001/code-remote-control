@@ -1,15 +1,20 @@
 import { readFileSync, writeFileSync } from "node:fs";
 
-const [, , indexPath, fontPath, outPath, fontFamily] = process.argv;
+const [, , indexPath, fontPath, watchdogPath, outPath, fontFamily] = process.argv;
 
-if (!indexPath || !fontPath || !outPath || !fontFamily) {
+if (!indexPath || !fontPath || !watchdogPath || !outPath || !fontFamily) {
   throw new Error(
-    "usage: build-ttyd-index.mjs <index.html> <font> <out.html> <font-family>",
+    "usage: build-ttyd-index.mjs <index.html> <font> <watchdog.js> <out.html> <font-family>",
   );
 }
 
 const index = readFileSync(indexPath, "utf8");
 const fontBase64 = readFileSync(fontPath).toString("base64");
+const watchdog = readFileSync(watchdogPath, "utf8");
+
+if (watchdog.includes("</script")) {
+  throw new Error("the ttyd watchdog cannot be inlined: it contains </script");
+}
 
 const marker = "</head>";
 if (!index.includes(marker)) {
@@ -27,6 +32,9 @@ const injection = `<script>
     window.dispatchEvent(new Event("resize"));
   });
 })();
+</script>
+<script>
+${watchdog}
 </script>`;
 
-writeFileSync(outPath, index.replace(marker, `${injection}${marker}`));
+writeFileSync(outPath, index.replace(marker, () => `${injection}${marker}`));

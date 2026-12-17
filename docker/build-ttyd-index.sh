@@ -5,6 +5,7 @@ FONT_PATH="$1"
 OUT_PATH="$2"
 FONT_FAMILY="$3"
 BUILDER="$(dirname "$0")/build-ttyd-index.mjs"
+WATCHDOG="$(dirname "$0")/ttyd-watchdog.js"
 
 ttyd -p 7681 -i 127.0.0.1 echo >/dev/null 2>&1 &
 TTYD_PID=$!
@@ -18,4 +19,4 @@ for _ in $(seq 1 50); do
 done
 
 test -s /tmp/ttyd-index.html
-node "$BUILDER" /tmp/ttyd-index.html "$FONT_PATH" "$OUT_PATH" "$FONT_FAMILY"
+node "$BUILDER" /tmp/ttyd-index.html "$FONT_PATH" "$WATCHDOG" "$OUT_PATH" "$FONT_FAMILY"

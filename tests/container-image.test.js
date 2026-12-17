@@ -17,6 +17,10 @@ function copyDestination(source) {
 }
 
 describe("env container wiring", () => {
+  test("the base image is pinned by digest, so an upstream push cannot silently change it", () => {
+    assert.match(dockerfile.split("\n")[0], /^FROM ghcr\.io\/joeoc2001\/build-box:[0-9a-f]{40}@sha256:[0-9a-f]{64}$/);
+  });
+
   test("entrypoint.sh is valid bash", () => {
     execFileSync("bash", ["-n", path.join(repoRoot, "docker", "entrypoint.sh")]);
   });

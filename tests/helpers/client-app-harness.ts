@@ -71,6 +71,9 @@ export interface ClientAppHarness {
   browser: Browser;
   unstubbedRequests: string[];
   sendEvent: (event: string, data: unknown) => void;
+  eventStreamRequests: () => number;
+  refuseEventStreams: (refuse: boolean) => void;
+  dropEventStreams: () => void;
   setStub: (path: string, response: unknown) => void;
   stop: () => Promise<void>;
 }
@@ -89,12 +92,18 @@ function startStubServer(
   unstubbedRequests: string[],
   eventStreams: Set<ServerResponse>,
   stubs: Record<string, unknown>,
+  eventStreamState: { requests: number; refuse: boolean },
 ): Promise<{ server: Server; origin: string }> {
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     const path = url.pathname;
 
     if (path === "/api/events") {
+      eventStreamState.requests += 1;
+      if (eventStreamState.refuse) {
+        res.writeHead(502).end("event stream refused");
+        return;
+      }
       res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
       res.write(":ok\n\n");
       eventStreams.add(res);
@@ -134,7 +143,8 @@ export async function startClientApp(extraStubs: Record<string, unknown> = {}): 
   const unstubbedRequests: string[] = [];
   const eventStreams = new Set<ServerResponse>();
   const stubs = { ...apiStubs, ...extraStubs };
-  const { server, origin } = await startStubServer(distDir, unstubbedRequests, eventStreams, stubs);
+  const eventStreamState = { requests: 0, refuse: false };
+  const { server, origin } = await startStubServer(distDir, unstubbedRequests, eventStreams, stubs, eventStreamState);
   const browser = await chromium.launch();
 
   return {
@@ -144,6 +154,13 @@ export async function startClientApp(extraStubs: Record<string, unknown> = {}): 
     sendEvent: (event, data) => {
       if (eventStreams.size === 0) throw new Error("no client is subscribed to /api/events");
       for (const stream of eventStreams) stream.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    },
+    eventStreamRequests: () => eventStreamState.requests,
+    refuseEventStreams: (refuse) => {
+      eventStreamState.refuse = refuse;
+    },
+    dropEventStreams: () => {
+      for (const stream of eventStreams) stream.destroy();
     },
     setStub: (path, response) => {
       stubs[path] = response;
