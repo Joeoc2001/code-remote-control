@@ -77,6 +77,29 @@ describe("env container wiring", () => {
     }
   });
 
+  test("every version input except the checksum is recorded as an image label", () => {
+    const labelBlock = dockerfile.match(/^LABEL (?:.*\\\n)*.*$/m);
+    assert.ok(labelBlock, "Dockerfile.env has no LABEL instruction");
+    const labelledArgs = [...labelBlock[0].matchAll(/="\$\{([A-Z0-9_]+)\}"/g)].map((match) => match[1]).sort();
+    const declaredArgs = [...dockerfile.matchAll(/^ARG ([A-Z0-9_]+)/gm)]
+      .map((match) => match[1])
+      .filter((arg) => arg !== "ANTIGRAVITY_CLI_SHA512")
+      .sort();
+
+    assert.deepEqual(labelledArgs, declaredArgs);
+  });
+
+  test("the build workflow writes every resolved env tool version to the job summary", () => {
+    const workflow = readFileSync(path.join(repoRoot, ".github", "workflows", "build.yml"), "utf-8");
+    const summaryStep = workflow.match(/- name: Record resolved env tool versions\n[\s\S]*?GITHUB_STEP_SUMMARY/);
+    assert.ok(summaryStep, "build.yml does not record the resolved versions");
+
+    for (const arg of ["CLAUDE_CODE_VERSION", "TSX_VERSION", "WITHONE_CLI_VERSION", "ANTIGRAVITY_CLI_URL"]) {
+      assert.ok(summaryStep[0].includes(`\${${arg}}`), `the job summary omits ${arg}`);
+      assert.ok(workflow.indexOf(`echo "${arg}=`) < summaryStep.index, `${arg} is resolved after the summary is written`);
+    }
+  });
+
   test("the hook scripts are installed where both harnesses' hook commands look for them", () => {
     assert.equal(copyDestination("agent-hooks/hooks"), "/opt/crc/hooks");
   });

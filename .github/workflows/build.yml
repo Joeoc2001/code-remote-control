@@ -62,6 +62,19 @@ jobs:
           echo "ANTIGRAVITY_CLI_URL=$(jq -er .url <<< "$MANIFEST")" >> $GITHUB_ENV
           echo "ANTIGRAVITY_CLI_SHA512=$(jq -er .sha512 <<< "$MANIFEST")" >> $GITHUB_ENV
 
+      - name: Record resolved env tool versions
+        run: |
+          {
+            echo "### Env image tool versions"
+            echo
+            echo "| Input | Value |"
+            echo "| --- | --- |"
+            echo "| \`@anthropic-ai/claude-code\` | \`${CLAUDE_CODE_VERSION}\` |"
+            echo "| \`tsx\` | \`${TSX_VERSION}\` |"
+            echo "| \`@withone/cli\` | \`${WITHONE_CLI_VERSION}\` |"
+            echo "| Antigravity CLI | \`${ANTIGRAVITY_CLI_URL}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Build environment image (push on main)
         uses: docker/build-push-action@v6
         with:
