@@ -1,8 +1,11 @@
 export const RETRY_BASE_MS = 1000;
 export const RETRY_CAP_MS = 10000;
-export const STALE_STREAM_MS = 75000;
-export const LIVENESS_CHECK_MS = 15000;
+export const STALE_STREAM_MS = 40000;
+export const LIVENESS_CHECK_MS = 5000;
+export const CONNECT_TIMEOUT_MS = 10000;
+export const RESUME_RECONNECT_MS = 30000;
 
+const CONNECTING = 0;
 const OPEN = 1;
 const CLOSED = 2;
 
@@ -22,7 +25,7 @@ export interface EventStreamEnvironment {
   log: (type: string, detail: Record<string, string | number | boolean | null>) => void;
 }
 
-export type ConnectReason = "initial" | "retry" | "revive" | "liveness";
+export type ConnectReason = "initial" | "retry" | "revive" | "liveness" | "connect-timeout" | "suspended";
 
 export interface EventStreamStatus {
   onOpen: (reopened: boolean) => void;
@@ -43,6 +46,10 @@ export function openEventStream(
   let lastAliveAt = env.now();
   let attempt = 0;
   let everOpened = false;
+  let connectingSince: number | null = null;
+  let lastLivenessAt = env.now();
+  let hiddenSince: number | null = env.document.hidden ? env.now() : null;
+  let offlineSeen = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
   function clearRetry(): void {
@@ -71,7 +78,10 @@ export function openEventStream(
     }
     source?.close();
     clearRetry();
+    offlineSeen = false;
     lastAliveAt = env.now();
+    connectingSince = env.now();
+    lastLivenessAt = env.now();
     sourceId += 1;
     const id = sourceId;
     env.log("event-stream-connect", { source: id, reason, attempt });
@@ -92,6 +102,7 @@ export function openEventStream(
       env.log("event-stream-open", { source: id, reopened: everOpened, connectingMs: silentMs() });
       attempt = 0;
       lastAliveAt = env.now();
+      connectingSince = null;
       status.onOpen(everOpened);
       everOpened = true;
     };
@@ -99,6 +110,7 @@ export function openEventStream(
     current.onerror = () => {
       env.log("event-stream-error", { source: id, current: id === sourceId, readyState: current.readyState, silentMs: silentMs() });
       status.onError();
+      if (id === sourceId && connectingSince === null) connectingSince = env.now();
       if (current.readyState === CLOSED) scheduleRetry();
     };
   }
@@ -107,13 +119,29 @@ export function openEventStream(
     return silentMs() > STALE_STREAM_MS;
   }
 
+  function connectingMs(): number | null {
+    return connectingSince === null ? null : env.now() - connectingSince;
+  }
+
+  function isConnectTimedOut(): boolean {
+    const elapsed = connectingMs();
+    return source.readyState === CONNECTING && elapsed !== null && elapsed > CONNECT_TIMEOUT_MS;
+  }
+
   function revive(trigger: string): void {
-    const reconnect = !env.document.hidden && (source.readyState !== OPEN || isStale());
+    const hiddenForMs = hiddenSince === null ? 0 : env.now() - hiddenSince;
+    if (!env.document.hidden) {
+      hiddenSince = null;
+      lastLivenessAt = env.now();
+    }
+    const reconnect = !env.document.hidden && (offlineSeen || source.readyState !== OPEN || isStale() || hiddenForMs > RESUME_RECONNECT_MS);
     env.log("event-stream-revive-check", {
       trigger,
       source: sourceId,
       readyState: source.readyState,
       silentMs: silentMs(),
+      hiddenForMs,
+      offlineSeen,
       retryPending: retryTimer !== null,
       reconnect,
     });
@@ -123,7 +151,12 @@ export function openEventStream(
     }
   }
 
+  function markHidden(): void {
+    if (hiddenSince === null) hiddenSince = env.now();
+  }
+
   function onVisibilityChange(): void {
+    if (env.document.hidden) markHidden();
     revive("visibilitychange");
   }
 
@@ -132,6 +165,7 @@ export function openEventStream(
   }
 
   function onOffline(): void {
+    offlineSeen = true;
     env.log("event-stream-offline", { source: sourceId, readyState: source.readyState, silentMs: silentMs() });
   }
 
@@ -142,25 +176,34 @@ export function openEventStream(
   }
 
   function onPageHide(event: Event): void {
+    markHidden();
     env.log("event-stream-pagehide", { persisted: (event as PageTransitionEvent).persisted, source: sourceId });
   }
 
-  let lastLivenessAt = env.now();
+  function livenessReconnectReason(sinceLastCheckMs: number): ConnectReason | null {
+    if (env.document.hidden) return null;
+    if (sinceLastCheckMs > RESUME_RECONNECT_MS) return "suspended";
+    if (source.readyState === OPEN && isStale()) return "liveness";
+    if (isConnectTimedOut()) return "connect-timeout";
+    return null;
+  }
+
   const livenessTimer = setInterval(() => {
     const sinceLastCheckMs = env.now() - lastLivenessAt;
     lastLivenessAt = env.now();
-    const stale = source.readyState !== CLOSED && isStale();
-    if (source.readyState !== OPEN || stale || sinceLastCheckMs > 2 * LIVENESS_CHECK_MS) {
+    const reason = livenessReconnectReason(sinceLastCheckMs);
+    if (source.readyState !== OPEN || reason !== null || sinceLastCheckMs > 2 * LIVENESS_CHECK_MS) {
       env.log("event-stream-liveness", {
         source: sourceId,
         readyState: source.readyState,
         silentMs: silentMs(),
+        connectingMs: connectingMs(),
         sinceLastCheckMs,
         retryPending: retryTimer !== null,
-        reconnect: stale,
+        reconnect: reason,
       });
     }
-    if (stale) connect("liveness");
+    if (reason !== null) connect(reason);
   }, LIVENESS_CHECK_MS);
 
   env.document.addEventListener("visibilitychange", onVisibilityChange);
