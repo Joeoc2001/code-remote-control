@@ -187,12 +187,27 @@ describe("New Task modal quick-prompts", () => {
       await page.getByRole("combobox", { name: "Create issue" }).waitFor();
 
       await createButton(page).click();
-      await page.getByRole("heading", { name: "New Task" }).waitFor({ state: "detached" });
+      const notice = page.getByRole("status");
+      await notice.waitFor();
+      assert.equal(await notice.textContent(), 'Created task for "Bump all dependencies"');
+      assert.equal(await page.getByRole("heading", { name: "New Task" }).isVisible(), true);
+      assert.equal(await radio.isChecked(), true);
+      assert.equal(await page.getByRole("combobox", { name: "Create issue" }).isVisible(), true);
+      assert.equal(await createButton(page).isEnabled(), true);
 
+      await Promise.all([
+        page.waitForResponse((response) => /\/api\/quick-prompts\/[^/]+\/tasks$/.test(response.url())),
+        createButton(page).click(),
+      ]);
+      await notice.waitFor();
       const promptId = backend.promptsByRepo.get("github:example/repo")![0].id;
-      assert.deepEqual(backend.launches, [{ id: promptId, body: { configName: "default", configByStep: {} } }]);
+      const launch = { id: promptId, body: { configName: "default", configByStep: {} } };
+      assert.deepEqual(backend.launches, [launch, launch]);
       assert.equal(backend.fromTextRequests, 0);
-      await page.getByRole("link", { name: "Quick-prompt", exact: true }).waitFor();
+
+      await page.getByRole("button", { name: "Close", exact: true }).click();
+      await page.getByRole("heading", { name: "New Task" }).waitFor({ state: "detached" });
+      await page.getByRole("link", { name: "Quick-prompt", exact: true }).first().waitFor();
     } finally {
       await page.close();
     }

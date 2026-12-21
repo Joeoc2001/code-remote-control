@@ -28,6 +28,17 @@ type WorkItemChoice = { item: RepoWorkItem; selected: boolean };
 
 type TaskMode = "work_items" | "text" | "quick_prompt" | "review_request";
 
+const NOTICE_PREVIEW_LENGTH = 60;
+
+function previewText(text: string): string {
+  const firstLine = text.trim().split("\n")[0].trim();
+  return firstLine.length > NOTICE_PREVIEW_LENGTH ? `${firstLine.slice(0, NOTICE_PREVIEW_LENGTH)}…` : firstLine;
+}
+
+function tasksLabel(count: number): string {
+  return `${count} task${count === 1 ? "" : "s"}`;
+}
+
 const TASK_MODES: Array<{ mode: TaskMode; label: string }> = [
   { mode: "work_items", label: "From work items" },
   { mode: "text", label: "From pasted text" },
@@ -62,6 +73,20 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
   const [loading, setLoading] = useState(true);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [createdCount, setCreatedCount] = useState(0);
+  const [attachableReloadKey, setAttachableReloadKey] = useState(0);
+
+  const beginAction = () => {
+    setError(null);
+    setNotice(null);
+  };
+
+  const recordCreated = (tasks: Task[], message: string) => {
+    onCreated(tasks);
+    setCreatedCount((count) => count + tasks.length);
+    setNotice(message);
+  };
 
   useEffect(() => {
     Promise.all([fetchConfigs(), fetchGitHubRepos(), fetchGitLabRepos()])
@@ -105,6 +130,10 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
   }, [selectedRepo]);
 
   useEffect(() => {
+    setNotice(null);
+  }, [mode, selectedRepo]);
+
+  useEffect(() => {
     setQuickPrompts(null);
     setSelectedQuickPromptId(null);
     if (mode !== "quick_prompt" || !selectedRepo) return;
@@ -139,7 +168,7 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
     return () => {
       cancelled = true;
     };
-  }, [mode, selectedRepo]);
+  }, [mode, selectedRepo, attachableReloadKey]);
 
   const selectAttachable = (entry: AttachableReviewRequest) => {
     setSelectedReviewRequestId(entry.reviewRequest.id);
@@ -149,7 +178,7 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
   const handleLoadWorkItems = async () => {
     if (!selectedRepo) return;
     setWorking(true);
-    setError(null);
+    beginAction();
     try {
       const items = await fetchRepoWorkItems(selectedRepo.fullName, selectedRepo.source);
       if (items.length === 0) {
@@ -185,7 +214,7 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
     }
 
     setWorking(true);
-    setError(null);
+    beginAction();
     try {
       const result = await createTasks({
         repoFullName: selectedRepo.fullName,
@@ -196,7 +225,12 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
       });
 
       if (result.tasks.length > 0) {
-        onCreated(result.tasks);
+        const createdIds = new Set(result.tasks.map((task) => task.workItem?.id));
+        setWorkItems((items) => {
+          const remaining = items ? items.filter((entry) => !createdIds.has(entry.item.id)) : items;
+          return remaining && remaining.length > 0 ? remaining : null;
+        });
+        recordCreated(result.tasks, `Created ${tasksLabel(result.tasks.length)}`);
       }
 
       if (result.errors.length > 0) {
@@ -204,10 +238,7 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
           `Created ${result.tasks.length} tasks; ${result.errors.length} failed: ` +
             result.errors.map((e) => e.error).join("; "),
         );
-        return;
       }
-
-      onClose();
     } catch (err) {
       setError("Failed to create tasks: " + String(err));
     } finally {
@@ -215,16 +246,17 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
     }
   };
 
-  const submitTask = async (create: () => Promise<Task>) => {
-    if (!selectedConfig || !selectedRepo) return;
+  const submitTask = async (create: () => Promise<Task>, message: string): Promise<boolean> => {
+    if (!selectedConfig || !selectedRepo) return false;
     setWorking(true);
-    setError(null);
+    beginAction();
     try {
       const task = await create();
-      onCreated([task]);
-      onClose();
+      recordCreated([task], message);
+      return true;
     } catch (err) {
       setError("Failed to create task: " + String(err));
+      return false;
     } finally {
       setWorking(false);
     }
@@ -245,6 +277,7 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
         configName: selectedConfig,
         configByStep: configByStepForMode(),
       }),
+      `Created task for "${previewText(text)}"`,
     );
   };
 
@@ -258,6 +291,7 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
         configName: selectedConfig,
         configByStep: configByStepForMode(),
       }),
+      `Created task for "${previewText(selectedQuickPrompt.text)}"`,
     );
   };
 
@@ -267,22 +301,26 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
       return;
     }
     if (!selectedRepo) return;
-    await submitTask(() =>
-      createTaskFromReviewRequest({
-        repoFullName: selectedRepo.fullName,
-        repoSource: selectedRepo.source,
-        reviewRequestId: selectedAttachable.reviewRequest.id,
-        workItemId: selectedAttachWorkItemId,
-        configName: selectedConfig,
-        configByStep: configByStepForMode(),
-      }),
+    const reference = selectedAttachable.reviewRequest.reference;
+    const attached = await submitTask(
+      () =>
+        createTaskFromReviewRequest({
+          repoFullName: selectedRepo.fullName,
+          repoSource: selectedRepo.source,
+          reviewRequestId: selectedAttachable.reviewRequest.id,
+          workItemId: selectedAttachWorkItemId,
+          configName: selectedConfig,
+          configByStep: configByStepForMode(),
+        }),
+      `Attached task to ${reference}`,
     );
+    if (attached) setAttachableReloadKey((key) => key + 1);
   };
 
   const saveQuickPrompt = async (text: string): Promise<QuickPrompt | null> => {
     if (!selectedRepo) return null;
     setWorking(true);
-    setError(null);
+    beginAction();
     try {
       return await createQuickPrompt({ repoFullName: selectedRepo.fullName, repoSource: selectedRepo.source, text });
     } catch (err) {
@@ -310,7 +348,7 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
   const handleRemoveQuickPrompt = async (id: string) => {
     if (!selectedRepo) return;
     setWorking(true);
-    setError(null);
+    beginAction();
     try {
       await deleteQuickPrompt(id);
       setQuickPrompts((prompts) => (prompts ? prompts.filter((prompt) => prompt.id !== id) : prompts));
@@ -628,6 +666,15 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
                 </div>
               )}
 
+              {notice && (
+                <div
+                  role="status"
+                  className="text-emerald-300 text-sm bg-emerald-900/20 border border-emerald-800 rounded-lg p-3"
+                >
+                  {notice}
+                </div>
+              )}
+
               {error && (
                 <div className="text-rose-300 text-sm bg-rose-900/20 border border-rose-800 rounded-lg p-3">
                   {error}
@@ -642,7 +689,7 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
             onClick={onClose}
             className="px-4 py-2 text-sm text-slate-400 hover:text-slate-100 transition-colors"
           >
-            Cancel
+            {createdCount > 0 ? "Close" : "Cancel"}
           </button>
           <button
             onClick={handleSubmit}
