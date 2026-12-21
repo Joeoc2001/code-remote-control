@@ -74,6 +74,7 @@ export interface ClientAppHarness {
   eventStreamRequests: () => number;
   refuseEventStreams: (refuse: boolean) => void;
   dropEventStreams: () => void;
+  telemetryEntries: () => { sessionId: string; type: string; detail: Record<string, unknown> }[];
   setStub: (path: string, response: unknown) => void;
   stop: () => Promise<void>;
 }
@@ -93,6 +94,7 @@ function startStubServer(
   eventStreams: Set<ServerResponse>,
   stubs: Record<string, unknown>,
   eventStreamState: { requests: number; refuse: boolean },
+  telemetry: { sessionId: string; type: string; detail: Record<string, unknown> }[],
 ): Promise<{ server: Server; origin: string }> {
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
@@ -108,6 +110,20 @@ function startStubServer(
       res.write(":ok\n\n");
       eventStreams.add(res);
       res.on("close", () => eventStreams.delete(res));
+      return;
+    }
+
+    if (path === "/api/client-telemetry" && req.method === "POST") {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const batch = JSON.parse(Buffer.concat(chunks).toString()) as {
+          sessionId: string;
+          entries: { type: string; detail: Record<string, unknown> }[];
+        };
+        for (const entry of batch.entries) telemetry.push({ sessionId: batch.sessionId, ...entry });
+        res.writeHead(204).end();
+      });
       return;
     }
 
@@ -144,7 +160,8 @@ export async function startClientApp(extraStubs: Record<string, unknown> = {}): 
   const eventStreams = new Set<ServerResponse>();
   const stubs = { ...apiStubs, ...extraStubs };
   const eventStreamState = { requests: 0, refuse: false };
-  const { server, origin } = await startStubServer(distDir, unstubbedRequests, eventStreams, stubs, eventStreamState);
+  const telemetry: { sessionId: string; type: string; detail: Record<string, unknown> }[] = [];
+  const { server, origin } = await startStubServer(distDir, unstubbedRequests, eventStreams, stubs, eventStreamState, telemetry);
   const browser = await chromium.launch();
 
   return {
@@ -162,6 +179,7 @@ export async function startClientApp(extraStubs: Record<string, unknown> = {}): 
     dropEventStreams: () => {
       for (const stream of eventStreams) stream.destroy();
     },
+    telemetryEntries: () => telemetry,
     setStub: (path, response) => {
       stubs[path] = response;
     },

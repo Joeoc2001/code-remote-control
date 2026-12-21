@@ -56,6 +56,7 @@ function setup() {
   const document = new FakeDocument();
   const statuses: string[] = [];
   const received: string[] = [];
+  const logs: { type: string; detail: Record<string, unknown> }[] = [];
   const unsubscribe = openEventStream(
     {
       createSource: () => {
@@ -66,6 +67,7 @@ function setup() {
       window,
       document,
       now: () => Date.now(),
+      log: (type, detail) => logs.push({ type, detail }),
     },
     { "task-updated": (data) => received.push(data) },
     {
@@ -74,7 +76,7 @@ function setup() {
     },
   );
   const latest = () => sources[sources.length - 1];
-  return { sources, latest, window, document, statuses, received, unsubscribe };
+  return { sources, latest, window, document, statuses, received, logs, unsubscribe };
 }
 
 describe("event stream reconnects", () => {
@@ -236,5 +238,72 @@ describe("event stream reconnects", () => {
 
     assert.equal(stream.sources.length, 1);
     assert.equal(stream.sources[0].closed, true);
+  });
+});
+
+describe("event stream telemetry", () => {
+  beforeEach(() => mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 }));
+  afterEach(() => mock.timers.reset());
+
+  test("records each source's lifecycle with its id, state and the reason it was replaced", () => {
+    const stream = setup();
+    mock.timers.tick(250);
+    stream.latest().open();
+    stream.latest().fail(2);
+    mock.timers.tick(1000);
+
+    assert.deepEqual(stream.logs, [
+      { type: "event-stream-connect", detail: { source: 1, reason: "initial", attempt: 0 } },
+      { type: "event-stream-open", detail: { source: 1, reopened: false, connectingMs: 250 } },
+      { type: "event-stream-error", detail: { source: 1, current: true, readyState: 2, silentMs: 0 } },
+      { type: "event-stream-retry-scheduled", detail: { source: 1, attempt: 0, delayMs: 1000 } },
+      { type: "event-stream-replace", detail: { source: 1, readyState: 2, silentMs: 1000, reason: "retry" } },
+      { type: "event-stream-connect", detail: { source: 2, reason: "retry", attempt: 1 } },
+    ]);
+  });
+
+  test("records why a page resume did or did not reconnect", () => {
+    const stream = setup();
+    stream.latest().open();
+    stream.latest().fail(0);
+    stream.window.dispatchEvent(new Event("offline"));
+    stream.document.hidden = true;
+    stream.document.dispatchEvent(new Event("visibilitychange"));
+    stream.document.hidden = false;
+    stream.document.dispatchEvent(new Event("visibilitychange"));
+
+    const resumeLogs = stream.logs.filter((log) => log.type === "event-stream-offline" || log.type === "event-stream-revive-check");
+    assert.deepEqual(resumeLogs, [
+      { type: "event-stream-offline", detail: { source: 1, readyState: 0, silentMs: 0 } },
+      {
+        type: "event-stream-revive-check",
+        detail: { trigger: "visibilitychange", source: 1, readyState: 0, silentMs: 0, retryPending: false, reconnect: false },
+      },
+      {
+        type: "event-stream-revive-check",
+        detail: { trigger: "visibilitychange", source: 1, readyState: 0, silentMs: 0, retryPending: false, reconnect: true },
+      },
+    ]);
+  });
+
+  test("records a liveness check only when the source is not healthy or the timer was suspended", () => {
+    const stream = setup();
+    stream.latest().open();
+    mock.timers.tick(LIVENESS_CHECK_MS);
+    assert.equal(stream.logs.filter((log) => log.type === "event-stream-liveness").length, 0);
+
+    stream.latest().fail(0);
+    mock.timers.tick(LIVENESS_CHECK_MS);
+    assert.deepEqual(stream.logs.filter((log) => log.type === "event-stream-liveness").at(-1), {
+      type: "event-stream-liveness",
+      detail: {
+        source: 1,
+        readyState: 0,
+        silentMs: 2 * LIVENESS_CHECK_MS,
+        sinceLastCheckMs: LIVENESS_CHECK_MS,
+        retryPending: false,
+        reconnect: false,
+      },
+    });
   });
 });
