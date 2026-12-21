@@ -78,13 +78,14 @@ function QuickPromptRow({
   onTaskCreated,
 }: QuickPromptRowProps) {
   const storedConfigKey = JSON.stringify(prompt.configByStep);
+  const availableConfigKey = JSON.stringify([templates, configs.map((config) => config.name)]);
   const [picker, setPicker] = useState(() => configPickerFor(prompt.configByStep, templates, configs));
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     setPicker(configPickerFor(prompt.configByStep, templates, configs));
-  }, [storedConfigKey, templates, configs]);
+  }, [storedConfigKey, availableConfigKey]);
 
   const lastInstance = instances[0] ?? null;
   const reason = blockReason(prompt, instances);

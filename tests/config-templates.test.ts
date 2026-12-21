@@ -362,6 +362,44 @@ describe("configuration templates", () => {
         await page.close();
       }
     });
+
+    test("keeps an unsaved configuration choice across an event-stream reconnect with unchanged data", async () => {
+      const page = await harness.browser.newPage();
+      const backend = await installTemplateBackend(page, [SPLIT]);
+      await page.route("**/api/quick-prompts**", (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify([prompt("a", "Unsaved choice", allSteps("default"))]),
+        }),
+      );
+      try {
+        await page.goto(`${harness.origin}/quick-prompts`, { waitUntil: "networkidle" });
+        const row = page.getByRole("article", { name: "Unsaved choice" });
+        await row.getByText("Edit configuration").click();
+        const picker = row.getByRole("combobox", { name: "Configuration" });
+        assert.equal(await picker.inputValue(), "builtin:default");
+        await picker.selectOption({ label: "Big reviews" });
+        await picker.selectOption({ label: "Custom (one-off)…" });
+        await row.getByRole("combobox", { name: "Fix CI" }).selectOption("big");
+
+        const templateFetches = () => backend.requests.filter((r) => r.method === "GET").length;
+        const fetchesBeforeDrop = templateFetches();
+        harness.dropEventStreams();
+        const deadline = Date.now() + 15000;
+        while (templateFetches() === fetchesBeforeDrop) {
+          assert.ok(Date.now() < deadline, "reconnecting did not refetch the templates");
+          await page.waitForTimeout(100);
+        }
+        await page.waitForLoadState("networkidle");
+
+        assert.equal(await picker.inputValue(), "custom");
+        assert.equal(await row.getByRole("combobox", { name: "Fix CI" }).inputValue(), "big");
+        assert.equal(await row.getByRole("combobox", { name: "Review" }).inputValue(), "big");
+      } finally {
+        await page.close();
+      }
+    });
   });
 
   test("every API request the pages make is stubbed", () => {
