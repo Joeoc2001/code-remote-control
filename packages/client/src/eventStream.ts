@@ -100,18 +100,22 @@ export function openEventStream(
     const current = env.createSource(id);
     source = current;
 
+    const isCurrent = () => id === sourceId;
+
     for (const [type, listener] of Object.entries(listeners)) {
       current.addEventListener(type, (event) => {
+        if (!isCurrent()) return;
         lastAliveAt = env.now();
         listener(event.data);
       });
     }
     current.addEventListener("heartbeat", () => {
-      lastAliveAt = env.now();
+      if (isCurrent()) lastAliveAt = env.now();
     });
 
     current.onopen = () => {
-      env.log("event-stream-open", { source: id, reopened: everOpened, connectingMs: silentMs() });
+      env.log("event-stream-open", { source: id, current: isCurrent(), reopened: everOpened, connectingMs: silentMs() });
+      if (!isCurrent()) return;
       attempt = 0;
       consecutiveTimeouts = 0;
       lastAliveAt = env.now();
@@ -121,10 +125,11 @@ export function openEventStream(
     };
 
     current.onerror = () => {
-      env.log("event-stream-error", { source: id, current: id === sourceId, readyState: current.readyState, silentMs: silentMs() });
+      env.log("event-stream-error", { source: id, current: isCurrent(), readyState: current.readyState, silentMs: silentMs() });
+      if (!isCurrent()) return;
       status.onError();
-      if (id === sourceId) consecutiveTimeouts = 0;
-      if (id === sourceId && connectingSince === null) connectingSince = env.now();
+      consecutiveTimeouts = 0;
+      if (connectingSince === null) connectingSince = env.now();
       if (current.readyState === CLOSED) scheduleRetry("retry");
     };
   }
