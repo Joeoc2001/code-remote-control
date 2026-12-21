@@ -285,6 +285,30 @@ describe("event stream reconnects", () => {
     assert.deepEqual(stream.statuses, ["opened", "reopened"]);
   });
 
+  test("replaces an open stream with a fresh heartbeat when the network comes back on a visible page", () => {
+    const stream = setup();
+    stream.latest().open();
+    stream.latest().emit("heartbeat", "{}");
+    stream.window.dispatchEvent(new Event("offline"));
+    stream.window.dispatchEvent(new Event("online"));
+
+    assert.equal(stream.sources.length, 2);
+    assert.equal(stream.sources[0].closed, true);
+    stream.latest().open();
+    stream.window.dispatchEvent(new Event("online"));
+    assert.equal(stream.sources.length, 2, "a later online without offline keeps the new stream");
+  });
+
+  test("keeps a healthy open stream on online without a preceding offline", () => {
+    const stream = setup();
+    stream.latest().open();
+    stream.latest().emit("heartbeat", "{}");
+    stream.window.dispatchEvent(new Event("online"));
+
+    assert.equal(stream.sources.length, 1);
+    assert.equal(stream.sources[0].closed, false);
+  });
+
   test("keeps a healthy stream when the page becomes visible with a fresh heartbeat", () => {
     const stream = setup();
     stream.latest().open();
@@ -398,11 +422,11 @@ describe("event stream telemetry", () => {
       { type: "event-stream-offline", detail: { source: 1, readyState: 0, silentMs: 0 } },
       {
         type: "event-stream-revive-check",
-        detail: { trigger: "visibilitychange", source: 1, readyState: 0, silentMs: 0, hiddenForMs: 0, retryPending: false, reconnect: false },
+        detail: { trigger: "visibilitychange", source: 1, readyState: 0, silentMs: 0, hiddenForMs: 0, offlineSeen: true, retryPending: false, reconnect: false },
       },
       {
         type: "event-stream-revive-check",
-        detail: { trigger: "visibilitychange", source: 1, readyState: 0, silentMs: 0, hiddenForMs: 0, retryPending: false, reconnect: true },
+        detail: { trigger: "visibilitychange", source: 1, readyState: 0, silentMs: 0, hiddenForMs: 0, offlineSeen: true, retryPending: false, reconnect: true },
       },
     ]);
   });

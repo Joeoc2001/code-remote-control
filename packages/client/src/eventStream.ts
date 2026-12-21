@@ -49,6 +49,7 @@ export function openEventStream(
   let connectingSince: number | null = null;
   let lastLivenessAt = env.now();
   let hiddenSince: number | null = env.document.hidden ? env.now() : null;
+  let offlineSeen = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
   function clearRetry(): void {
@@ -77,6 +78,7 @@ export function openEventStream(
     }
     source?.close();
     clearRetry();
+    offlineSeen = false;
     lastAliveAt = env.now();
     connectingSince = env.now();
     lastLivenessAt = env.now();
@@ -132,13 +134,14 @@ export function openEventStream(
       hiddenSince = null;
       lastLivenessAt = env.now();
     }
-    const reconnect = !env.document.hidden && (source.readyState !== OPEN || isStale() || hiddenForMs > RESUME_RECONNECT_MS);
+    const reconnect = !env.document.hidden && (offlineSeen || source.readyState !== OPEN || isStale() || hiddenForMs > RESUME_RECONNECT_MS);
     env.log("event-stream-revive-check", {
       trigger,
       source: sourceId,
       readyState: source.readyState,
       silentMs: silentMs(),
       hiddenForMs,
+      offlineSeen,
       retryPending: retryTimer !== null,
       reconnect,
     });
@@ -162,6 +165,7 @@ export function openEventStream(
   }
 
   function onOffline(): void {
+    offlineSeen = true;
     env.log("event-stream-offline", { source: sourceId, readyState: source.readyState, silentMs: silentMs() });
   }
 
