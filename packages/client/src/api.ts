@@ -23,6 +23,7 @@ import type {
   UpdateTaskRequest,
 } from "./types";
 import { openEventStream } from "./eventStream";
+import { createTelemetry, type Telemetry } from "./telemetry";
 
 const BASE = "/api";
 
@@ -312,13 +313,40 @@ export interface EventHandlers {
   onConnectionError?: (connected: boolean) => void;
 }
 
+const TELEMETRY_REQUEST_TIMEOUT_MS = 10000;
+
+const TELEMETRY_SESSION_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+let telemetry: Telemetry | null = null;
+
+function getTelemetry(): Telemetry {
+  telemetry ??= createTelemetry({
+    sessionId: TELEMETRY_SESSION_ID,
+    userAgent: navigator.userAgent,
+    now: () => Date.now(),
+    context: () => ({ path: location.pathname, visibility: document.visibilityState, online: navigator.onLine }),
+    send: async (batch) => {
+      const res = await fetch(`${BASE}/client-telemetry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(batch),
+        keepalive: true,
+        signal: AbortSignal.timeout(TELEMETRY_REQUEST_TIMEOUT_MS),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    },
+  });
+  return telemetry;
+}
+
 export function subscribeToEvents(handlers: EventHandlers): () => void {
   return openEventStream(
     {
-      createSource: () => new EventSource(`${BASE}/events`),
+      createSource: (sourceId) => new EventSource(`${BASE}/events?${new URLSearchParams({ session: TELEMETRY_SESSION_ID, source: String(sourceId) })}`),
       window,
       document,
       now: () => Date.now(),
+      log: (type, detail) => getTelemetry().record(type, detail),
     },
     {
       "container-updated": (data) => handlers.onContainerUpdated?.(JSON.parse(data) as ManagedContainer),

@@ -61,6 +61,9 @@ Other useful read-only endpoints on the same server:
 - `GET /api/containers/:id/instance-status` — the agent's working/waiting state.
 - `GET /api/containers/:id/code-status` — git branch, commit, PR/MR, pipeline.
 - `GET /api/events` — SSE bus of server-side container events.
+- `GET /api/client-telemetry[?session=<id>]` — the browser's event-stream lifecycle
+  (connect/open/error/retry/resume decisions), as reported by each page load. The
+  `session` id also appears on `/api/events?session=...` requests.
 
 Note: the log endpoint only serves server-managed `crc-*` containers
 (`assertManagedContainer` rejects anything else), so the CRC server's *own*

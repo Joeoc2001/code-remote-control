@@ -44,6 +44,18 @@ describe("home page event stream reconnect", () => {
     harness.refuseEventStreams(false);
     await banner.waitFor({ state: "detached", timeout: 15000 });
     assert.ok(containerFetches.length > fetchesBeforeDrop, "reconnecting did not refetch the containers");
+
+    const telemetryDeadline = Date.now() + 15000;
+    const sawReopen = () =>
+      harness.telemetryEntries().some((entry) => entry.type === "event-stream-open" && entry.detail.reopened === true);
+    while (!sawReopen()) {
+      assert.ok(Date.now() < telemetryDeadline, "the client did not report the reconnect to the telemetry endpoint");
+      await page.waitForTimeout(200);
+    }
+    const types = new Set(harness.telemetryEntries().map((entry) => entry.type));
+    for (const type of ["event-stream-connect", "event-stream-error", "event-stream-retry-scheduled"]) {
+      assert.ok(types.has(type), `telemetry is missing ${type}`);
+    }
     await page.close();
   });
 });
