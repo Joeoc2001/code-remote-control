@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, mock, test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  CONNECT_TIMEOUT_MS,
   LIVENESS_CHECK_MS,
+  RESUME_RECONNECT_MS,
   RETRY_CAP_MS,
   STALE_STREAM_MS,
   openEventStream,
@@ -97,14 +99,133 @@ describe("event stream reconnects", () => {
     assert.deepEqual(stream.received, ['{"id":"t"}']);
   });
 
-  test("leaves a browser-managed reconnect alone while the source is still CONNECTING", () => {
+  test("gives a browser-managed reconnect the connect timeout, then replaces the source", () => {
     const stream = setup();
     stream.latest().open();
     stream.latest().fail(0);
-    mock.timers.tick(RETRY_CAP_MS * 2);
+    mock.timers.tick(CONNECT_TIMEOUT_MS);
 
     assert.equal(stream.sources.length, 1);
     assert.deepEqual(stream.statuses, ["opened", "error"]);
+
+    mock.timers.tick(LIVENESS_CHECK_MS);
+    assert.equal(stream.sources.length, 2);
+    assert.equal(stream.sources[0].closed, true);
+    stream.latest().open();
+    assert.deepEqual(stream.statuses, ["opened", "error", "reopened"]);
+  });
+
+  test("keeps a browser-managed reconnect that opens within the connect timeout", () => {
+    const stream = setup();
+    stream.latest().open();
+    stream.latest().fail(0);
+    mock.timers.tick(CONNECT_TIMEOUT_MS - LIVENESS_CHECK_MS);
+    stream.latest().open();
+    mock.timers.tick(CONNECT_TIMEOUT_MS * 3);
+
+    assert.equal(stream.sources.length, 1);
+    assert.deepEqual(stream.statuses, ["opened", "error", "reopened"]);
+  });
+
+  test("replaces a source whose request hangs without ever opening or erroring, every connect timeout", () => {
+    const stream = setup();
+    mock.timers.tick(CONNECT_TIMEOUT_MS);
+    assert.equal(stream.sources.length, 1);
+    mock.timers.tick(LIVENESS_CHECK_MS);
+    assert.equal(stream.sources.length, 2);
+
+    mock.timers.tick(CONNECT_TIMEOUT_MS);
+    assert.equal(stream.sources.length, 2);
+    mock.timers.tick(LIVENESS_CHECK_MS);
+    assert.equal(stream.sources.length, 3);
+
+    stream.latest().open();
+    mock.timers.tick(CONNECT_TIMEOUT_MS * 3);
+    assert.equal(stream.sources.length, 3);
+    assert.deepEqual(stream.statuses, ["opened"]);
+  });
+
+  test("recovers from WiFi going off on a visible page when the browser's own reconnect and the first revive both hang", () => {
+    const stream = setup();
+    stream.latest().open();
+    stream.latest().fail(0);
+    stream.window.dispatchEvent(new Event("offline"));
+    mock.timers.tick(5 * 60_000);
+    const whileOffline = stream.sources.length;
+    assert.ok(whileOffline > 1, "hung sources are replaced while offline");
+    assert.ok(stream.sources.slice(0, -1).every((source) => source.closed));
+
+    stream.window.dispatchEvent(new Event("online"));
+    assert.equal(stream.sources.length, whileOffline + 1, "coming online reconnects at once");
+    mock.timers.tick(CONNECT_TIMEOUT_MS + LIVENESS_CHECK_MS);
+    assert.equal(stream.sources.length, whileOffline + 2, "the hung revive is replaced");
+
+    stream.latest().open();
+    assert.equal(stream.statuses.at(-1), "reopened");
+  });
+
+  test("replaces an open stream with a fresh heartbeat when the page returns after a long hide", () => {
+    const stream = setup();
+    stream.latest().open();
+    stream.document.hidden = true;
+    stream.document.dispatchEvent(new Event("visibilitychange"));
+    mock.timers.setTime(Date.now() + RESUME_RECONNECT_MS + 1);
+    stream.latest().emit("heartbeat", "{}");
+    stream.document.hidden = false;
+    stream.document.dispatchEvent(new Event("visibilitychange"));
+
+    assert.equal(stream.sources.length, 2);
+    assert.equal(stream.sources[0].closed, true);
+    stream.latest().open();
+    assert.deepEqual(stream.statuses, ["opened", "reopened"]);
+  });
+
+  test("keeps an open stream when the page returns after a short hide", () => {
+    const stream = setup();
+    stream.latest().open();
+    stream.document.hidden = true;
+    stream.document.dispatchEvent(new Event("visibilitychange"));
+    mock.timers.setTime(Date.now() + 10_000);
+    stream.document.hidden = false;
+    stream.document.dispatchEvent(new Event("visibilitychange"));
+    mock.timers.tick(LIVENESS_CHECK_MS);
+
+    assert.equal(stream.sources.length, 1);
+  });
+
+  test("replaces an open stream restored from the back-forward cache after a long hide", () => {
+    const stream = setup();
+    stream.latest().open();
+    stream.window.dispatchEvent(new Event("pagehide"));
+    mock.timers.setTime(Date.now() + RESUME_RECONNECT_MS + 1);
+    stream.window.dispatchEvent(pageShow(true));
+
+    assert.equal(stream.sources.length, 2);
+  });
+
+  test("replaces the stream when its timers were suspended while the page stayed visible", () => {
+    const stream = setup();
+    stream.latest().open();
+    mock.timers.setTime(Date.now() + RESUME_RECONNECT_MS);
+    stream.latest().emit("heartbeat", "{}");
+    mock.timers.tick(LIVENESS_CHECK_MS);
+
+    assert.equal(stream.sources.length, 2);
+    assert.equal(stream.logs.find((log) => log.type === "event-stream-connect" && log.detail.source === 2)?.detail.reason, "suspended");
+  });
+
+  test("does not replace sources from the liveness check while the page is hidden", () => {
+    const stream = setup();
+    stream.latest().open();
+    stream.latest().fail(0);
+    stream.document.hidden = true;
+    stream.document.dispatchEvent(new Event("visibilitychange"));
+    mock.timers.tick(STALE_STREAM_MS * 4);
+
+    assert.equal(stream.sources.length, 1);
+    stream.document.hidden = false;
+    stream.document.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(stream.sources.length, 2);
   });
 
   test("recreates a source the browser gave up on, with doubling backoff, and reports the reconnect", () => {
@@ -277,11 +398,11 @@ describe("event stream telemetry", () => {
       { type: "event-stream-offline", detail: { source: 1, readyState: 0, silentMs: 0 } },
       {
         type: "event-stream-revive-check",
-        detail: { trigger: "visibilitychange", source: 1, readyState: 0, silentMs: 0, retryPending: false, reconnect: false },
+        detail: { trigger: "visibilitychange", source: 1, readyState: 0, silentMs: 0, hiddenForMs: 0, retryPending: false, reconnect: false },
       },
       {
         type: "event-stream-revive-check",
-        detail: { trigger: "visibilitychange", source: 1, readyState: 0, silentMs: 0, retryPending: false, reconnect: true },
+        detail: { trigger: "visibilitychange", source: 1, readyState: 0, silentMs: 0, hiddenForMs: 0, retryPending: false, reconnect: true },
       },
     ]);
   });
@@ -300,9 +421,10 @@ describe("event stream telemetry", () => {
         source: 1,
         readyState: 0,
         silentMs: 2 * LIVENESS_CHECK_MS,
+        connectingMs: LIVENESS_CHECK_MS,
         sinceLastCheckMs: LIVENESS_CHECK_MS,
         retryPending: false,
-        reconnect: false,
+        reconnect: null,
       },
     });
   });

@@ -1,5 +1,4 @@
 import { Router } from "express";
-import crypto from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,6 +19,7 @@ import { getForge } from "./forge/index.js";
 import { fetchRepos as fetchGitHubRepos } from "./forge/github.js";
 import { fetchRepos as fetchGitLabRepos, isGitLabConfigured } from "./forge/gitlab.js";
 import { createClientTelemetryRouter } from "./client-telemetry.js";
+import { EVENT_STREAM_HEARTBEAT_MS, createEventStreamRouter } from "./event-stream.js";
 import { createQuickPromptsRouter } from "./tasks/quick-prompt-routes.js";
 import { tasksRouter } from "./tasks/routes.js";
 import {
@@ -37,6 +37,14 @@ export const router = Router();
 
 router.use(tasksRouter);
 router.use(createClientTelemetryRouter({ now: () => Date.now(), log: (line) => console.log(line) }));
+router.use(
+  createEventStreamRouter({
+    addClient: addSSEClient,
+    removeClient: removeSSEClient,
+    log: (line) => console.log(line),
+    heartbeatMs: EVENT_STREAM_HEARTBEAT_MS,
+  }),
+);
 router.use(
   createQuickPromptsRouter({
     quickPrompts: quickPromptStore,
@@ -530,32 +538,3 @@ router.get("/api/repo-review-requests", async (req, res) => {
   }
 });
 
-router.get("/api/events", (req, res) => {
-  res.setHeader("Content-Type", "text/event-stream");
-  res.setHeader("Cache-Control", "no-cache");
-  res.setHeader("Connection", "keep-alive");
-  res.flushHeaders();
-
-  const clientId = crypto.randomUUID();
-  const openedAt = Date.now();
-  const stream = {
-    clientId,
-    session: typeof req.query.session === "string" ? req.query.session : null,
-    source: typeof req.query.source === "string" ? req.query.source : null,
-  };
-  console.log(`[event-stream] open ${JSON.stringify({ ...stream, remote: req.socket.remoteAddress ?? null, userAgent: req.get("user-agent") ?? null })}`);
-  addSSEClient({ id: clientId, res });
-
-  let heartbeats = 0;
-  let backedUpHeartbeats = 0;
-  const heartbeat = setInterval(() => {
-    heartbeats += 1;
-    if (!res.write("event: heartbeat\ndata: {}\n\n")) backedUpHeartbeats += 1;
-  }, 30000);
-
-  req.on("close", () => {
-    clearInterval(heartbeat);
-    removeSSEClient(clientId);
-    console.log(`[event-stream] close ${JSON.stringify({ ...stream, durationMs: Date.now() - openedAt, heartbeats, backedUpHeartbeats })}`);
-  });
-});
