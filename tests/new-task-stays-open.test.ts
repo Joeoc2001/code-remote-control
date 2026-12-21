@@ -105,6 +105,7 @@ describe("New Task modal stays open after creating", () => {
     try {
       await page.getByRole("button", { name: /example\/repo/ }).click();
       await page.getByRole("button", { name: "From pasted text" }).click();
+      await page.getByRole("combobox", { name: "Configuration" }).selectOption({ label: "Custom (one-off)…" });
       await page.getByRole("button", { name: "▸ Customise per step" }).click();
       await page.getByRole("combobox", { name: "Create issue" }).waitFor();
       assert.equal(await page.getByRole("button", { name: "Cancel", exact: true }).count(), 1);

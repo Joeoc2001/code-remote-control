@@ -13,6 +13,8 @@ export type {
   ResolvedConfigFile,
   ConfigSummary,
   ConfigSummaryFile,
+  ConfigTemplate,
+  SaveConfigTemplateRequest,
   ContainerHealth,
   ManagedContainer,
   CreateContainerRequest,

@@ -1,4 +1,4 @@
-import { after, before, describe, it } from "node:test";
+import { after, before, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import type { Server } from "node:http";
@@ -7,14 +7,32 @@ import { join } from "node:path";
 import express from "express";
 import { stubFetch, writeTestConfig, type Route } from "../testing/forge-fetch.js";
 import { makeLinkedTask } from "../testing/fixtures.js";
+import type { Task, TaskStep } from "../types.js";
 
 process.env.GITHUB_TOKEN = "gh-agent";
 process.env.GITHUB_MERGE_TOKEN = "gh-merge";
 process.env.CRC_STATE_DIR = mkdtempSync(join(tmpdir(), "crc-task-routes-"));
-process.env.CRC_CONFIG_PATH = writeTestConfig({});
+process.env.CRC_CONFIG_PATH = writeTestConfig({
+  configurations: [
+    { name: "default", agent: "claude", oauth: { accessToken: "token" } },
+    { name: "big", agent: "claude", oauth: { accessToken: "token" } },
+  ],
+});
 
 const { tasksRouter } = await import("./routes.js");
-const { taskStore } = await import("./runtime.js");
+const { configTemplateStore, taskStore } = await import("./runtime.js");
+
+function allSteps(configName: string, overrides: Partial<Record<TaskStep, string>> = {}): Record<TaskStep, string> {
+  return {
+    create_issue: configName,
+    implement: configName,
+    fix_ci: configName,
+    rebase: configName,
+    review: configName,
+    address_comments: configName,
+    ...overrides,
+  };
+}
 
 const realFetch = globalThis.fetch;
 
@@ -134,5 +152,136 @@ describe("PATCH /api/tasks/:id approval", () => {
     const res = await patch("empty", {});
     assert.equal(res.status, 400);
     assert.deepEqual(await res.json(), { error: "Provide phase, configByStep, approval or releaseCandidate" });
+  });
+});
+
+describe("choosing a task's configuration on creation", () => {
+  let server: Server;
+  let origin: string;
+
+  before(async () => {
+    const app = express();
+    app.use(express.json());
+    app.use(tasksRouter);
+    await new Promise<void>((resolve) => {
+      server = app.listen(0, "127.0.0.1", () => resolve());
+    });
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("server has no port");
+    origin = `http://127.0.0.1:${address.port}`;
+  });
+
+  beforeEach(() => {
+    for (const task of taskStore.list()) taskStore.remove(task.id);
+    for (const template of configTemplateStore.list()) configTemplateStore.remove(template.id);
+  });
+
+  after(async () => {
+    globalThis.fetch = realFetch;
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  });
+
+  function post(path: string, body: Record<string, unknown>): Promise<Response> {
+    return realFetch(`${origin}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ repoFullName: "acme/widgets", repoSource: "github", ...body }),
+    });
+  }
+
+  function fromText(body: Record<string, unknown>): Promise<Response> {
+    return post("/api/tasks/from-text", { text: "Do the thing", ...body });
+  }
+
+  function stubIssues(): void {
+    stubFetch([
+      (request) =>
+        request.url.startsWith("https://api.github.com/repos/acme/widgets/issues?state=open")
+          ? { json: [{ number: 7, title: "Issue 7", html_url: "https://github.com/acme/widgets/issues/7", body: null }] }
+          : null,
+    ]);
+  }
+
+  it("gives a task created from text the template's mapping", async () => {
+    const template = configTemplateStore.add("Split", allSteps("default", { review: "big" }));
+
+    const res = await fromText({ templateId: template.id });
+
+    assert.equal(res.status, 201);
+    const task = (await res.json()) as Task;
+    assert.deepEqual(task.configByStep, allSteps("default", { review: "big" }));
+    assert.deepEqual(taskStore.get(task.id)?.configByStep, allSteps("default", { review: "big" }));
+  });
+
+  it("gives tasks created from work items the template's mapping", async () => {
+    stubIssues();
+    const template = configTemplateStore.add("Split", allSteps("big", { implement: "default" }));
+
+    const res = await post("/api/tasks", { workItemIds: ["7"], templateId: template.id });
+
+    assert.equal(res.status, 201);
+    const { tasks } = (await res.json()) as { tasks: Task[] };
+    assert.deepEqual(
+      tasks.map((task) => task.configByStep),
+      [allSteps("big", { implement: "default" })],
+    );
+  });
+
+  it("resolves a built-in template to the same mapping as its configuration name", async () => {
+    const fromBuiltIn = (await (await fromText({ templateId: "builtin:big" })).json()) as Task;
+    const fromName = (await (await fromText({ configName: "big" })).json()) as Task;
+    assert.deepEqual(fromBuiltIn.configByStep, allSteps("big"));
+    assert.deepEqual(fromBuiltIn.configByStep, fromName.configByStep);
+  });
+
+  it("keeps the task's snapshot when its template is later edited or deleted", async () => {
+    const template = configTemplateStore.add("Split", allSteps("default", { review: "big" }));
+    const task = (await (await fromText({ templateId: template.id })).json()) as Task;
+
+    configTemplateStore.update(template.id, { configByStep: allSteps("big") });
+    assert.deepEqual(taskStore.get(task.id)?.configByStep, allSteps("default", { review: "big" }));
+    configTemplateStore.remove(template.id);
+    assert.deepEqual(taskStore.get(task.id)?.configByStep, allSteps("default", { review: "big" }));
+  });
+
+  it("rejects both or neither of templateId and configName, overrides with a template, and unknown templates", async () => {
+    const template = configTemplateStore.add("Split", allSteps("default"));
+    const cases: Array<{ body: Record<string, unknown>; error: string }> = [
+      { body: {}, error: "Provide exactly one of templateId or configName" },
+      { body: { templateId: template.id, configName: "default" }, error: "Provide exactly one of templateId or configName" },
+      {
+        body: { templateId: template.id, configByStep: { review: "big" } },
+        error: "configByStep cannot be combined with templateId",
+      },
+      { body: { templateId: "nope" }, error: "Configuration template 'nope' not found" },
+      { body: { templateId: "builtin:retired" }, error: "Configuration template 'builtin:retired' not found" },
+    ];
+    for (const { body, error } of cases) {
+      const res = await fromText(body);
+      assert.equal(res.status, 400, JSON.stringify(body));
+      assert.deepEqual(await res.json(), { error });
+    }
+    const workItems = await post("/api/tasks", { workItemIds: ["7"] });
+    assert.equal(workItems.status, 400);
+    assert.deepEqual(await workItems.json(), { error: "Provide exactly one of templateId or configName" });
+    assert.deepEqual(taskStore.list(), []);
+  });
+
+  it("rejects a template that references a configuration missing from the config file", async () => {
+    const stale = configTemplateStore.add("Stale", allSteps("default"));
+    configTemplateStore.update(stale.id, { configByStep: allSteps("default", { rebase: "retired" }) });
+
+    const res = await fromText({ templateId: stale.id });
+
+    assert.equal(res.status, 400);
+    assert.deepEqual(await res.json(), { error: "Configuration 'retired' for step 'rebase' not found" });
+    assert.deepEqual(taskStore.list(), []);
+  });
+
+  it("still creates tasks from a configuration name with per-step overrides", async () => {
+    const res = await fromText({ configName: "default", configByStep: { fix_ci: "big" } });
+    assert.equal(res.status, 201);
+    assert.deepEqual(((await res.json()) as Task).configByStep, allSteps("default", { fix_ci: "big" }));
   });
 });

@@ -513,7 +513,8 @@ export interface CreateTasksRequest {
   repoFullName: string;
   repoSource: RepoSource;
   workItemIds: string[];
-  configName: string;
+  templateId?: string;
+  configName?: string;
   configByStep?: Partial<Record<TaskStep, string>>;
 }
 
@@ -521,7 +522,8 @@ export interface CreateTaskFromTextRequest {
   repoFullName: string;
   repoSource: RepoSource;
   text: string;
-  configName: string;
+  templateId?: string;
+  configName?: string;
   configByStep?: Partial<Record<TaskStep, string>>;
 }
 
@@ -530,8 +532,21 @@ export interface CreateTaskFromReviewRequestRequest {
   repoSource: RepoSource;
   reviewRequestId: string;
   workItemId: string;
-  configName: string;
+  templateId?: string;
+  configName?: string;
   configByStep?: Partial<Record<TaskStep, string>>;
+}
+
+export interface ConfigTemplate {
+  id: string;
+  name: string;
+  configByStep: Record<TaskStep, string>;
+  builtIn: boolean;
+}
+
+export interface SaveConfigTemplateRequest {
+  name: string;
+  configByStep: Record<TaskStep, string>;
 }
 
 export interface AttachableReviewRequest {
@@ -555,12 +570,14 @@ export interface QuickPrompt {
 
 export interface UpdateQuickPromptRequest {
   perpetual?: boolean;
+  templateId?: string;
   configName?: string;
   configByStep?: Partial<Record<TaskStep, string>>;
 }
 
 export interface LaunchQuickPromptRequest {
-  configName: string;
+  templateId?: string;
+  configName?: string;
   configByStep?: Partial<Record<TaskStep, string>>;
 }
 

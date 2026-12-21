@@ -138,6 +138,7 @@ describe("New Task modal attaching to an open PR/MR", () => {
       assert.equal(await issuePicker.inputValue(), "8");
       await issuePicker.selectOption("9");
 
+      await page.getByRole("combobox", { name: "Configuration" }).selectOption({ label: "Custom (one-off)…" });
       await page.getByRole("button", { name: "▸ Customise per step" }).click();
       await page.getByRole("combobox", { name: "Implement" }).waitFor();
       assert.equal(await page.getByRole("combobox", { name: "Create issue" }).count(), 0);
