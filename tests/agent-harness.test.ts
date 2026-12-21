@@ -116,7 +116,7 @@ describe("antigravity harness setup", () => {
   });
 
   it("authenticates with the Gemini API key through the environment, not a file", () => {
-    assert.deepEqual(setup.env, { GEMINI_API_KEY: "gemini-key" });
+    assert.deepEqual(setup.env, { CRC_ANTIGRAVITY_AUTH: "api_key", GEMINI_API_KEY: "gemini-key" });
     for (const file of setup.files) {
       assert.ok(!file.content.toString("utf-8").includes("gemini-key"), `${file.path} contains the API key`);
     }
@@ -186,8 +186,30 @@ describe("antigravity harness setup signed in with a Google account", () => {
     assert.deepEqual(fileJson(setup, "root/.gemini/config/hooks.json"), buildAntigravityHooks());
   });
 
-  it("passes no Gemini API key, so the start script checks the sign-in instead", () => {
-    assert.deepEqual(setup.env, {});
+  it("passes no Gemini API key and tells the start script to check the sign-in instead", () => {
+    assert.deepEqual(setup.env, { CRC_ANTIGRAVITY_AUTH: "oauth" });
+  });
+
+  it("marks only the consumer onboarding complete for a personal-account sign-in", () => {
+    assert.deepEqual(fileJson(setup, "root/.gemini/antigravity-cli/cache/onboarding.json"), {
+      consumerOnboardingComplete: true,
+      enterpriseOnboardingComplete: false,
+      onboardingComplete: true,
+    });
+  });
+
+  it("marks the enterprise onboarding complete too for a Google Cloud project sign-in", () => {
+    const gcpSetup = buildHarnessSetup({
+      ...ANTIGRAVITY_SUBSCRIPTION_CONFIG,
+      gemini: { oauth: { ...GEMINI_OAUTH, auth_method: "gcp", project_id: "acme-project" } },
+    });
+
+    assert.deepEqual(fileJson(gcpSetup, "root/.gemini/antigravity-cli/cache/onboarding.json"), {
+      consumerOnboardingComplete: true,
+      enterpriseOnboardingComplete: true,
+      onboardingComplete: true,
+    });
+    assert.deepEqual(gcpSetup.env, { CRC_ANTIGRAVITY_AUTH: "oauth" });
   });
 
   it("leaves the provider unset so the CLI bills the signed-in account, even when the antigravity block names one", () => {
@@ -330,6 +352,8 @@ describe("container environment and labels per agent", () => {
     assert.ok(!claudeEnv.some((entry) => entry.startsWith("GEMINI_API_KEY=")));
     assert.ok(antigravityEnv.includes("CRC_AGENT=antigravity"));
     assert.ok(antigravityEnv.includes("GEMINI_API_KEY=gemini-key"));
+    assert.ok(antigravityEnv.includes("CRC_ANTIGRAVITY_AUTH=api_key"));
+    assert.ok(!claudeEnv.some((entry) => entry.startsWith("CRC_ANTIGRAVITY_AUTH=")));
     assert.ok(antigravityEnv.includes("FOO=bar"));
   });
 
@@ -342,6 +366,17 @@ describe("container environment and labels per agent", () => {
     });
 
     assert.deepEqual(env.filter((entry) => entry.startsWith("GEMINI_API_KEY=")), ["GEMINI_API_KEY=from-env-block"]);
+  });
+
+  it("keeps a Google sign-in container on the sign-in check when its env block carries a Gemini API key", () => {
+    const env = buildContainerEnv({
+      ...base,
+      agent: "antigravity",
+      harnessEnv: buildHarnessSetup(ANTIGRAVITY_SUBSCRIPTION_CONFIG).env,
+      configEnv: { GEMINI_API_KEY: "stray-key" },
+    });
+
+    assert.ok(env.includes("CRC_ANTIGRAVITY_AUTH=oauth"));
   });
 
   it("reads the agent from the container label, treating unlabelled containers as claude", () => {

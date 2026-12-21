@@ -13,6 +13,8 @@ const SETTINGS_RELATIVE_PATH = "root/.gemini/antigravity-cli/settings.json";
 const ONBOARDING_RELATIVE_PATH = "root/.gemini/antigravity-cli/cache/onboarding.json";
 const OAUTH_TOKEN_RELATIVE_PATH = "root/.gemini/antigravity-cli/antigravity-oauth-token";
 const HOOKS_RELATIVE_PATH = "root/.gemini/config/hooks.json";
+const AUTH_MODE_ENV = "CRC_ANTIGRAVITY_AUTH";
+const GCP_AUTH_METHOD = "gcp";
 const HOOK_GROUP = "crc";
 const FORCED_ALLOWED_ACTIONS = ["command(*)", "write_file(*)", "read_file(*)", "read_url(*)", "mcp(*)"];
 const QUESTION_TOOLS_MATCHER = "ask_question|ask_permission";
@@ -68,24 +70,28 @@ export function buildAntigravitySettings(
   };
 }
 
-function buildAntigravityOnboarding(): Record<string, unknown> {
+function buildAntigravityOnboarding(enterprise: boolean): Record<string, unknown> {
   return {
     consumerOnboardingComplete: true,
-    enterpriseOnboardingComplete: false,
+    enterpriseOnboardingComplete: enterprise,
     onboardingComplete: true,
   };
 }
 
 export function buildAntigravitySetup(config: ResolvedAntigravityConfig): HarnessSetup {
-  const authMode: AntigravityAuthMode = "oauth" in config.gemini ? "oauth" : "api_key";
+  const oauth = "oauth" in config.gemini ? config.gemini.oauth : undefined;
+  const authMode: AntigravityAuthMode = oauth ? "oauth" : "api_key";
 
   return {
     files: [
       jsonFile(SETTINGS_RELATIVE_PATH, buildAntigravitySettings(config.antigravity, authMode), 0o600),
-      jsonFile(ONBOARDING_RELATIVE_PATH, buildAntigravityOnboarding(), 0o600),
+      jsonFile(ONBOARDING_RELATIVE_PATH, buildAntigravityOnboarding(oauth?.auth_method === GCP_AUTH_METHOD), 0o600),
       jsonFile(HOOKS_RELATIVE_PATH, buildAntigravityHooks(), 0o444),
-      ...("oauth" in config.gemini ? [jsonFile(OAUTH_TOKEN_RELATIVE_PATH, config.gemini.oauth, 0o600)] : []),
+      ...(oauth ? [jsonFile(OAUTH_TOKEN_RELATIVE_PATH, oauth, 0o600)] : []),
     ],
-    env: "oauth" in config.gemini ? {} : { GEMINI_API_KEY: config.gemini.api_key },
+    env: {
+      [AUTH_MODE_ENV]: authMode,
+      ...("api_key" in config.gemini ? { GEMINI_API_KEY: config.gemini.api_key } : {}),
+    },
   };
 }
