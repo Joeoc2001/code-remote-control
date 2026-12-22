@@ -241,10 +241,12 @@ outstanding task as `{ id, kind, label }`, where `kind` is `shell`, `monitor`,
 `agent` or `remote` and `label` is the description the agent gave when launching it.
 
 A `Monitor` notifies once per line its source prints, so only a notification
-that carries a status (its source ended) clears it; it also ends when the agent
-stops it with `TaskStop`, or when the deadline it was started with (launch time
-plus its timeout) passes. Monitors expire on their own, so they are not
-challenged like background shells below; the badge counts them as shells.
+that carries a status (its source ended) clears it, as does the agent stopping
+it with `TaskStop`. Only a non-persistent monitor has a deadline (launch time plus
+its timeout), after which it is dropped; a persistent one stays pending until its
+source ends or it is stopped with `TaskStop`. Monitors are not challenged at stop
+time like background shells below, because each event starts a new turn and the
+challenge would fire after every one; the badge counts them as shells.
 
 Background shells are different from agents: a shell that never exits (a "wait
 until X" loop, a watcher, a dev server) never notifies, so it would hold the
