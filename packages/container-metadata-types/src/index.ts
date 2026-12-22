@@ -21,7 +21,7 @@ export type InstanceState =
   | "awaiting-background"
   | "finished";
 
-export type PendingTaskKind = "shell" | "agent" | "remote";
+export type PendingTaskKind = "shell" | "monitor" | "agent" | "remote";
 
 export interface PendingTask {
   id: string;

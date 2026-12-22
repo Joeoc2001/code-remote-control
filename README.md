@@ -230,15 +230,21 @@ stop); and a SessionEnd hook marks it finished when the session goes away withou
 a Stop event.
 
 Claude Code fires Stop at the end of every turn, including the turn in which the
-agent launches background work (background subagents, `run_in_background` Bash)
-and ends its response to wait for the results. So before allowing a stop, the
+agent launches background work (background subagents, `run_in_background` Bash,
+`Monitor`) and ends its response to wait for the results. So before allowing a stop, the
 git-hygiene hook scans the session transcript it is handed for background tasks
 that have been launched but have not notified yet, and records
 `awaiting-background` instead of `finished` when any are still outstanding — the
 stop itself is still allowed, so the notification wakes the agent as usual, and
 the next Stop after the work lands records `finished`. The status file lists each
-outstanding task as `{ id, kind, label }`, where `kind` is `shell`, `agent` or
-`remote` and `label` is the description the agent gave when launching it.
+outstanding task as `{ id, kind, label }`, where `kind` is `shell`, `monitor`,
+`agent` or `remote` and `label` is the description the agent gave when launching it.
+
+A `Monitor` notifies once per line its source prints, so only a notification
+that carries a status (its source ended) clears it; it also ends when the agent
+stops it with `TaskStop`, or when the deadline it was started with (launch time
+plus its timeout) passes. Monitors expire on their own, so they are not
+challenged like background shells below; the badge counts them as shells.
 
 Background shells are different from agents: a shell that never exits (a "wait
 until X" loop, a watcher, a dev server) never notifies, so it would hold the

@@ -11,7 +11,7 @@ function isInstanceState(value: unknown): value is InstanceState {
   return typeof value === "string" && (INSTANCE_STATES as readonly string[]).includes(value);
 }
 
-const PENDING_TASK_KINDS: readonly PendingTaskKind[] = ["shell", "agent", "remote"];
+const PENDING_TASK_KINDS: readonly PendingTaskKind[] = ["shell", "monitor", "agent", "remote"];
 
 function isPendingTask(value: unknown): value is PendingTask {
   if (typeof value !== "object" || value === null) return false;

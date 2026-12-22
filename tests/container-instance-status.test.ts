@@ -46,12 +46,12 @@ describe("container metadata server: instance status", () => {
 
   test("round-trips the pending tasks the hook records", async () => {
     writeInstanceStatus("awaiting-background", {
-      pendingTasks: [{ id: "bq17zaptz", kind: "shell", label: "Wait for CI" }, { id: "agent-a1b", kind: "agent", label: "Review the diff" }, { id: "remote-7", kind: "remote", label: "Remote work" }],
+      pendingTasks: [{ id: "bq17zaptz", kind: "shell", label: "Wait for CI" }, { id: "bmd7gpnov", kind: "monitor", label: "Watch the build log" }, { id: "agent-a1b", kind: "agent", label: "Review the diff" }, { id: "remote-7", kind: "remote", label: "Remote work" }],
     });
 
     const status = await readInstanceStatus();
     assert.equal(status.state, "awaiting-background");
-    assert.deepEqual(status.pendingTasks, [{ id: "bq17zaptz", kind: "shell", label: "Wait for CI" }, { id: "agent-a1b", kind: "agent", label: "Review the diff" }, { id: "remote-7", kind: "remote", label: "Remote work" }]);
+    assert.deepEqual(status.pendingTasks, [{ id: "bq17zaptz", kind: "shell", label: "Wait for CI" }, { id: "bmd7gpnov", kind: "monitor", label: "Watch the build log" }, { id: "agent-a1b", kind: "agent", label: "Review the diff" }, { id: "remote-7", kind: "remote", label: "Remote work" }]);
   });
 
   test("omits pending tasks when the hook recorded none", async () => {
