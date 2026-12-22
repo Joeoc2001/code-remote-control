@@ -2,6 +2,7 @@ import type {
   AttachableReviewRequest,
   ManagedContainer,
   ConfigSummary,
+  ConfigTemplate,
   CreateQuickPromptRequest,
   CreateTaskFromReviewRequestRequest,
   CreateTaskFromTextRequest,
@@ -18,6 +19,7 @@ import type {
   LaunchQuickPromptRequest,
   QuickPrompt,
   ReleaseNowRequest,
+  SaveConfigTemplateRequest,
   Task,
   UpdateQuickPromptRequest,
   UpdateTaskRequest,
@@ -168,7 +170,7 @@ export async function createTasks(request: CreateTasksRequest): Promise<CreateTa
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(request),
   });
-  if (!res.ok && res.status !== 207 && res.status !== 409) throw new Error("Failed to create tasks");
+  if (!res.ok && res.status !== 207 && res.status !== 409) throw new Error(await errorMessage(res, "Failed to create tasks"));
   return res.json();
 }
 
@@ -178,7 +180,7 @@ export async function createTaskFromText(request: CreateTaskFromTextRequest): Pr
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(request),
   });
-  if (!res.ok) throw new Error("Failed to create task from text");
+  if (!res.ok) throw new Error(await errorMessage(res, "Failed to create task from text"));
   return res.json();
 }
 
@@ -235,6 +237,37 @@ async function errorMessage(res: Response, fallback: string): Promise<string> {
   } catch {
     return fallback;
   }
+}
+
+export async function fetchConfigTemplates(): Promise<ConfigTemplate[]> {
+  const res = await fetch(`${BASE}/config-templates`);
+  if (!res.ok) throw new Error(await errorMessage(res, "Failed to fetch configuration templates"));
+  return res.json();
+}
+
+export async function createConfigTemplate(request: SaveConfigTemplateRequest): Promise<ConfigTemplate> {
+  const res = await fetch(`${BASE}/config-templates`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+  if (!res.ok) throw new Error(await errorMessage(res, "Failed to create configuration template"));
+  return res.json();
+}
+
+export async function updateConfigTemplate(id: string, request: SaveConfigTemplateRequest): Promise<ConfigTemplate> {
+  const res = await fetch(`${BASE}/config-templates/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+  if (!res.ok) throw new Error(await errorMessage(res, "Failed to update configuration template"));
+  return res.json();
+}
+
+export async function deleteConfigTemplate(id: string): Promise<void> {
+  const res = await fetch(`${BASE}/config-templates/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!res.ok) throw new Error(await errorMessage(res, "Failed to delete configuration template"));
 }
 
 export async function updateQuickPrompt(id: string, patch: UpdateQuickPromptRequest): Promise<QuickPrompt> {

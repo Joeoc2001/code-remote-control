@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, type Browser } from "playwright";
-import type { Task } from "@crc/shared";
+import { TASK_STEPS, type ConfigSummary, type ConfigTemplate, type Task, type TaskStep } from "@crc/shared";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -46,12 +46,22 @@ const stubTask: Task = {
   updatedAt: "2026-01-01T00:00:00.000Z",
 };
 
+export function builtInTemplatesFor(configs: Array<Pick<ConfigSummary, "name">>): ConfigTemplate[] {
+  return configs.map(({ name }) => ({
+    id: `builtin:${name}`,
+    name,
+    configByStep: Object.fromEntries(TASK_STEPS.map((step) => [step, name])) as Record<TaskStep, string>,
+    builtIn: true,
+  }));
+}
+
 const apiStubs: Record<string, unknown> = {
   "/api/containers": [],
   "/api/tasks": [],
   "/api/quick-prompts": [],
   "/api/tasks/task-1": stubTask,
   "/api/configs": { configurations: [{ name: "default", agent: "claude" }] },
+  "/api/config-templates": builtInTemplatesFor([{ name: "default" }]),
   "/api/build-info": { buildId: "0000000" },
   "/api/root-domain": { rootDomain: "example.test" },
   "/api/github/repos": { repos: [] },
@@ -158,7 +168,12 @@ export async function startClientApp(extraStubs: Record<string, unknown> = {}): 
   const distDir = buildClient();
   const unstubbedRequests: string[] = [];
   const eventStreams = new Set<ServerResponse>();
-  const stubs = { ...apiStubs, ...extraStubs };
+  const extraConfigs = extraStubs["/api/configs"] as { configurations: ConfigSummary[] } | undefined;
+  const stubs = {
+    ...apiStubs,
+    ...(extraConfigs ? { "/api/config-templates": builtInTemplatesFor(extraConfigs.configurations) } : {}),
+    ...extraStubs,
+  };
   const eventStreamState = { requests: 0, refuse: false };
   const telemetry: { sessionId: string; type: string; detail: Record<string, unknown> }[] = [];
   const { server, origin } = await startStubServer(distDir, unstubbedRequests, eventStreams, stubs, eventStreamState, telemetry);

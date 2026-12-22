@@ -20,7 +20,7 @@ process.env.CRC_CONFIG_PATH = writeTestConfig({
 });
 
 const { tasksRouter } = await import("./routes.js");
-const { taskStore } = await import("./runtime.js");
+const { configTemplateStore, taskStore } = await import("./runtime.js");
 
 const realFetch = globalThis.fetch;
 
@@ -311,11 +311,42 @@ describe("attaching tasks to open PRs/MRs", () => {
       assert.deepEqual(requests, []);
     });
 
+    it("creates the task with a user template's mapping", async () => {
+      stubForge([pullRequest(12, { body: "Closes #7" })]);
+      const template = configTemplateStore.add("Attach", {
+        create_issue: "default",
+        implement: "default",
+        fix_ci: "big",
+        rebase: "default",
+        review: "big",
+        address_comments: "big",
+      });
+
+      const res = await create({ configName: undefined, templateId: template.id });
+
+      assert.equal(res.status, 201);
+      assert.deepEqual(((await res.json()) as Task).configByStep, template.configByStep);
+    });
+
+    it("rejects both or neither of templateId and configName, and an unknown template, without calling the forge", async () => {
+      const requests = stubForge([]);
+      for (const body of [
+        { templateId: "builtin:default" },
+        { configName: undefined },
+        { configName: undefined, templateId: "missing" },
+      ]) {
+        const res = await create(body);
+        assert.equal(res.status, 400, JSON.stringify(body));
+      }
+      assert.deepEqual(requests, []);
+      assert.deepEqual(taskStore.list(), []);
+    });
+
     it("rejects a request missing the PR or work item id", async () => {
       const res = await create({ reviewRequestId: undefined });
       assert.equal(res.status, 400);
       assert.deepEqual(await res.json(), {
-        error: "repoFullName, configName, reviewRequestId, and workItemId are required",
+        error: "repoFullName, reviewRequestId, and workItemId are required",
       });
     });
   });

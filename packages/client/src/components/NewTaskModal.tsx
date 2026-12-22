@@ -1,8 +1,9 @@
 import { memo, useState, useEffect, useCallback } from "react";
-import type { AttachableReviewRequest, ConfigSummary, QuickPrompt, RepoWorkItem, Task, TaskStep } from "../types";
+import type { AttachableReviewRequest, ConfigSummary, ConfigTemplate, QuickPrompt, RepoWorkItem, Task } from "../types";
 import { TASK_STEPS } from "../types";
 import {
   fetchConfigs,
+  fetchConfigTemplates,
   fetchGitHubRepos,
   fetchGitLabRepos,
   fetchRepoWorkItems,
@@ -17,7 +18,13 @@ import {
 } from "../api";
 import RepoPicker, { type RepoEntry } from "./RepoPicker";
 import ProseTextArea from "./ProseTextArea";
-import ConfigStepPicker, { pickConfigOverrides } from "./ConfigStepPicker";
+import ConfigTemplatePicker, {
+  EMPTY_CONFIG_PICKER,
+  configChoice,
+  defaultConfigPicker,
+  type ConfigChoice,
+  type ConfigPickerState,
+} from "./ConfigTemplatePicker";
 
 interface NewTaskModalProps {
   onClose: () => void;
@@ -48,9 +55,10 @@ const TASK_MODES: Array<{ mode: TaskMode; label: string }> = [
 
 function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
   const [configs, setConfigs] = useState<ConfigSummary[]>([]);
+  const [templates, setTemplates] = useState<ConfigTemplate[]>([]);
+  const [configPicker, setConfigPicker] = useState<ConfigPickerState>(EMPTY_CONFIG_PICKER);
   const [repos, setRepos] = useState<RepoEntry[]>([]);
   const [gitlabConfigured, setGitlabConfigured] = useState(false);
-  const [selectedConfig, setSelectedConfig] = useState("");
   const [selectedRepo, setSelectedRepo] = useState<RepoEntry | null>(null);
   const [workItems, setWorkItems] = useState<WorkItemChoice[] | null>(null);
   const [mode, setMode] = useState<TaskMode>("work_items");
@@ -59,8 +67,6 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
   const [quickPrompts, setQuickPrompts] = useState<QuickPrompt[] | null>(null);
   const [selectedQuickPromptId, setSelectedQuickPromptId] = useState<string | null>(null);
   const [newQuickPromptText, setNewQuickPromptText] = useState("");
-  const [customisePerStep, setCustomisePerStep] = useState(false);
-  const [configByStep, setConfigByStep] = useState<Partial<Record<TaskStep, string>>>({});
   const [attachable, setAttachable] = useState<AttachableReviewRequest[] | null>(null);
   const [selectedReviewRequestId, setSelectedReviewRequestId] = useState<string | null>(null);
   const [selectedAttachWorkItemId, setSelectedAttachWorkItemId] = useState<string | null>(null);
@@ -69,7 +75,7 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
     attachable?.find((entry) => entry.reviewRequest.id === selectedReviewRequestId) ?? null;
   const selectedQuickPrompt = quickPrompts?.find((prompt) => prompt.id === selectedQuickPromptId) ?? null;
   const stepsForMode = usesTextPipeline ? TASK_STEPS : TASK_STEPS.filter((step) => step !== "create_issue");
-  const configByStepForMode = () => (customisePerStep ? pickConfigOverrides(stepsForMode, configByStep) : undefined);
+  const selectedConfig = configChoice(configPicker, stepsForMode);
   const [loading, setLoading] = useState(true);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -89,15 +95,16 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
   };
 
   useEffect(() => {
-    Promise.all([fetchConfigs(), fetchGitHubRepos(), fetchGitLabRepos()])
-      .then(([configData, githubRepos, gitlabData]) => {
+    Promise.all([fetchConfigs(), fetchConfigTemplates(), fetchGitHubRepos(), fetchGitLabRepos()])
+      .then(([configData, templateData, githubRepos, gitlabData]) => {
         setConfigs(configData);
+        setTemplates(templateData);
+        setConfigPicker(defaultConfigPicker(templateData, configData));
         setGitlabConfigured(gitlabData.configured);
         setRepos([
           ...githubRepos.map((r) => ({ fullName: r.fullName, description: r.description, source: "github" as const })),
           ...gitlabData.repos.map((r) => ({ fullName: r.fullName, description: r.description, source: "gitlab" as const })),
         ]);
-        if (configData.length > 0) setSelectedConfig(configData[0].name);
       })
       .catch((err) => {
         setError("Failed to load data: " + String(err));
@@ -220,8 +227,7 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
         repoFullName: selectedRepo.fullName,
         repoSource: selectedRepo.source,
         workItemIds,
-        configName: selectedConfig,
-        configByStep: configByStepForMode(),
+        ...selectedConfig,
       });
 
       if (result.tasks.length > 0) {
@@ -246,12 +252,12 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
     }
   };
 
-  const submitTask = async (create: () => Promise<Task>, message: string): Promise<boolean> => {
+  const submitTask = async (create: (config: ConfigChoice) => Promise<Task>, message: string): Promise<boolean> => {
     if (!selectedConfig || !selectedRepo) return false;
     setWorking(true);
     beginAction();
     try {
-      const task = await create();
+      const task = await create(selectedConfig);
       recordCreated([task], message);
       return true;
     } catch (err) {
@@ -269,13 +275,12 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
       return;
     }
     if (!selectedRepo) return;
-    await submitTask(() =>
+    await submitTask((config) =>
       createTaskFromText({
         repoFullName: selectedRepo.fullName,
         repoSource: selectedRepo.source,
         text,
-        configName: selectedConfig,
-        configByStep: configByStepForMode(),
+        ...config,
       }),
       `Created task for "${previewText(text)}"`,
     );
@@ -286,11 +291,8 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
       setError("Select a quick-prompt first");
       return;
     }
-    await submitTask(() =>
-      launchQuickPrompt(selectedQuickPrompt.id, {
-        configName: selectedConfig,
-        configByStep: configByStepForMode(),
-      }),
+    await submitTask(
+      (config) => launchQuickPrompt(selectedQuickPrompt.id, config),
       `Created task for "${previewText(selectedQuickPrompt.text)}"`,
     );
   };
@@ -303,14 +305,13 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
     if (!selectedRepo) return;
     const reference = selectedAttachable.reviewRequest.reference;
     const attached = await submitTask(
-      () =>
+      (config) =>
         createTaskFromReviewRequest({
           repoFullName: selectedRepo.fullName,
           repoSource: selectedRepo.source,
           reviewRequestId: selectedAttachable.reviewRequest.id,
           workItemId: selectedAttachWorkItemId,
-          configName: selectedConfig,
-          configByStep: configByStepForMode(),
+          ...config,
         }),
       `Attached task to ${reference}`,
     );
@@ -412,15 +413,12 @@ function NewTaskModal({ onClose, onCreated }: NewTaskModalProps) {
             </div>
           ) : (
             <>
-              <ConfigStepPicker
+              <ConfigTemplatePicker
                 configs={configs}
+                templates={templates}
                 steps={stepsForMode}
-                configName={selectedConfig}
-                onConfigNameChange={setSelectedConfig}
-                configByStep={configByStep}
-                onConfigByStepChange={setConfigByStep}
-                customised={customisePerStep}
-                onCustomisedChange={setCustomisePerStep}
+                value={configPicker}
+                onChange={setConfigPicker}
               />
 
               <RepoPicker

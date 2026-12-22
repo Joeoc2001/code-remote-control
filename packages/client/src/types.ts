@@ -4,6 +4,8 @@ export type {
   ManagedContainer,
   ClosureNotice,
   ConfigSummary,
+  ConfigTemplate,
+  SaveConfigTemplateRequest,
   CreateQuickPromptRequest,
   AttachableReviewRequest,
   CreateTaskFromReviewRequestRequest,

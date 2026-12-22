@@ -16,12 +16,14 @@ const ROUTES = [
   { path: "/tasks", name: "Tasks page" },
   { path: "/tasks/task-1", name: "Task detail page" },
   { path: "/quick-prompts", name: "Quick-prompts page" },
+  { path: "/config-templates", name: "Templates page" },
 ];
 
 const EXPECTED_SEGMENTS = [
   { label: "Containers", href: "/" },
   { label: "Tasks", href: "/tasks" },
   { label: "Quick-prompts", href: "/quick-prompts" },
+  { label: "Templates", href: "/config-templates" },
 ];
 
 interface Box {
@@ -187,6 +189,7 @@ describe("header nav layout", () => {
       for (const step of [
         { label: "Tasks", expectedPath: "/tasks" },
         { label: "Quick-prompts", expectedPath: "/quick-prompts" },
+        { label: "Templates", expectedPath: "/config-templates" },
         { label: "Containers", expectedPath: "/" },
       ]) {
         await page.locator("header nav").getByRole("link", { name: step.label, exact: true }).waitFor();
@@ -224,6 +227,9 @@ describe("header nav layout", () => {
 
       await page.goto(`${harness.origin}/quick-prompts`, { waitUntil: "networkidle" });
       assert.equal(await currentSegment(), "Quick-prompts");
+
+      await page.goto(`${harness.origin}/config-templates`, { waitUntil: "networkidle" });
+      assert.equal(await currentSegment(), "Templates");
     } finally {
       await page.close();
     }

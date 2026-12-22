@@ -20,12 +20,14 @@ import { fetchRepos as fetchGitHubRepos } from "./forge/github.js";
 import { fetchRepos as fetchGitLabRepos, isGitLabConfigured } from "./forge/gitlab.js";
 import { createClientTelemetryRouter } from "./client-telemetry.js";
 import { EVENT_STREAM_HEARTBEAT_MS, createEventStreamRouter } from "./event-stream.js";
+import { createConfigTemplatesRouter } from "./tasks/config-template-routes.js";
 import { createQuickPromptsRouter } from "./tasks/quick-prompt-routes.js";
 import { tasksRouter } from "./tasks/routes.js";
 import {
   broadcastQuickPromptRemoved,
   broadcastQuickPromptUpdated,
   broadcastTaskUpdated,
+  configTemplateStore,
   quickPromptStore,
   taskStore,
 } from "./tasks/runtime.js";
@@ -49,6 +51,7 @@ router.use(
   createQuickPromptsRouter({
     quickPrompts: quickPromptStore,
     tasks: taskStore,
+    templates: configTemplateStore,
     loadConfigurations,
     broadcastQuickPromptUpdated,
     broadcastQuickPromptRemoved,
@@ -56,6 +59,8 @@ router.use(
     now: () => new Date(),
   }),
 );
+
+router.use(createConfigTemplatesRouter({ templates: configTemplateStore, loadConfigurations }));
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 

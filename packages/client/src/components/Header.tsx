@@ -9,10 +9,16 @@ const NAV_SEGMENTS = [
   {
     label: "Containers",
     to: "/",
-    isActive: (pathname: string) => !pathname.startsWith("/tasks") && !pathname.startsWith("/quick-prompts"),
+    isActive: (pathname: string) =>
+      !pathname.startsWith("/tasks") && !pathname.startsWith("/quick-prompts") && !pathname.startsWith("/config-templates"),
   },
   { label: "Tasks", to: "/tasks", isActive: (pathname: string) => pathname.startsWith("/tasks") },
   { label: "Quick-prompts", to: "/quick-prompts", isActive: (pathname: string) => pathname.startsWith("/quick-prompts") },
+  {
+    label: "Templates",
+    to: "/config-templates",
+    isActive: (pathname: string) => pathname.startsWith("/config-templates"),
+  },
 ];
 
 export default function Header({ actions }: HeaderProps) {

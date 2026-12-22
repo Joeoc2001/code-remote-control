@@ -336,11 +336,12 @@ path; if `CRC_SECRETS_PATH` is set, the file must exist.
 Note that the runners must be accessible from the CRC server, so must share at least one docker network.
 
 The `/data` volume holds Task state (`tasks.json` plus captured per-attempt log
-tails) and the quick-prompts (`quick-prompts.json`, including each prompt's
-perpetual flag, stored configuration and the PRs/MRs it has opened) so both
+tails), the quick-prompts (`quick-prompts.json`, including each prompt's
+perpetual flag, stored configuration and the PRs/MRs it has opened) and the
+configuration templates you have saved (`config-templates.json`) so all three
 survive server restarts. Override the location with `CRC_STATE_DIR`. Without
-the volume, tasks and quick-prompts are lost whenever the container is
-recreated.
+the volume, tasks, quick-prompts and templates are lost whenever the container
+is recreated.
 
 A quick-prompt marked perpetual on the Quick-prompts page relaunches itself as
 a brand-new task once its last task has merged and its issue is closed (after
@@ -432,6 +433,27 @@ becomes a release candidate straight away, and the pipeline above carries on
 with whatever the task still needs. The poll only ever records approvals; it
 never withdraws one and never changes a task's phase, except that it fails an
 idle task whose approved PR/MR comes from a fork.
+
+### Configuration templates
+
+Each task picks a configuration for every step. The **Configuration** dropdown
+in the New Task dialog (and in each quick-prompt's editor) offers:
+
+- one **built-in** template per configuration in the config file, which uses
+  that configuration for every step. Built-ins are derived from the config file,
+  so they appear and disappear with its configurations and cannot be edited or
+  deleted;
+- your own **templates**, created on the **Templates** tab, each a name and a
+  configuration for every one of the six steps. Template names must be unique,
+  ignoring case, and may not match a configuration name;
+- **Custom (one-off)…**, a base configuration with optional per-step overrides
+  that is used for this task only. Switching to it from a template starts from
+  that template's mapping.
+
+A task stores the resolved per-step mapping when it is created, so editing or
+deleting a template never changes tasks that already exist. Creating a task
+from a user template that names a configuration since removed from the config
+file is refused with the step and configuration that are missing.
 
 ### Release candidates
 

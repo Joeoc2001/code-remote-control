@@ -25,11 +25,11 @@ import {
   findLiveTaskHoldingWorkItem,
   makeNewTask,
   parseConfigByStep,
-  resolveConfigByStep,
+  resolveTaskConfig,
 } from "./new-task.js";
 import { leaveReleaseCandidates, startRelease } from "./release-candidates.js";
 import { resumeTask, type ResumeDeps } from "./resume.js";
-import { broadcastTaskRemoved, broadcastTaskUpdated, taskStore } from "./runtime.js";
+import { broadcastTaskRemoved, broadcastTaskUpdated, configTemplateStore, taskStore } from "./runtime.js";
 
 export const tasksRouter = Router();
 
@@ -85,10 +85,11 @@ tasksRouter.get("/api/tasks/:id/attempts/:index/log", (req, res) => {
 
 tasksRouter.post("/api/tasks", async (req, res) => {
   try {
-    const { repoFullName, repoSource, workItemIds, configName, configByStep } = req.body as CreateTasksRequest;
+    const { repoFullName, repoSource, workItemIds, templateId, configName, configByStep } =
+      req.body as CreateTasksRequest;
 
-    if (!repoFullName || !configName || !Array.isArray(workItemIds)) {
-      res.status(400).json({ error: "repoFullName, configName, and workItemIds are required" });
+    if (!repoFullName || !Array.isArray(workItemIds)) {
+      res.status(400).json({ error: "repoFullName and workItemIds are required" });
       return;
     }
 
@@ -108,9 +109,8 @@ tasksRouter.post("/api/tasks", async (req, res) => {
       return;
     }
 
-    const configs = await loadConfigurations();
-    const configNames = new Set(configs.configurations.map((c) => c.name));
-    const configByStepResult = resolveConfigByStep(configName, configByStep, configNames);
+    const configNames = (await loadConfigurations()).configurations.map((c) => c.name);
+    const configByStepResult = resolveTaskConfig({ templateId, configName, configByStep }, configNames, configTemplateStore);
     if ("error" in configByStepResult) {
       res.status(400).json({ error: configByStepResult.error });
       return;
@@ -151,10 +151,11 @@ tasksRouter.post("/api/tasks", async (req, res) => {
 
 tasksRouter.post("/api/tasks/from-text", async (req, res) => {
   try {
-    const { repoFullName, repoSource, text, configName, configByStep } = req.body as CreateTaskFromTextRequest;
+    const { repoFullName, repoSource, text, templateId, configName, configByStep } =
+      req.body as CreateTaskFromTextRequest;
 
-    if (!repoFullName || !configName || typeof text !== "string") {
-      res.status(400).json({ error: "repoFullName, configName, and text are required" });
+    if (!repoFullName || typeof text !== "string") {
+      res.status(400).json({ error: "repoFullName and text are required" });
       return;
     }
 
@@ -170,9 +171,8 @@ tasksRouter.post("/api/tasks/from-text", async (req, res) => {
       return;
     }
 
-    const configs = await loadConfigurations();
-    const configNames = new Set(configs.configurations.map((c) => c.name));
-    const configByStepResult = resolveConfigByStep(configName, configByStep, configNames);
+    const configNames = (await loadConfigurations()).configurations.map((c) => c.name);
+    const configByStepResult = resolveTaskConfig({ templateId, configName, configByStep }, configNames, configTemplateStore);
     if ("error" in configByStepResult) {
       res.status(400).json({ error: configByStepResult.error });
       return;
@@ -249,11 +249,11 @@ tasksRouter.get("/api/attachable-review-requests", async (req, res) => {
 
 tasksRouter.post("/api/tasks/from-review-request", async (req, res) => {
   try {
-    const { repoFullName, repoSource, reviewRequestId, workItemId, configName, configByStep } =
+    const { repoFullName, repoSource, reviewRequestId, workItemId, templateId, configName, configByStep } =
       req.body as CreateTaskFromReviewRequestRequest;
 
-    if (!repoFullName || !configName || typeof reviewRequestId !== "string" || typeof workItemId !== "string") {
-      res.status(400).json({ error: "repoFullName, configName, reviewRequestId, and workItemId are required" });
+    if (!repoFullName || typeof reviewRequestId !== "string" || typeof workItemId !== "string") {
+      res.status(400).json({ error: "repoFullName, reviewRequestId, and workItemId are required" });
       return;
     }
 
@@ -263,9 +263,8 @@ tasksRouter.post("/api/tasks/from-review-request", async (req, res) => {
       return;
     }
 
-    const configs = await loadConfigurations();
-    const configNames = new Set(configs.configurations.map((c) => c.name));
-    const configByStepResult = resolveConfigByStep(configName, configByStep, configNames);
+    const configNames = (await loadConfigurations()).configurations.map((c) => c.name);
+    const configByStepResult = resolveTaskConfig({ templateId, configName, configByStep }, configNames, configTemplateStore);
     if ("error" in configByStepResult) {
       res.status(400).json({ error: configByStepResult.error });
       return;

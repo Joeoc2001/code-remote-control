@@ -90,9 +90,16 @@ describe("agent shown in the UI", () => {
     await page.getByRole("button", { name: "New Task" }).click();
     await page.locator("option", { hasText: "default" }).first().waitFor({ state: "attached", timeout: 10_000 });
 
-    const options = await page.locator("select").first().locator("option").allTextContents();
+    const picker = page.getByRole("combobox", { name: "Configuration" });
+    assert.deepEqual(await picker.locator("option").allTextContents(), [
+      "default · Claude Code",
+      "gemini · Antigravity",
+      "Custom (one-off)…",
+    ]);
 
-    assert.deepEqual(options, ["default · Claude Code", "gemini · Antigravity"]);
+    await picker.selectOption({ label: "Custom (one-off)…" });
+    const base = page.getByRole("combobox", { name: "Base for every step" });
+    assert.deepEqual(await base.locator("option").allTextContents(), ["default · Claude Code", "gemini · Antigravity"]);
   });
 
   test("the container page names the agent next to its configuration", async () => {

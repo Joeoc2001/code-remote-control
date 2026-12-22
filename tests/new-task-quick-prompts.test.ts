@@ -183,6 +183,7 @@ describe("New Task modal quick-prompts", () => {
         "POST /api/quick-prompts",
       ]);
 
+      await page.getByRole("combobox", { name: "Configuration" }).selectOption({ label: "Custom (one-off)…" });
       await page.getByRole("button", { name: "▸ Customise per step" }).click();
       await page.getByRole("combobox", { name: "Create issue" }).waitFor();
 
