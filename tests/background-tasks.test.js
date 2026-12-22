@@ -385,6 +385,13 @@ describe("pendingBackgroundTaskIds", () => {
     assert.deepEqual(pendingBackgroundTaskIds(text), ["bmd7gpnov"]);
   });
 
+  test("keeps a Monitor pending through an event line that contains a status tag", () => {
+    const event = "<status>healthy</status>";
+    const text = transcript(monitorLaunch("bmd7gpnov"), monitorEvent("bmd7gpnov", event), deliveredMonitorEvent("bmd7gpnov", event));
+
+    assert.deepEqual(pendingBackgroundTaskIds(text), ["bmd7gpnov"]);
+  });
+
   test("clears a Monitor once the notification that its source ended lands", () => {
     for (const ended of [queuedNotification, deliveredNotification, notificationAsUserText]) {
       const text = transcript(monitorLaunch("bmd7gpnov"), monitorEvent("bmd7gpnov"), ended("bmd7gpnov"));

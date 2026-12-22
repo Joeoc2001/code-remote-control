@@ -174,7 +174,7 @@ function taskNotifications(entry) {
     if (!text.includes("<task-notification>")) continue;
     for (const [, body] of text.matchAll(TASK_NOTIFICATION_PATTERN)) {
       const match = body.match(TASK_ID_PATTERN);
-      if (match) notifications.push({ id: match[1].trim(), terminal: TASK_STATUS_PATTERN.test(body) });
+      if (match) notifications.push({ id: match[1].trim(), terminal: TASK_STATUS_PATTERN.test(body.split("<event>")[0]) });
     }
   }
   return notifications;
