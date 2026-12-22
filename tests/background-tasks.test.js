@@ -125,6 +125,45 @@ function remoteAgentLaunch(taskId) {
   };
 }
 
+function monitorLaunch(taskId, { timeoutMs = 60000, persistent = false, timestamp } = {}) {
+  return {
+    type: "user",
+    ...(timestamp ? { timestamp } : {}),
+    message: {
+      role: "user",
+      content: [
+        {
+          tool_use_id: `toolu_${taskId}`,
+          type: "tool_result",
+          content: `Monitor started (task ${taskId}, expires in 1m unless the source ends first; events arrive as notifications)`,
+        },
+      ],
+    },
+    toolUseResult: { taskId, timeoutMs, persistent },
+  };
+}
+
+function monitorEventText(taskId, event) {
+  return [
+    "<task-notification>",
+    `<task-id>${taskId}</task-id>`,
+    `<summary>Monitor event: "Watch the build log"</summary>`,
+    `<event>${event}</event>`,
+    "</task-notification>",
+  ].join("\n");
+}
+
+function monitorEvent(taskId, event = "first") {
+  return { type: "queue-operation", operation: "enqueue", timestamp: "2026-08-30T04:51:51.359Z", content: monitorEventText(taskId, event) };
+}
+
+function deliveredMonitorEvent(taskId, event = "first") {
+  return {
+    type: "attachment",
+    attachment: { type: "queued_command", prompt: monitorEventText(taskId, event), commandMode: "task-notification" },
+  };
+}
+
 function notificationText(taskId, status = "completed") {
   return [
     "<task-notification>",
@@ -331,6 +370,56 @@ describe("pendingBackgroundTaskIds", () => {
     assert.deepEqual(pendingBackgroundTaskIds(transcript(backgroundBashLaunch("bq17zaptz"), quoted)), ["bq17zaptz"]);
   });
 
+  test("reports a Monitor that has been started", () => {
+    assert.deepEqual(pendingBackgroundTaskIds(transcript(monitorLaunch("bmd7gpnov"))), ["bmd7gpnov"]);
+  });
+
+  test("keeps a Monitor pending through the event notifications it streams", () => {
+    const text = transcript(
+      monitorLaunch("bmd7gpnov"),
+      monitorEvent("bmd7gpnov", "first"),
+      deliveredMonitorEvent("bmd7gpnov", "first"),
+      monitorEvent("bmd7gpnov", "second"),
+    );
+
+    assert.deepEqual(pendingBackgroundTaskIds(text), ["bmd7gpnov"]);
+  });
+
+  test("keeps a Monitor pending through an event line that contains a status tag", () => {
+    const event = "<status>healthy</status>";
+    const text = transcript(monitorLaunch("bmd7gpnov"), monitorEvent("bmd7gpnov", event), deliveredMonitorEvent("bmd7gpnov", event));
+
+    assert.deepEqual(pendingBackgroundTaskIds(text), ["bmd7gpnov"]);
+  });
+
+  test("clears a Monitor once the notification that its source ended lands", () => {
+    for (const ended of [queuedNotification, deliveredNotification, notificationAsUserText]) {
+      const text = transcript(monitorLaunch("bmd7gpnov"), monitorEvent("bmd7gpnov"), ended("bmd7gpnov"));
+
+      assert.deepEqual(pendingBackgroundTaskIds(text), [], `${ended.name} should clear the monitor`);
+    }
+  });
+
+  test("clears a Monitor stopped with TaskStop", () => {
+    const text = transcript(monitorLaunch("bmd7gpnov"), monitorEvent("bmd7gpnov"), taskStop({ task_id: "bmd7gpnov" }));
+
+    assert.deepEqual(pendingBackgroundTaskIds(text), []);
+  });
+
+  test("does not let a Monitor's events or ending disturb a pending shell, or a shell's ending disturb a Monitor", () => {
+    const launches = [monitorLaunch("bmd7gpnov"), backgroundBashLaunch("bq17zaptz")];
+
+    assert.deepEqual(pendingBackgroundTaskIds(transcript(...launches, monitorEvent("bmd7gpnov"))).sort(), ["bmd7gpnov", "bq17zaptz"]);
+    assert.deepEqual(pendingBackgroundTaskIds(transcript(...launches, queuedNotification("bmd7gpnov"))), ["bq17zaptz"]);
+    assert.deepEqual(pendingBackgroundTaskIds(transcript(...launches, queuedNotification("bq17zaptz"))), ["bmd7gpnov"]);
+  });
+
+  test("still clears a shell on a notification that carries no status", () => {
+    const text = transcript(backgroundBashLaunch("bq17zaptz"), monitorEvent("bq17zaptz"));
+
+    assert.deepEqual(pendingBackgroundTaskIds(text), []);
+  });
+
   test("drops launches that predate the current session", () => {
     const text = transcript(
       backgroundBashLaunch("old-bash", { timestamp: "2026-09-07T10:00:00.000Z" }),
@@ -377,6 +466,7 @@ describe("what each pending background task is", () => {
         label: "Wait for the PR checks to pass",
         command: "until gh pr checks 7 | grep -q pass; do sleep 30; done",
         outputFile: "/tmp/claude-0/-workspace/s1/tasks/bq17zaptz.output",
+        expiresAt: null,
       },
     ]);
   });
@@ -406,7 +496,7 @@ describe("what each pending background task is", () => {
     );
 
     assert.deepEqual(pendingBackgroundTasks(text), [
-      { id: "agent-a1b", kind: "agent", label: "Review the diff", command: null, outputFile: null },
+      { id: "agent-a1b", kind: "agent", label: "Review the diff", command: null, outputFile: null, expiresAt: null },
     ]);
   });
 
@@ -419,19 +509,59 @@ describe("what each pending background task is", () => {
 
   test("labels a remote agent from its launch result", () => {
     assert.deepEqual(pendingBackgroundTasks(transcript(remoteAgentLaunch("remote-7"))), [
-      { id: "remote-7", kind: "remote", label: "Remote work", command: null, outputFile: null },
+      { id: "remote-7", kind: "remote", label: "Remote work", command: null, outputFile: null, expiresAt: null },
     ]);
   });
 
-  test("does not track a Monitor task, which records a taskId rather than a backgroundTaskId", () => {
-    const monitorLaunch = {
-      type: "user",
-      message: { role: "user", content: [{ tool_use_id: "toolu_mon", type: "tool_result", content: "Monitor started with ID: m1x2y3." }] },
-      toolUseResult: { taskId: "m1x2y3", description: "Watch the build log" },
-    };
-    const text = transcript(toolUse("toolu_mon", "Monitor", { command: "tail -f build.log", description: "Watch the build log" }), monitorLaunch);
+  test("labels a Monitor with the description and command of the Monitor call that started it", () => {
+    const text = transcript(
+      toolUse("toolu_bmd7gpnov", "Monitor", { command: "tail -f build.log", description: "Watch the build log", timeout_ms: 60000 }),
+      monitorLaunch("bmd7gpnov", { timestamp: "2026-12-22T10:00:00.000Z" }),
+    );
 
-    assert.deepEqual(pendingBackgroundTasks(text), []);
+    assert.deepEqual(pendingBackgroundTasks(text), [
+      {
+        id: "bmd7gpnov",
+        kind: "monitor",
+        label: "Watch the build log",
+        command: "tail -f build.log",
+        outputFile: null,
+        expiresAt: Date.parse("2026-12-22T10:01:00.000Z"),
+      },
+    ]);
+  });
+
+  test("records no command for a Monitor that watches a websocket", () => {
+    const text = transcript(
+      toolUse("toolu_bmd7gpnov", "Monitor", { ws: "ws://localhost:8080/events", description: "Watch deploy events" }),
+      monitorLaunch("bmd7gpnov"),
+    );
+
+    const [task] = pendingBackgroundTasks(text);
+    assert.deepEqual({ kind: task.kind, label: task.label, command: task.command }, { kind: "monitor", label: "Watch deploy events", command: null });
+  });
+
+  test("gives a persistent Monitor no deadline", () => {
+    const [task] = pendingBackgroundTasks(transcript(monitorLaunch("bmd7gpnov", { persistent: true, timestamp: "2026-12-22T10:00:00.000Z" })));
+
+    assert.equal(task.expiresAt, null);
+  });
+
+  test("gives a Monitor launch with no timestamp no deadline", () => {
+    const [task] = pendingBackgroundTasks(transcript(monitorLaunch("bmd7gpnov")));
+
+    assert.equal(task.expiresAt, null);
+  });
+
+  test("fails loudly on a Monitor launch whose timestamp is not a time", () => {
+    assert.throws(() => pendingBackgroundTasks(transcript(monitorLaunch("bmd7gpnov", { timestamp: "soon" }))), /invalid monitor launch timestamp 'soon'/);
+  });
+
+  test("does not mistake a remote agent launch, which also carries a taskId, for a Monitor", () => {
+    const launch = remoteAgentLaunch("remote-7");
+    launch.toolUseResult.timeoutMs = 60000;
+
+    assert.deepEqual(pendingBackgroundTasks(transcript(launch)).map((task) => task.kind), ["remote"]);
   });
 
   test("clears a labelled shell through the queue-operation and queued_command entries of its notification", () => {
@@ -597,6 +727,29 @@ describe("readPendingBackgroundTasks", () => {
     const file = writeTranscript(backgroundBashLaunch("bq17zaptz"));
 
     assert.deepEqual(readPendingBackgroundTaskIds(file), ["bq17zaptz"]);
+  });
+
+  test("keeps a Monitor whose deadline has not passed", () => {
+    const file = writeTranscript(monitorLaunch("bmd7gpnov", { timeoutMs: 600_000, timestamp: new Date().toISOString() }));
+
+    assert.deepEqual(readPendingBackgroundTaskIds(file), ["bmd7gpnov"]);
+  });
+
+  test("drops a Monitor whose deadline has passed even though it never notified", () => {
+    const file = writeTranscript(
+      monitorLaunch("bmd7gpnov", { timeoutMs: 60_000, timestamp: new Date(Date.now() - 61_000).toISOString() }),
+      agentLaunch("agent-a1b"),
+    );
+
+    assert.deepEqual(readPendingBackgroundTaskIds(file), ["agent-a1b"]);
+  });
+
+  test("keeps a persistent Monitor long past its timeout", () => {
+    const file = writeTranscript(
+      monitorLaunch("bmd7gpnov", { timeoutMs: 60_000, persistent: true, timestamp: new Date(Date.now() - 3_600_000).toISOString() }),
+    );
+
+    assert.deepEqual(readPendingBackgroundTaskIds(file), ["bmd7gpnov"]);
   });
 
   test("drops launches from before the session start marker", () => {

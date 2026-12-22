@@ -31,10 +31,14 @@ const VARIANTS: Record<InstanceState, { label: string; idle: string; pill: strin
   },
 };
 
+function isShellLike(task: PendingTask): boolean {
+  return task.kind === "shell" || task.kind === "monitor";
+}
+
 function backgroundLabel(pendingTasks: PendingTask[]): string {
   if (pendingTasks.length === 0) return VARIANTS["awaiting-background"].label;
-  if (pendingTasks.every((task) => task.kind === "shell")) return "Waiting on shells";
-  if (pendingTasks.every((task) => task.kind !== "shell")) return "Waiting on agents";
+  if (pendingTasks.every(isShellLike)) return "Waiting on shells";
+  if (!pendingTasks.some(isShellLike)) return "Waiting on agents";
   return VARIANTS["awaiting-background"].label;
 }
 

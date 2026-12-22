@@ -65,6 +65,7 @@ describe("stall poke prompt", () => {
     const prompt = buildStallPokePrompt(
       [
         { kind: "shell", label: "Wait for\nCI" },
+        { kind: "monitor", label: "Watch the build log" },
         { kind: "agent", label: "Review the diff" },
         { kind: "remote", label: "Remote work" },
       ],
@@ -72,7 +73,7 @@ describe("stall poke prompt", () => {
     );
 
     assert.match(prompt, /over 30 minutes/);
-    assert.match(prompt, /shell "Wait for CI", agent "Review the diff", remote "Remote work"/);
+    assert.match(prompt, /shell "Wait for CI", monitor "Watch the build log", agent "Review the diff", remote "Remote work"/);
     assert.match(prompt, /Stop any that are hung/);
     assert.doesNotMatch(prompt, /TaskStop/);
     assert.doesNotThrow(() => buildPokeCommands(session, prompt));

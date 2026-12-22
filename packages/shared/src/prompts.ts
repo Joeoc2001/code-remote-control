@@ -109,7 +109,7 @@ export function buildFixCiPrompt(item: Pick<RepoReviewRequest, "kind" | "referen
 }
 
 export interface StalledBackgroundTask {
-  kind: "shell" | "agent" | "remote";
+  kind: "shell" | "monitor" | "agent" | "remote";
   label: string;
 }
 
