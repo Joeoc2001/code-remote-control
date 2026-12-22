@@ -1,16 +1,23 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import type { Task, TaskAttempt } from "../types.js";
+import type { RepoReviewRequest, Task, TaskAttempt } from "../types.js";
 import {
   completedReviews,
   decide,
+  FORGE_REBASE_TIMEOUT_MS,
   NIT_THREAD_REVIEW_LIMIT,
   PER_STEP_SPAWN_CAP,
+  reachedApprovalStage,
   REVIEW_CYCLE_CAP,
+  type StackContext,
+  STANDALONE_STACK,
+  type TaskDecision,
   TOTAL_SPAWN_CAP,
 } from "./decide.js";
 import { makeAttempt, makeLinkedTask, makeReviewRequest, makeTask, makeTextTask } from "../testing/fixtures.js";
+import { makeNewTask } from "./new-task.js";
 
+const NOW = new Date("2026-08-20T12:00:00.000Z");
 const CHANGED_DIFF = "sha256-of-a-different-diff";
 const REVIEWED_DIFF = "sha256-of-the-reviewed-diff";
 
@@ -157,6 +164,8 @@ describe("decide: rules 0-1 (no PR/MR yet)", () => {
           pokeCount: 47,
           lastPokedAt: "2026-08-20T11:30:00.000Z",
           resumedAt: null,
+          isMaterial: null,
+          closureNotice: null,
         },
       ],
     });
@@ -268,7 +277,7 @@ describe("decide: rules 4-5 (CI)", () => {
       {
         kind: "spawn",
         step: "rebase",
-        headShaBefore: null,
+        headShaBefore: "abc123",
         diffHashBefore: null,
       },
     );
@@ -282,7 +291,7 @@ describe("decide: rules 4-5 (CI)", () => {
         makeReviewRequest({ ciState: "running", needsRebase: true, kind: "merge_request" }),
         noDiffFetch,
       ),
-      { kind: "forge_rebase" },
+      { kind: "forge_rebase", headSha: "abc123" },
     );
   });
 
@@ -292,7 +301,7 @@ describe("decide: rules 4-5 (CI)", () => {
       {
         kind: "spawn",
         step: "rebase",
-        headShaBefore: null,
+        headShaBefore: "abc123",
         diffHashBefore: null,
       },
     );
@@ -313,7 +322,7 @@ describe("decide: rules 4-5 (CI)", () => {
     assert.deepEqual(await decide(makeLinkedTask(), makeReviewRequest({ ciState: "failed" }), noDiffFetch), {
       kind: "spawn",
       step: "fix_ci",
-      headShaBefore: null,
+      headShaBefore: "abc123",
       diffHashBefore: null,
     });
   });
@@ -324,7 +333,7 @@ describe("decide: rules 4-5 (CI)", () => {
       {
         kind: "spawn",
         step: "fix_ci",
-        headShaBefore: null,
+        headShaBefore: "abc123",
         diffHashBefore: null,
       },
     );
@@ -339,7 +348,7 @@ describe("decide: rules 4-5 (CI)", () => {
     assert.deepEqual(decision, {
       kind: "spawn",
       step: "fix_ci",
-      headShaBefore: null,
+      headShaBefore: "abc123",
       diffHashBefore: null,
     });
   });
@@ -363,8 +372,118 @@ describe("decide: unknown merge state", () => {
   it("waits until the forge has computed mergeability", async () => {
     assert.deepEqual(
       await decide(makeLinkedTask(), makeReviewRequest({ mergeStateKnown: false }), noDiffFetch),
-      { kind: "noop", phase: null },
+      { kind: "noop", phase: "waiting_ci" },
     );
+  });
+
+  for (const stale of ["spawning", "agent_running", "rebasing"] as const) {
+    it(`replaces a stale '${stale}' label while it waits`, async () => {
+      const decision = await decide(makeLinkedTask({ phase: stale }), makeReviewRequest({ mergeStateKnown: false }), noDiffFetch);
+      assert.deepEqual(decision, { kind: "noop", phase: "waiting_ci" });
+    });
+  }
+
+  for (const kept of ["waiting_approval", "waiting_release"] as const) {
+    it(`keeps a task in '${kept}' there while it waits`, async () => {
+      const decision = await decide(makeLinkedTask({ phase: kept }), makeReviewRequest({ mergeStateKnown: false }), noDiffFetch);
+      assert.deepEqual(decision, { kind: "noop", phase: kept });
+    });
+  }
+});
+
+describe("decide: the outcome of a requested forge rebase", () => {
+  const REQUESTED_AT = "2026-08-20T11:59:00.000Z";
+  const requested = (overrides: Partial<Task> = {}) =>
+    makeLinkedTask({ repoSource: "gitlab", forgeRebase: { headSha: "abc123", requestedAt: REQUESTED_AT }, ...overrides });
+  const behind = (overrides: Partial<RepoReviewRequest> = {}) =>
+    makeReviewRequest({ kind: "merge_request", needsRebase: true, ...overrides });
+  const at = (now: Date): StackContext => ({ ...STANDALONE_STACK, now: () => now });
+  const REBASING = { kind: "noop", phase: "rebasing" };
+  const REBASE_AGENT = { kind: "spawn", step: "rebase", headShaBefore: "abc123", diffHashBefore: null };
+  const timeoutAt = new Date(Date.parse(REQUESTED_AT) + FORGE_REBASE_TIMEOUT_MS);
+
+  it("requests the rebase when none was requested for this head", async () => {
+    const task = makeLinkedTask({ repoSource: "gitlab" });
+    assert.deepEqual(await decide(task, behind(), noDiffFetch, at(NOW)), { kind: "forge_rebase", headSha: "abc123" });
+  });
+
+  it("does not request it again while the forge reports the rebase in progress", async () => {
+    assert.deepEqual(await decide(requested(), behind({ rebaseInProgress: true }), noDiffFetch, at(NOW)), REBASING);
+  });
+
+  it("keeps waiting on an in-progress rebase past the timeout and past a leftover error", async () => {
+    const reviewRequest = behind({ rebaseInProgress: true, rebaseError: "Rebase failed" });
+    assert.deepEqual(await decide(requested(), reviewRequest, noDiffFetch, at(timeoutAt)), REBASING);
+  });
+
+  it("does not request it again while the outcome is not yet known", async () => {
+    assert.deepEqual(await decide(requested(), behind(), noDiffFetch, at(NOW)), REBASING);
+  });
+
+  it("waits on the requested rebase while CI is still running", async () => {
+    assert.deepEqual(await decide(requested(), behind({ ciState: "running" }), noDiffFetch, at(NOW)), REBASING);
+  });
+
+  it("sends a rebase agent when the forge reports that the rebase failed", async () => {
+    const reviewRequest = behind({ rebaseError: "Rebase failed: Rebase locally, resolve all conflicts, then push the branch." });
+    assert.deepEqual(await decide(requested(), reviewRequest, noDiffFetch, at(NOW)), REBASE_AGENT);
+  });
+
+  it("does not trust a rebase error on a head it never asked the forge to rebase", async () => {
+    const task = requested({ forgeRebase: { headSha: "older000", requestedAt: REQUESTED_AT } });
+    const reviewRequest = behind({ rebaseError: "Rebase failed" });
+    assert.deepEqual(await decide(task, reviewRequest, noDiffFetch, at(NOW)), { kind: "forge_rebase", headSha: "abc123" });
+    assert.deepEqual(await decide(makeLinkedTask({ repoSource: "gitlab" }), reviewRequest, noDiffFetch, at(NOW)), {
+      kind: "forge_rebase",
+      headSha: "abc123",
+    });
+  });
+
+  it("keeps waiting until just before the timeout", async () => {
+    const justBefore = new Date(timeoutAt.getTime() - 1);
+    assert.deepEqual(await decide(requested(), behind(), noDiffFetch, at(justBefore)), REBASING);
+  });
+
+  it("sends a rebase agent once the request is older than the timeout and the head has not moved", async () => {
+    assert.deepEqual(await decide(requested(), behind(), noDiffFetch, at(timeoutAt)), REBASE_AGENT);
+  });
+
+  it("requests a fresh forge rebase once the head has moved and the MR is behind again", async () => {
+    const reviewRequest = behind({ headSha: "def456", rebaseError: "Rebase failed" });
+    assert.deepEqual(await decide(requested(), reviewRequest, noDiffFetch, at(timeoutAt)), {
+      kind: "forge_rebase",
+      headSha: "def456",
+    });
+  });
+
+  it("applies to a GitHub release candidate too", async () => {
+    const releaseCandidate = { enteredAt: REQUESTED_AT, state: "pending" as const, verified: null, landing: null, releasing: null };
+    const task = requested({ repoSource: "github", releaseCandidate });
+    const reviewRequest = makeReviewRequest({ needsRebase: true });
+    const stack = { ...at(NOW), position: "bottom" as const, desiredBase: "main" };
+    assert.deepEqual(await decide(task, reviewRequest, noDiffFetch, stack), REBASING);
+    assert.deepEqual(await decide(task, reviewRequest, noDiffFetch, { ...stack, now: () => timeoutAt }), REBASE_AGENT);
+  });
+
+  it("fails the task once the rebase agents it fell back to hit their spawn cap", async () => {
+    const task = requested({
+      attemptsByStep: { create_issue: 0, implement: 1, fix_ci: 0, rebase: PER_STEP_SPAWN_CAP, review: 0, address_comments: 0 },
+    });
+    const decision = await decide(task, behind({ rebaseError: "Rebase failed" }), noDiffFetch, at(NOW));
+    assert.equal(decision.kind, "fail");
+    assert.match(decision.kind === "fail" ? decision.reason : "", /Step 'rebase' hit its spawn cap/);
+  });
+
+  it("still holds for a draining release and for an unsettled parent before looking at the outcome", async () => {
+    const reviewRequest = behind({ rebaseError: "Rebase failed" });
+    assert.deepEqual(await decide(requested(), reviewRequest, noDiffFetch, { ...at(timeoutAt), releaseInProgress: true }), {
+      kind: "noop",
+      phase: "waiting_release",
+    });
+    assert.deepEqual(await decide(requested(), reviewRequest, noDiffFetch, { ...at(timeoutAt), parentSettled: false }), {
+      kind: "noop",
+      phase: "waiting_release",
+    });
   });
 });
 
@@ -373,7 +492,7 @@ describe("decide: rules 6-7 (divergence and conflicts)", () => {
     const task = makeLinkedTask({ repoSource: "gitlab" });
     assert.deepEqual(
       await decide(task, makeReviewRequest({ needsRebase: true, kind: "merge_request" }), noDiffFetch),
-      { kind: "forge_rebase" },
+      { kind: "forge_rebase", headSha: "abc123" },
     );
   });
 
@@ -381,7 +500,7 @@ describe("decide: rules 6-7 (divergence and conflicts)", () => {
     assert.deepEqual(await decide(makeLinkedTask(), makeReviewRequest({ needsRebase: true }), noDiffFetch), {
       kind: "spawn",
       step: "rebase",
-      headShaBefore: null,
+      headShaBefore: "abc123",
       diffHashBefore: null,
     });
   });
@@ -390,7 +509,7 @@ describe("decide: rules 6-7 (divergence and conflicts)", () => {
     assert.deepEqual(await decide(makeLinkedTask(), makeReviewRequest({ hasConflicts: true }), noDiffFetch), {
       kind: "spawn",
       step: "rebase",
-      headShaBefore: null,
+      headShaBefore: "abc123",
       diffHashBefore: null,
     });
   });
@@ -405,7 +524,7 @@ describe("decide: rules 6-7 (divergence and conflicts)", () => {
     assert.deepEqual(decision, {
       kind: "spawn",
       step: "rebase",
-      headShaBefore: null,
+      headShaBefore: "abc123",
       diffHashBefore: null,
     });
   });
@@ -495,7 +614,7 @@ describe("decide: rules 8-11 (review, comments, approval, merge)", () => {
       {
         kind: "spawn",
         step: "address_comments",
-        headShaBefore: null,
+        headShaBefore: "abc123",
         diffHashBefore: null,
       },
     );
@@ -509,11 +628,156 @@ describe("decide: rules 8-11 (review, comments, approval, merge)", () => {
     });
   });
 
-  it("rule 11: merges once a human has approved", async () => {
-    const task = makeLinkedTask({ lastReviewedSha: "abc123" });
-    assert.deepEqual(await decide(task, makeReviewRequest({ approvedByHuman: true }), noDiffFetch), {
+  it("rule 11: records a human approval the first time it is seen", async () => {
+    const task = makeLinkedTask({ lastReviewedSha: "abc123", lastReviewedDiffHash: REVIEWED_DIFF });
+    assert.deepEqual(await decide(task, makeReviewRequest({ humanApprovedAt: "2026-08-20T10:00:00.000Z" }), noDiffFetch), {
+      kind: "record_approval",
+      headSha: "abc123",
+      diffHash: REVIEWED_DIFF,
+    });
+  });
+
+  it("rule 11: merges once a human approval of the current head is recorded", async () => {
+    const task = makeLinkedTask({
+      lastReviewedSha: "abc123",
+      approval: { approvedAt: "2026-08-20T11:00:00.000Z", headSha: "abc123", diffHash: REVIEWED_DIFF, carriesTo: null, rebasingFrom: null },
+    });
+    assert.deepEqual(await decide(task, makeReviewRequest({ humanApprovedAt: "2026-08-20T10:00:00.000Z" }), noDiffFetch), {
       kind: "merge",
     });
+  });
+});
+
+describe("decide: approvals stored in CRC", () => {
+  const APPROVED_AT = "2026-08-20T11:00:00.000Z";
+
+  function approvedTask(headSha: string, overrides: Partial<Task> = {}, carriesTo: string | null = null): Task {
+    return makeLinkedTask({
+      lastReviewedSha: "def456",
+      lastReviewedDiffHash: CHANGED_DIFF,
+      approval: { approvedAt: APPROVED_AT, headSha, diffHash: REVIEWED_DIFF, carriesTo, rebasingFrom: null },
+      ...overrides,
+    });
+  }
+
+  const resetHead = makeReviewRequest({ headSha: "def456", humanApprovedAt: null });
+
+  it("re-records an approval the forge reports for a new head", async () => {
+    const task = approvedTask("abc123");
+    assert.deepEqual(await decide(task, makeReviewRequest({ headSha: "def456", humanApprovedAt: "2026-08-20T10:00:00.000Z" }), noDiffFetch), {
+      kind: "record_approval",
+      headSha: "def456",
+      diffHash: CHANGED_DIFF,
+    });
+  });
+
+  it("carries an approval onto the head a non-material change pushed after the forge reset it", async () => {
+    const task = approvedTask("abc123", {}, "def456");
+    assert.deepEqual(await decide(task, resetHead, noDiffFetch), {
+      kind: "pin_approval",
+      headSha: "def456",
+      diffHash: CHANGED_DIFF,
+    });
+  });
+
+  it("revokes an approval when the head moved past the one it carries to and the diff changed", async () => {
+    const task = approvedTask("abc123", {}, "nitfix999");
+    assert.deepEqual(await decide(task, resetHead, noDiffFetch), { kind: "revoke_approval" });
+  });
+
+  it("carries an approval onto a new head whose diff is identical to the approved one", async () => {
+    const task = approvedTask("abc123", { lastReviewedDiffHash: REVIEWED_DIFF });
+    assert.deepEqual(await decide(task, resetHead, noDiffFetch), {
+      kind: "pin_approval",
+      headSha: "def456",
+      diffHash: REVIEWED_DIFF,
+    });
+  });
+
+  it("revokes an approval when an unexplained push changed the diff", async () => {
+    const task = approvedTask("abc123");
+    assert.deepEqual(await decide(task, resetHead, noDiffFetch), { kind: "revoke_approval" });
+  });
+
+  it("revokes an approval when neither diff could be hashed", async () => {
+    const task = approvedTask("abc123", {
+      lastReviewedDiffHash: null,
+      approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: null, carriesTo: null, rebasingFrom: null },
+    });
+    assert.deepEqual(await decide(task, resetHead, noDiffFetch), { kind: "revoke_approval" });
+  });
+
+  it("revokes an approval the human withdrew on the forge without the head moving", async () => {
+    const task = approvedTask("def456");
+    assert.deepEqual(await decide(task, resetHead, noDiffFetch), { kind: "revoke_approval" });
+  });
+
+  it("still waits for CI before merging with a stored approval", async () => {
+    const task = approvedTask("abc123", {}, "def456");
+    assert.deepEqual(
+      await decide(task, makeReviewRequest({ headSha: "def456", ciState: "running" }), noDiffFetch),
+      { kind: "noop", phase: "waiting_ci" },
+    );
+  });
+
+  it("still fixes failing CI before merging with a stored approval", async () => {
+    const task = approvedTask("abc123", {}, "def456");
+    const decision = await decide(task, makeReviewRequest({ headSha: "def456", ciState: "failed" }), noDiffFetch);
+    assert.equal(decision.kind, "spawn");
+    assert.equal((decision as { step: string }).step, "fix_ci");
+  });
+
+  it("still reviews a changed head before carrying a stored approval onto it", async () => {
+    const task = approvedTask("abc123", { lastReviewedSha: "abc123", lastReviewedDiffHash: REVIEWED_DIFF });
+    assert.deepEqual(await decide(task, makeReviewRequest({ headSha: "def456" }), changedDiff()), {
+      kind: "spawn",
+      step: "review",
+      headShaBefore: "def456",
+      diffHashBefore: CHANGED_DIFF,
+    });
+  });
+
+  it("still addresses unresolved threads before merging with a stored approval", async () => {
+    const task = approvedTask("abc123", {}, "def456");
+    const decision = await decide(
+      task,
+      makeReviewRequest({ headSha: "def456", hasUnresolvedComments: true }),
+      noDiffFetch,
+    );
+    assert.equal(decision.kind, "spawn");
+    assert.equal((decision as { step: string }).step, "address_comments");
+  });
+
+  it("still rebases before merging with a stored approval", async () => {
+    const task = approvedTask("abc123", { repoSource: "gitlab" });
+    assert.deepEqual(
+      await decide(task, makeReviewRequest({ headSha: "def456", needsRebase: true }), noDiffFetch),
+      { kind: "forge_rebase", headSha: "def456" },
+    );
+  });
+
+  it("ignores a forge approval given before CRC last cancelled the stored approval", async () => {
+    const task = makeLinkedTask({
+      lastReviewedSha: "abc123",
+      lastReviewedDiffHash: REVIEWED_DIFF,
+      approvalCancelledAt: "2026-08-20T12:00:00.000Z",
+    });
+    assert.deepEqual(
+      await decide(task, makeReviewRequest({ humanApprovedAt: "2026-08-20T11:00:00.000Z" }), noDiffFetch),
+      { kind: "noop", phase: "waiting_approval" },
+    );
+  });
+
+  it("records a forge approval given after CRC last cancelled the stored approval", async () => {
+    const task = makeLinkedTask({
+      lastReviewedSha: "abc123",
+      lastReviewedDiffHash: REVIEWED_DIFF,
+      approvalCancelledAt: "2026-08-20T12:00:00.000Z",
+    });
+    assert.deepEqual(
+      await decide(task, makeReviewRequest({ humanApprovedAt: "2026-08-20T12:30:00.000Z" }), noDiffFetch),
+      { kind: "record_approval", headSha: "abc123", diffHash: REVIEWED_DIFF },
+    );
   });
 });
 
@@ -677,7 +941,7 @@ describe("decide: review/address_comments cycle cap", () => {
       {
         kind: "spawn",
         step: "address_comments",
-        headShaBefore: null,
+        headShaBefore: "abc123",
         diffHashBefore: null,
       },
     );
@@ -690,7 +954,7 @@ describe("decide: review/address_comments cycle cap", () => {
       {
         kind: "spawn",
         step: "address_comments",
-        headShaBefore: null,
+        headShaBefore: "abc123",
         diffHashBefore: null,
       },
     );
@@ -704,7 +968,7 @@ describe("decide: review/address_comments cycle cap", () => {
       {
         kind: "spawn",
         step: "address_comments",
-        headShaBefore: null,
+        headShaBefore: "abc123",
         diffHashBefore: null,
       },
     );
@@ -719,7 +983,7 @@ describe("decide: review/address_comments cycle cap", () => {
       {
         kind: "spawn",
         step: "address_comments",
-        headShaBefore: null,
+        headShaBefore: "abc123",
         diffHashBefore: null,
       },
     );
@@ -730,7 +994,7 @@ describe("decide: review/address_comments cycle cap", () => {
     assert.deepEqual(await decide(task, makeReviewRequest({ hasConflicts: true }), noDiffFetch), {
       kind: "spawn",
       step: "rebase",
-      headShaBefore: null,
+      headShaBefore: "abc123",
       diffHashBefore: null,
     });
   });
@@ -752,7 +1016,7 @@ describe("decide: review/address_comments cycle cap", () => {
       {
         kind: "spawn",
         step: "address_comments",
-        headShaBefore: null,
+        headShaBefore: "abc123",
         diffHashBefore: null,
       },
     );
@@ -864,7 +1128,7 @@ describe("decide: multi-stage tasks", () => {
     assert.deepEqual(await decide(task, makeReviewRequest({ ciState: "failed" }), noDiffFetch), {
       kind: "spawn",
       step: "fix_ci",
-      headShaBefore: null,
+      headShaBefore: "abc123",
       diffHashBefore: null,
     });
   });
@@ -878,5 +1142,460 @@ describe("decide: multi-stage tasks", () => {
     const decision = await decide(task, null, noDiffFetch);
     assert.equal(decision.kind, "fail");
     assert.match(decision.kind === "fail" ? decision.reason : "", /this stage's failure/);
+  });
+});
+
+describe("decide: a task attached to an existing PR/MR", () => {
+  const attached = (): Task =>
+    makeNewTask(
+      "acme/widgets",
+      "github",
+      makeTask().configByStep,
+      {
+        workItem: makeTask().workItem!,
+        reviewRequest: { id: "12", url: "https://github.com/acme/widgets/pull/12", sourceBranch: "feature" },
+      },
+      new Date("2026-08-20T10:00:00.000Z"),
+    );
+
+  it("waits for CI rather than implementing", async () => {
+    assert.deepEqual(await decide(attached(), makeReviewRequest({ ciState: "running" }), noDiffFetch), {
+      kind: "noop",
+      phase: "waiting_ci",
+    });
+  });
+
+  it("fixes failing CI", async () => {
+    assert.deepEqual(await decide(attached(), makeReviewRequest({ ciState: "failed" }), noDiffFetch), {
+      kind: "spawn",
+      step: "fix_ci",
+      headShaBefore: "abc123",
+      diffHashBefore: null,
+    });
+  });
+
+  it("rebases a conflicting PR/MR", async () => {
+    assert.deepEqual(await decide(attached(), makeReviewRequest({ hasConflicts: true }), noDiffFetch), {
+      kind: "spawn",
+      step: "rebase",
+      headShaBefore: "abc123",
+      diffHashBefore: null,
+    });
+  });
+
+  it("reviews a green, up-to-date PR/MR it has never reviewed", async () => {
+    assert.deepEqual(await decide(attached(), makeReviewRequest(), changedDiff()), {
+      kind: "spawn",
+      step: "review",
+      headShaBefore: "abc123",
+      diffHashBefore: CHANGED_DIFF,
+    });
+  });
+
+  it("never spawns implement or create_issue, whatever the forge state", async () => {
+    const states = [
+      makeReviewRequest(),
+      makeReviewRequest({ ciState: "pending" }),
+      makeReviewRequest({ ciState: "failed" }),
+      makeReviewRequest({ ciState: "none" }),
+      makeReviewRequest({ needsRebase: true }),
+      makeReviewRequest({ mergeStateKnown: false }),
+      makeReviewRequest({ hasUnresolvedComments: true }),
+      makeReviewRequest({ humanApprovedAt: "2026-08-20T09:00:00.000Z" }),
+    ];
+    for (const state of states) {
+      const decision = await decide(attached(), state, changedDiff());
+      assert.ok(
+        decision.kind !== "spawn" || (decision.step !== "implement" && decision.step !== "create_issue"),
+        `${JSON.stringify(state)} led to ${JSON.stringify(decision)}`,
+      );
+    }
+  });
+});
+
+describe("decide: release-candidate stack", () => {
+  const APPROVED_AT = "2026-08-20T11:00:00.000Z";
+  const candidate = { enteredAt: "2026-08-20T11:00:00.000Z", state: "pending" as const, verified: null, landing: null, releasing: null };
+
+  function stackContext(overrides: Partial<StackContext> = {}): StackContext {
+    return {
+      position: "stacked",
+      desiredBase: "parent-branch",
+      parentSettled: true,
+      releaseInProgress: false,
+      mainTipSha: async () => "main-tip",
+      sameTree: async () => false,
+      mergesBySquash: async () => false,
+      now: () => NOW,
+      ...overrides,
+    };
+  }
+
+  function reviewed(overrides: Partial<Task> = {}): Task {
+    return makeLinkedTask({
+      lastReviewedSha: "abc123",
+      lastReviewedDiffHash: REVIEWED_DIFF,
+      releaseCandidate: candidate,
+      ...overrides,
+    });
+  }
+
+  it("retargets a stacked PR/MR onto its parent's branch once the parent has settled", async () => {
+    assert.deepEqual(await decide(reviewed(), makeReviewRequest(), noDiffFetch, stackContext()), {
+      kind: "retarget",
+      branch: "parent-branch",
+    });
+  });
+
+  it("waits to retarget while the parent is still changing", async () => {
+    assert.deepEqual(
+      await decide(reviewed(), makeReviewRequest(), noDiffFetch, stackContext({ parentSettled: false })),
+      { kind: "noop", phase: "waiting_release" },
+    );
+  });
+
+  it("rebases a stacked GitHub PR through the forge instead of an agent", async () => {
+    const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch", needsRebase: true });
+    assert.deepEqual(await decide(reviewed(), reviewRequest, noDiffFetch, stackContext()), {
+      kind: "forge_rebase",
+      headSha: "abc123",
+    });
+  });
+
+  it("holds a stale stacked PR/MR back until its parent has settled", async () => {
+    const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch", needsRebase: true });
+    assert.deepEqual(
+      await decide(reviewed(), reviewRequest, noDiffFetch, stackContext({ parentSettled: false })),
+      { kind: "noop", phase: "waiting_release" },
+    );
+  });
+
+  it("still fixes a stacked PR/MR's own failing CI while its parent is unsettled", async () => {
+    const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch", ciState: "failed" });
+    const decision = await decide(reviewed(), reviewRequest, noDiffFetch, stackContext({ parentSettled: false }));
+    assert.deepEqual(decision, { kind: "spawn", step: "fix_ci", headShaBefore: "abc123", diffHashBefore: null });
+  });
+
+  it("spawns a rebase agent on conflicts with the parent's branch", async () => {
+    const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch", hasConflicts: true });
+    const decision = await decide(reviewed(), reviewRequest, noDiffFetch, stackContext());
+    assert.deepEqual(decision, { kind: "spawn", step: "rebase", headShaBefore: "abc123", diffHashBefore: null });
+  });
+
+  it("spawns a rebase agent for a pending restack even when the forge reports the branch as current", async () => {
+    const task = reviewed({ restack: { excludeBranches: ["removed-branch"], requestedAt: "2026-08-20T09:00:00.000Z", agentRequired: true } });
+    const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch" });
+    const decision = await decide(task, reviewRequest, noDiffFetch, stackContext());
+    assert.deepEqual(decision, { kind: "spawn", step: "rebase", headShaBefore: "abc123", diffHashBefore: null });
+  });
+
+  it("lets the forge rebase a member whose pending restack only chooses the agent's prompt", async () => {
+    const task = reviewed({ restack: { excludeBranches: ["merged-branch"], requestedAt: "2026-08-20T09:00:00.000Z", agentRequired: false } });
+    const stack = stackContext({ position: "bottom", desiredBase: "main" });
+    assert.deepEqual(await decide(task, makeReviewRequest({ needsRebase: true }), noDiffFetch, stack), {
+      kind: "forge_rebase",
+      headSha: "abc123",
+    });
+    assert.deepEqual(await decide(task, makeReviewRequest({ hasConflicts: true, needsRebase: true }), noDiffFetch, stack), {
+      kind: "spawn",
+      step: "rebase",
+      headShaBefore: "abc123",
+      diffHashBefore: null,
+    });
+  });
+
+  it("retargets a task removed from the stack back onto the main branch", async () => {
+    const task = reviewed({ releaseCandidate: null, restack: { excludeBranches: ["parent-branch"], requestedAt: "2026-08-20T09:00:00.000Z", agentRequired: true } });
+    const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch" });
+    const decision = await decide(
+      task,
+      reviewRequest,
+      noDiffFetch,
+      stackContext({ position: "standalone", desiredBase: "main" }),
+    );
+    assert.deepEqual(decision, { kind: "retarget", branch: "main" });
+  });
+
+  describe("while a release is draining", () => {
+    const draining = (overrides: Partial<StackContext> = {}) =>
+      stackContext({ position: "standalone", desiredBase: null, releaseInProgress: true, ...overrides });
+    const outsider = (overrides: Partial<Task> = {}) => reviewed({ releaseCandidate: null, ...overrides });
+    const HELD = { kind: "noop", phase: "waiting_release" };
+
+    it("does not send a rebase agent to a GitHub task outside the stack", async () => {
+      const reviewRequest = makeReviewRequest({ needsRebase: true });
+      assert.deepEqual(await decide(outsider(), reviewRequest, noDiffFetch, draining()), HELD);
+      assert.deepEqual(await decide(outsider(), reviewRequest, noDiffFetch, draining({ releaseInProgress: false })), {
+        kind: "spawn",
+        step: "rebase",
+        headShaBefore: "abc123",
+        diffHashBefore: null,
+      });
+    });
+
+    it("does not forge-rebase a GitLab task outside the stack", async () => {
+      const reviewRequest = makeReviewRequest({ needsRebase: true });
+      assert.deepEqual(await decide(outsider({ repoSource: "gitlab" }), reviewRequest, noDiffFetch, draining()), HELD);
+    });
+
+    it("does not send an agent to resolve conflicts or to restack either", async () => {
+      assert.deepEqual(await decide(outsider(), makeReviewRequest({ hasConflicts: true }), noDiffFetch, draining()), HELD);
+      const restack = { excludeBranches: ["feature-9"], requestedAt: APPROVED_AT, agentRequired: true };
+      assert.deepEqual(
+        await decide(outsider({ restack }), makeReviewRequest(), noDiffFetch, draining({ desiredBase: "main" })),
+        HELD,
+      );
+    });
+
+    it("does not rebase a stale task whose CI is still running", async () => {
+      const reviewRequest = makeReviewRequest({ needsRebase: true, ciState: "running" });
+      assert.deepEqual(await decide(outsider(), reviewRequest, noDiffFetch, draining()), HELD);
+    });
+
+    it("keeps a held task that is waiting on approval labelled that way", async () => {
+      const reviewRequest = makeReviewRequest({ needsRebase: true });
+      const waiting = outsider({ phase: "waiting_approval" });
+      assert.deepEqual(await decide(waiting, reviewRequest, noDiffFetch, draining()), { kind: "noop", phase: "waiting_approval" });
+    });
+
+    it("replaces a held task's stale waiting-on-CI label", async () => {
+      const reviewRequest = makeReviewRequest({ needsRebase: true });
+      assert.deepEqual(await decide(outsider({ phase: "waiting_ci" }), reviewRequest, noDiffFetch, draining()), HELD);
+    });
+
+    it("holds a task that joined the stack after the release started", async () => {
+      const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch", needsRebase: true });
+      const stack = stackContext({ releaseInProgress: true });
+      assert.deepEqual(await decide(reviewed(), reviewRequest, noDiffFetch, stack), HELD);
+    });
+
+    it("still rebases a member of the release itself", async () => {
+      const releasing = reviewed({ releaseCandidate: { ...candidate, releasing: { startedAt: APPROVED_AT } } });
+      const reviewRequest = makeReviewRequest({ needsRebase: true });
+      const stack = stackContext({ position: "bottom", desiredBase: "main", releaseInProgress: true });
+      assert.deepEqual(await decide(releasing, reviewRequest, noDiffFetch, stack), { kind: "forge_rebase", headSha: "abc123" });
+    });
+
+    it("leaves CI fixing, review and comment handling of an up-to-date task alone", async () => {
+      assert.equal((await decide(outsider(), makeReviewRequest({ ciState: "failed" }), noDiffFetch, draining())).kind, "spawn");
+      const unreviewed = outsider({ lastReviewedSha: null });
+      assert.deepEqual(await decide(unreviewed, makeReviewRequest(), async () => "new-diff", draining()), {
+        kind: "spawn",
+        step: "review",
+        headShaBefore: "abc123",
+        diffHashBefore: "new-diff",
+      });
+      const commented = makeReviewRequest({ hasUnresolvedComments: true });
+      assert.deepEqual(await decide(outsider(), commented, noDiffFetch, draining()), {
+        kind: "spawn",
+        step: "address_comments",
+        headShaBefore: "abc123",
+        diffHashBefore: null,
+      });
+    });
+  });
+
+  describe("landing straight after the parent merged", () => {
+    const landed = (overrides: Partial<Task> = {}) =>
+      reviewed({
+        releaseCandidate: { ...candidate, landing: { mainSha: "main-tip", headSha: "abc123", refusedHeadSha: null }, releasing: { startedAt: APPROVED_AT } },
+        approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: REVIEWED_DIFF, carriesTo: null, rebasingFrom: null },
+        ...overrides,
+      });
+    const bottom = (overrides: Partial<StackContext> = {}) =>
+      stackContext({ position: "bottom", desiredBase: "main", ...overrides });
+    const stale = (overrides: Partial<RepoReviewRequest> = {}) =>
+      makeReviewRequest({ needsRebase: true, ciState: "running", humanApprovedAt: APPROVED_AT, ...overrides });
+
+    it("merges without rebasing or waiting for CI while main is still the parent's merge", async () => {
+      assert.deepEqual(await decide(landed(), stale(), noDiffFetch, bottom()), { kind: "merge" });
+    });
+
+    it("ignores the landing of a task that is not part of a release in progress", async () => {
+      const idle = landed({
+        releaseCandidate: { ...candidate, landing: { mainSha: "main-tip", headSha: "abc123", refusedHeadSha: null }, releasing: null },
+      });
+      assert.deepEqual(await decide(idle, stale(), noDiffFetch, bottom()), { kind: "forge_rebase", headSha: "abc123" });
+    });
+
+    it("falls back to rebasing when something else landed on main", async () => {
+      const decision = await decide(landed(), stale(), noDiffFetch, bottom({ mainTipSha: async () => "someone-elses" }));
+      assert.deepEqual(decision, { kind: "forge_rebase", headSha: "abc123" });
+    });
+
+    it("falls back when the branch moved after it was verified", async () => {
+      const decision = await decide(landed(), stale({ headSha: "def456" }), noDiffFetch, bottom());
+      assert.deepEqual(decision, { kind: "forge_rebase", headSha: "def456" });
+    });
+
+    it("does not land onto main while it conflicts", async () => {
+      const decision = await decide(landed(), stale({ hasConflicts: true }), noDiffFetch, bottom());
+      assert.deepEqual(decision, { kind: "spawn", step: "rebase", headShaBefore: "abc123", diffHashBefore: null });
+    });
+
+    const sameTreeAs = (...pair: string[]) => async (shaA: string, shaB: string) => {
+      assert.deepEqual([shaA, shaB], pair);
+      return true;
+    };
+    const squashing = (overrides: Partial<StackContext> = {}) => bottom({ mergesBySquash: async () => true, ...overrides });
+    const refusedAt = (refusedHeadSha: string, overrides: Partial<Task> = {}) =>
+      landed({
+        releaseCandidate: {
+          ...candidate,
+          landing: { mainSha: "main-tip", headSha: "abc123", refusedHeadSha },
+          releasing: { startedAt: APPROVED_AT },
+        },
+        ...overrides,
+      });
+    const RESTACK: TaskDecision = { kind: "forge_restack", headSha: "abc123", ontoSha: "main-tip" };
+    const REBASE_AGENT: TaskDecision = { kind: "spawn", step: "rebase", headShaBefore: "abc123", diffHashBefore: null };
+
+    it("lands a head whose commit changed but whose tree is the verified one, without waiting for CI", async () => {
+      const stack = bottom({ sameTree: sameTreeAs("abc123", "def456") });
+      const decision = await decide(landed(), stale({ headSha: "def456" }), async () => REVIEWED_DIFF, stack);
+      assert.deepEqual(decision, { kind: "mark_reviewed", headSha: "def456", diffHash: REVIEWED_DIFF });
+
+      const reapproved = landed({
+        lastReviewedSha: "def456",
+        approval: { approvedAt: APPROVED_AT, headSha: "def456", diffHash: REVIEWED_DIFF, carriesTo: null, rebasingFrom: null },
+      });
+      assert.deepEqual(await decide(reapproved, stale({ headSha: "def456" }), noDiffFetch, stack), { kind: "merge" });
+    });
+
+    it("does not compare trees once something else landed on main", async () => {
+      const stack = bottom({
+        mainTipSha: async () => "someone-elses",
+        sameTree: async () => {
+          throw new Error("sameTree should not have been called");
+        },
+      });
+      const decision = await decide(landed(), stale({ headSha: "def456" }), noDiffFetch, stack);
+      assert.deepEqual(decision, { kind: "forge_rebase", headSha: "def456" });
+    });
+
+    it("restacks a conflicting member on the forge when it squashes on GitHub", async () => {
+      assert.deepEqual(await decide(landed(), stale({ hasConflicts: true }), noDiffFetch, squashing()), RESTACK);
+    });
+
+    it("restacks a member the forge refused to merge at this head when it squashes on GitHub", async () => {
+      assert.deepEqual(await decide(refusedAt("abc123"), stale(), noDiffFetch, squashing()), RESTACK);
+    });
+
+    it("retries the merge of a refused member that is neither conflicting nor behind, instead of restacking it", async () => {
+      const upToDate = stale({ needsRebase: false });
+      assert.deepEqual(await decide(refusedAt("abc123"), upToDate, noDiffFetch, squashing()), { kind: "merge" });
+    });
+
+    it("restacks a conflicting head that differs from the verified one only by commit", async () => {
+      const stack = squashing({ sameTree: sameTreeAs("abc123", "def456") });
+      const decision = await decide(landed(), stale({ headSha: "def456", hasConflicts: true }), noDiffFetch, stack);
+      assert.deepEqual(decision, { kind: "forge_restack", headSha: "def456", ontoSha: "main-tip" });
+    });
+
+    it("falls back to a rebase for a refused member where it cannot restack", async () => {
+      const decision = await decide(refusedAt("abc123"), stale(), noDiffFetch, bottom());
+      assert.deepEqual(decision, { kind: "forge_rebase", headSha: "abc123" });
+    });
+
+    it("still lands a head other than the one the forge refused", async () => {
+      assert.deepEqual(await decide(refusedAt("before-restack"), stale(), noDiffFetch, squashing()), { kind: "merge" });
+    });
+
+    it("restacks only once: a restacked head that still conflicts goes to a rebase agent", async () => {
+      const decision = await decide(refusedAt("before-restack"), stale({ hasConflicts: true }), noDiffFetch, squashing());
+      assert.deepEqual(decision, REBASE_AGENT);
+    });
+
+    for (const [name, mergesBySquash] of [["merge commits or rebases", false], ["squashes", true]] as const) {
+      it(`does not restack a conflicting GitLab member when the forge ${name}`, async () => {
+        const stack = bottom({ mergesBySquash: async () => mergesBySquash });
+        const decision = await decide(landed({ repoSource: "gitlab" }), stale({ hasConflicts: true }), noDiffFetch, stack);
+        assert.deepEqual(decision, REBASE_AGENT);
+      });
+    }
+
+    it("does not restack when the forge does not squash", async () => {
+      assert.deepEqual(await decide(landed(), stale({ hasConflicts: true }), noDiffFetch, bottom()), REBASE_AGENT);
+    });
+
+    it("does not restack once something else landed on main", async () => {
+      const stack = squashing({ mainTipSha: async () => "someone-elses" });
+      assert.deepEqual(await decide(landed(), stale({ hasConflicts: true }), noDiffFetch, stack), REBASE_AGENT);
+    });
+
+    it("does not restack a head whose tree is not the verified one", async () => {
+      const decision = await decide(landed(), stale({ headSha: "def456", hasConflicts: true }), noDiffFetch, squashing());
+      assert.deepEqual(decision, { ...REBASE_AGENT, headShaBefore: "def456" });
+    });
+
+    it("does not restack a member that is not part of a release in progress", async () => {
+      const idle = landed({
+        releaseCandidate: { ...candidate, landing: { mainSha: "main-tip", headSha: "abc123", refusedHeadSha: null }, releasing: null },
+      });
+      assert.deepEqual(await decide(idle, stale({ hasConflicts: true }), noDiffFetch, squashing()), REBASE_AGENT);
+    });
+
+    it("does not restack a member that is not the bottom of the chain", async () => {
+      const stack = squashing({ position: "stacked", desiredBase: "main" });
+      assert.deepEqual(await decide(landed(), stale({ hasConflicts: true }), noDiffFetch, stack), REBASE_AGENT);
+    });
+
+    it("does not restack while the forge has not settled the merge state", async () => {
+      const decision = await decide(landed(), stale({ hasConflicts: true, mergeStateKnown: false }), noDiffFetch, squashing());
+      assert.deepEqual(decision, { kind: "noop", phase: "waiting_ci" });
+    });
+
+    it("holds the restack owed by a releasing member above the bottom until its turn to land", async () => {
+      const restack = { excludeBranches: ["merged-branch"], requestedAt: APPROVED_AT, agentRequired: true };
+      const stack = stackContext({ releaseInProgress: true });
+      const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch" });
+      assert.deepEqual(await decide(landed({ restack }), reviewRequest, noDiffFetch, stack), {
+        kind: "noop",
+        phase: "waiting_release",
+      });
+      const idle = reviewed({ restack });
+      assert.deepEqual(await decide(idle, reviewRequest, noDiffFetch, stackContext()), REBASE_AGENT);
+    });
+
+    it("holds a releasing member above the bottom whose pending restack needs no agent from the forge rebase too", async () => {
+      const restack = { excludeBranches: ["merged-branch"], requestedAt: APPROVED_AT, agentRequired: false };
+      const stack = stackContext({ releaseInProgress: true });
+      const reviewRequest = makeReviewRequest({ targetBranch: "parent-branch", needsRebase: true });
+      assert.deepEqual(await decide(landed({ restack }), reviewRequest, noDiffFetch, stack), {
+        kind: "noop",
+        phase: "waiting_release",
+      });
+    });
+
+    it("still waits for approval when it has none", async () => {
+      const decision = await decide(landed({ approval: null }), stale({ humanApprovedAt: null }), noDiffFetch, bottom());
+      assert.deepEqual(decision, { kind: "noop", phase: "waiting_approval" });
+    });
+
+    it("still addresses comments left since it was verified", async () => {
+      const decision = await decide(landed(), stale({ hasUnresolvedComments: true }), noDiffFetch, bottom());
+      assert.deepEqual(decision, {
+        kind: "spawn",
+        step: "address_comments",
+        headShaBefore: "abc123",
+        diffHashBefore: null,
+      });
+    });
+  });
+
+  it("fails an approved fork PR/MR instead of adding it to the stack", async () => {
+    const task = reviewed({ releaseCandidate: null });
+    const decision = await decide(task, makeReviewRequest({ fromFork: true, humanApprovedAt: APPROVED_AT }), noDiffFetch);
+    assert.equal(decision.kind, "fail");
+    assert.match((decision as { reason: string }).reason, /comes from a fork/);
+  });
+
+  it("reports which decisions mean the PR/MR is green, current and reviewed", () => {
+    assert.equal(reachedApprovalStage({ kind: "merge" }), true);
+    assert.equal(reachedApprovalStage({ kind: "revoke_approval" }), true);
+    assert.equal(reachedApprovalStage({ kind: "noop", phase: "waiting_approval" }), true);
+    assert.equal(reachedApprovalStage({ kind: "noop", phase: "waiting_ci" }), false);
+    assert.equal(reachedApprovalStage({ kind: "noop", phase: "waiting_release" }), false);
+    assert.equal(reachedApprovalStage({ kind: "forge_rebase", headSha: "abc123" }), false);
   });
 });

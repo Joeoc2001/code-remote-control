@@ -1,4 +1,4 @@
-import type { ConfigSummary, TaskStep } from "../types";
+import { AGENT_DISPLAY_NAMES, type ConfigSummary, type TaskStep } from "../types";
 import { TASK_STEP_LABELS } from "./taskStepLabels";
 
 interface ConfigStepPickerProps {
@@ -13,11 +13,55 @@ interface ConfigStepPickerProps {
   label?: string;
 }
 
+interface ConfigStepGridProps {
+  configs: ConfigSummary[];
+  steps: readonly TaskStep[];
+  configByStep: Partial<Record<TaskStep, string>>;
+  fallback: string;
+  onChange: (configByStep: Partial<Record<TaskStep, string>>) => void;
+}
+
+export function configOptionLabel(config: ConfigSummary): string {
+  return `${config.name} · ${AGENT_DISPLAY_NAMES[config.agent]}`;
+}
+
 export function pickConfigOverrides(
   steps: readonly TaskStep[],
   configByStep: Partial<Record<TaskStep, string>>,
 ): Partial<Record<TaskStep, string>> {
   return Object.fromEntries(steps.flatMap((step) => (configByStep[step] ? [[step, configByStep[step]]] : [])));
+}
+
+export function ConfigStepGrid({ configs, steps, configByStep, fallback, onChange }: ConfigStepGridProps) {
+  const knownNames = new Set(configs.map((c) => c.name));
+  return (
+    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 border border-slate-700 rounded-lg p-3">
+      {steps.map((step) => {
+        const value = configByStep[step] ?? fallback;
+        return (
+          <label key={step} className="text-xs text-slate-400">
+            {TASK_STEP_LABELS[step]}
+            <select
+              value={value}
+              onChange={(e) => onChange({ ...configByStep, [step]: e.target.value })}
+              className="mt-1 w-full bg-slate-800 border border-slate-700 text-slate-100 rounded-lg px-2 py-1.5 text-sm"
+            >
+              {!knownNames.has(value) && (
+                <option value={value} disabled>
+                  {value} · missing
+                </option>
+              )}
+              {configs.map((c) => (
+                <option key={c.name} value={c.name}>
+                  {configOptionLabel(c)}
+                </option>
+              ))}
+            </select>
+          </label>
+        );
+      })}
+    </div>
+  );
 }
 
 export default function ConfigStepPicker({
@@ -42,7 +86,7 @@ export default function ConfigStepPicker({
         >
           {configs.map((c) => (
             <option key={c.name} value={c.name}>
-              {c.name}
+              {configOptionLabel(c)}
             </option>
           ))}
         </select>
@@ -55,23 +99,14 @@ export default function ConfigStepPicker({
         {customised ? "▾ Customise per step" : "▸ Customise per step"}
       </button>
       {customised && (
-        <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-2 border border-slate-700 rounded-lg p-3">
-          {steps.map((step) => (
-            <label key={step} className="text-xs text-slate-400">
-              {TASK_STEP_LABELS[step]}
-              <select
-                value={configByStep[step] ?? configName}
-                onChange={(e) => onConfigByStepChange({ ...configByStep, [step]: e.target.value })}
-                className="mt-1 w-full bg-slate-800 border border-slate-700 text-slate-100 rounded-lg px-2 py-1.5 text-sm"
-              >
-                {configs.map((c) => (
-                  <option key={c.name} value={c.name}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ))}
+        <div className="mt-2">
+          <ConfigStepGrid
+            configs={configs}
+            steps={steps}
+            configByStep={configByStep}
+            fallback={configName}
+            onChange={onConfigByStepChange}
+          />
         </div>
       )}
     </div>

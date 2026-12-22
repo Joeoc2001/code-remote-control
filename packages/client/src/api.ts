@@ -1,7 +1,10 @@
 import type {
+  AttachableReviewRequest,
   ManagedContainer,
   ConfigSummary,
+  ConfigTemplate,
   CreateQuickPromptRequest,
+  CreateTaskFromReviewRequestRequest,
   CreateTaskFromTextRequest,
   CreateTasksRequest,
   CreateTasksResponse,
@@ -15,10 +18,14 @@ import type {
   InstanceStatus,
   LaunchQuickPromptRequest,
   QuickPrompt,
+  ReleaseNowRequest,
+  SaveConfigTemplateRequest,
   Task,
   UpdateQuickPromptRequest,
   UpdateTaskRequest,
 } from "./types";
+import { openEventStream } from "./eventStream";
+import { createTelemetry, type Telemetry } from "./telemetry";
 
 const BASE = "/api";
 
@@ -163,7 +170,7 @@ export async function createTasks(request: CreateTasksRequest): Promise<CreateTa
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(request),
   });
-  if (!res.ok && res.status !== 207 && res.status !== 409) throw new Error("Failed to create tasks");
+  if (!res.ok && res.status !== 207 && res.status !== 409) throw new Error(await errorMessage(res, "Failed to create tasks"));
   return res.json();
 }
 
@@ -173,12 +180,32 @@ export async function createTaskFromText(request: CreateTaskFromTextRequest): Pr
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(request),
   });
-  if (!res.ok) throw new Error("Failed to create task from text");
+  if (!res.ok) throw new Error(await errorMessage(res, "Failed to create task from text"));
   return res.json();
 }
 
 function repoQuery(repoFullName: string, repoSource: RepoSource): string {
   return new URLSearchParams({ repoFullName, repoSource }).toString();
+}
+
+export async function fetchAttachableReviewRequests(
+  repoFullName: string,
+  repoSource: RepoSource,
+): Promise<AttachableReviewRequest[]> {
+  const res = await fetch(`${BASE}/attachable-review-requests?${repoQuery(repoFullName, repoSource)}`);
+  if (!res.ok) throw new Error(await errorMessage(res, "Failed to fetch attachable PRs/MRs"));
+  const data = (await res.json()) as { items: AttachableReviewRequest[] };
+  return data.items;
+}
+
+export async function createTaskFromReviewRequest(request: CreateTaskFromReviewRequestRequest): Promise<Task> {
+  const res = await fetch(`${BASE}/tasks/from-review-request`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+  if (!res.ok) throw new Error(await errorMessage(res, "Failed to attach task to PR/MR"));
+  return res.json();
 }
 
 export async function fetchQuickPrompts(repoFullName: string, repoSource: RepoSource): Promise<QuickPrompt[]> {
@@ -210,6 +237,37 @@ async function errorMessage(res: Response, fallback: string): Promise<string> {
   } catch {
     return fallback;
   }
+}
+
+export async function fetchConfigTemplates(): Promise<ConfigTemplate[]> {
+  const res = await fetch(`${BASE}/config-templates`);
+  if (!res.ok) throw new Error(await errorMessage(res, "Failed to fetch configuration templates"));
+  return res.json();
+}
+
+export async function createConfigTemplate(request: SaveConfigTemplateRequest): Promise<ConfigTemplate> {
+  const res = await fetch(`${BASE}/config-templates`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+  if (!res.ok) throw new Error(await errorMessage(res, "Failed to create configuration template"));
+  return res.json();
+}
+
+export async function updateConfigTemplate(id: string, request: SaveConfigTemplateRequest): Promise<ConfigTemplate> {
+  const res = await fetch(`${BASE}/config-templates/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+  if (!res.ok) throw new Error(await errorMessage(res, "Failed to update configuration template"));
+  return res.json();
+}
+
+export async function deleteConfigTemplate(id: string): Promise<void> {
+  const res = await fetch(`${BASE}/config-templates/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!res.ok) throw new Error(await errorMessage(res, "Failed to delete configuration template"));
 }
 
 export async function updateQuickPrompt(id: string, patch: UpdateQuickPromptRequest): Promise<QuickPrompt> {
@@ -247,6 +305,19 @@ export async function updateTask(id: string, patch: UpdateTaskRequest): Promise<
   return res.json();
 }
 
+export async function releaseCandidatesNow(request: ReleaseNowRequest): Promise<Task[]> {
+  const res = await fetch(`${BASE}/release-candidates/release`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || "Failed to start the release");
+  }
+  return res.json();
+}
+
 export async function deleteTask(id: string): Promise<void> {
   const res = await fetch(`${BASE}/tasks/${id}`, { method: "DELETE" });
   if (!res.ok) throw new Error("Failed to delete task");
@@ -275,48 +346,55 @@ export interface EventHandlers {
   onConnectionError?: (connected: boolean) => void;
 }
 
+const TELEMETRY_REQUEST_TIMEOUT_MS = 10000;
+
+const TELEMETRY_SESSION_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+let telemetry: Telemetry | null = null;
+
+function getTelemetry(): Telemetry {
+  telemetry ??= createTelemetry({
+    sessionId: TELEMETRY_SESSION_ID,
+    userAgent: navigator.userAgent,
+    now: () => Date.now(),
+    context: () => ({ path: location.pathname, visibility: document.visibilityState, online: navigator.onLine }),
+    send: async (batch) => {
+      const res = await fetch(`${BASE}/client-telemetry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(batch),
+        keepalive: true,
+        signal: AbortSignal.timeout(TELEMETRY_REQUEST_TIMEOUT_MS),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    },
+  });
+  return telemetry;
+}
+
 export function subscribeToEvents(handlers: EventHandlers): () => void {
-  const eventSource = new EventSource(`${BASE}/events`);
-  let wasConnected = false;
-
-  eventSource.addEventListener("container-updated", (event) => {
-    handlers.onContainerUpdated?.(JSON.parse(event.data) as ManagedContainer);
-  });
-
-  eventSource.addEventListener("container-removed", (event) => {
-    const { id } = JSON.parse(event.data) as { id: string };
-    handlers.onContainerRemoved?.(id);
-  });
-
-  eventSource.addEventListener("task-updated", (event) => {
-    handlers.onTaskUpdated?.(JSON.parse(event.data) as Task);
-  });
-
-  eventSource.addEventListener("task-removed", (event) => {
-    const { id } = JSON.parse(event.data) as { id: string };
-    handlers.onTaskRemoved?.(id);
-  });
-
-  eventSource.addEventListener("quick-prompt-updated", (event) => {
-    handlers.onQuickPromptUpdated?.(JSON.parse(event.data) as QuickPrompt);
-  });
-
-  eventSource.addEventListener("quick-prompt-removed", (event) => {
-    const { id } = JSON.parse(event.data) as { id: string };
-    handlers.onQuickPromptRemoved?.(id);
-  });
-
-  eventSource.onopen = () => {
-    handlers.onConnectionError?.(true);
-    if (wasConnected && handlers.onReconnect) {
-      handlers.onReconnect();
-    }
-    wasConnected = true;
-  };
-
-  eventSource.onerror = () => {
-    handlers.onConnectionError?.(false);
-  };
-
-  return () => eventSource.close();
+  return openEventStream(
+    {
+      createSource: (sourceId) => new EventSource(`${BASE}/events?${new URLSearchParams({ session: TELEMETRY_SESSION_ID, source: String(sourceId) })}`),
+      window,
+      document,
+      now: () => Date.now(),
+      log: (type, detail) => getTelemetry().record(type, detail),
+    },
+    {
+      "container-updated": (data) => handlers.onContainerUpdated?.(JSON.parse(data) as ManagedContainer),
+      "container-removed": (data) => handlers.onContainerRemoved?.((JSON.parse(data) as { id: string }).id),
+      "task-updated": (data) => handlers.onTaskUpdated?.(JSON.parse(data) as Task),
+      "task-removed": (data) => handlers.onTaskRemoved?.((JSON.parse(data) as { id: string }).id),
+      "quick-prompt-updated": (data) => handlers.onQuickPromptUpdated?.(JSON.parse(data) as QuickPrompt),
+      "quick-prompt-removed": (data) => handlers.onQuickPromptRemoved?.((JSON.parse(data) as { id: string }).id),
+    },
+    {
+      onOpen: (reopened) => {
+        handlers.onConnectionError?.(true);
+        if (reopened) handlers.onReconnect?.();
+      },
+      onError: () => handlers.onConnectionError?.(false),
+    },
+  );
 }

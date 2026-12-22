@@ -8,12 +8,15 @@ import type {
 import { GITLAB_AGENT_TOKEN, GITLAB_MERGE_TOKEN, loadConfigurations, type ForgeToken } from "../config.js";
 import { hashDiffText } from "./diff-hash.js";
 import { isStdinPlaceholderBody } from "./body.js";
+import { latestTimestamp } from "./timestamp.js";
+import type { RestackTarget, ReviewRequestApproval } from "./index.js";
 
 const MAX_PAGES = 10;
 const CACHE_TTL_MS = 5 * 60 * 1000;
 
 let repoCache: { repos: GitLabRepo[]; fetchedAt: number } | null = null;
 let currentUsernamePromise: Promise<string> | null = null;
+let mergeUsernamePromise: Promise<string> | null = null;
 
 export function isGitLabConfigured(): boolean {
   return GITLAB_AGENT_TOKEN.value.length > 0;
@@ -50,19 +53,31 @@ async function gitlabRequest(
   return response;
 }
 
+async function fetchUsername(token: ForgeToken): Promise<string> {
+  const apiBase = await gitlabApiBase();
+  const response = await gitlabRequest("GET", `${apiBase}/api/v4/user`, undefined, token);
+  const user = (await response.json()) as { username: string };
+  return user.username;
+}
+
 async function fetchCurrentUsername(): Promise<string> {
   if (!currentUsernamePromise) {
-    currentUsernamePromise = (async () => {
-      const apiBase = await gitlabApiBase();
-      const response = await gitlabRequest("GET", `${apiBase}/api/v4/user`);
-      const user = (await response.json()) as { username: string };
-      return user.username;
-    })();
+    currentUsernamePromise = fetchUsername(GITLAB_AGENT_TOKEN);
     currentUsernamePromise.catch(() => {
       currentUsernamePromise = null;
     });
   }
   return currentUsernamePromise;
+}
+
+async function fetchMergeUsername(): Promise<string> {
+  if (!mergeUsernamePromise) {
+    mergeUsernamePromise = fetchUsername(GITLAB_MERGE_TOKEN);
+    mergeUsernamePromise.catch(() => {
+      mergeUsernamePromise = null;
+    });
+  }
+  return mergeUsernamePromise;
 }
 
 export async function fetchRepos(): Promise<GitLabRepo[]> {
@@ -243,24 +258,43 @@ async function fetchDiscussionSummary(
   return summary;
 }
 
-async function fetchApprovedByHuman(
+interface GitLabApproval {
+  username: string;
+  approvedAt: string;
+}
+
+async function fetchApprovals(
+  apiBase: string,
+  encodedProject: string,
+  mergeRequestIid: number | string,
+): Promise<GitLabApproval[]> {
+  const response = await gitlabRequest(
+    "GET",
+    `${apiBase}/api/v4/projects/${encodedProject}/merge_requests/${mergeRequestIid}/approvals`,
+  );
+  const approvals = (await response.json()) as {
+    approved_by: Array<{ user: { username: string }; approved_at?: string }>;
+  };
+  return approvals.approved_by.map((entry) => {
+    if (typeof entry.approved_at !== "string") {
+      throw new Error(`GitLab did not report when ${entry.user.username} approved !${mergeRequestIid}`);
+    }
+    return { username: entry.user.username, approvedAt: entry.approved_at };
+  });
+}
+
+async function fetchHumanApprovedAt(
   apiBase: string,
   encodedProject: string,
   mergeRequestIid: number,
-): Promise<boolean> {
-  const [response, currentUsername] = await Promise.all([
-    gitlabRequest(
-      "GET",
-      `${apiBase}/api/v4/projects/${encodedProject}/merge_requests/${mergeRequestIid}/approvals`,
-    ),
+): Promise<string | null> {
+  const [approvals, currentUsername] = await Promise.all([
+    fetchApprovals(apiBase, encodedProject, mergeRequestIid),
     fetchCurrentUsername(),
   ]);
-
-  const approvals = (await response.json()) as {
-    approved_by: Array<{ user: { username: string } }>;
-  };
-
-  return approvals.approved_by.some((entry) => entry.user.username !== currentUsername);
+  return latestTimestamp(
+    approvals.filter((approval) => approval.username !== currentUsername).map((approval) => approval.approvedAt),
+  );
 }
 
 export interface GitLabMergeRequestDetail {
@@ -269,9 +303,15 @@ export interface GitLabMergeRequestDetail {
   web_url: string;
   description: string | null;
   state: string;
+  source_branch: string;
+  target_branch: string;
+  source_project_id: number;
+  target_project_id: number;
   sha: string;
   has_conflicts: boolean;
   diverged_commits_count?: number;
+  rebase_in_progress?: boolean;
+  merge_error?: string | null;
   detailed_merge_status?: string;
   merge_status?: string;
   head_pipeline: { status: string } | null;
@@ -322,7 +362,7 @@ const UNSETTLED_MERGE_STATUSES = new Set(["checking", "unchecked", "preparing", 
 export function mapMergeRequestDetail(
   detail: GitLabMergeRequestDetail,
   discussions: DiscussionSummary,
-  approvedByHuman: boolean,
+  humanApprovedAt: string | null,
 ): RepoReviewRequest {
   const mergeStatus = detail.detailed_merge_status ?? detail.merge_status ?? "unchecked";
   return {
@@ -333,12 +373,17 @@ export function mapMergeRequestDetail(
     body: detail.description,
     kind: "merge_request",
     state: mapGitLabState(detail.state),
+    sourceBranch: detail.source_branch,
+    targetBranch: detail.target_branch,
+    fromFork: detail.source_project_id !== detail.target_project_id,
     headSha: detail.sha,
     ciState: mapGitLabCiState(detail.head_pipeline?.status ?? null),
     hasConflicts: detail.has_conflicts,
     needsRebase: (detail.diverged_commits_count ?? 0) > 0,
     mergeStateKnown: !UNSETTLED_MERGE_STATUSES.has(mergeStatus),
-    approvedByHuman,
+    rebaseInProgress: detail.rebase_in_progress ?? false,
+    rebaseError: detail.merge_error?.trim() || null,
+    humanApprovedAt,
     hasUnresolvedComments: discussions.hasUnresolvedComments,
     hasPlaceholderComment: discussions.hasPlaceholderComment,
   };
@@ -349,17 +394,17 @@ async function buildMergeRequest(
   encodedProject: string,
   mergeRequestIid: number,
 ): Promise<RepoReviewRequest> {
-  const [detailResponse, discussions, approvedByHuman] = await Promise.all([
+  const [detailResponse, discussions, humanApprovedAt] = await Promise.all([
     gitlabRequest(
       "GET",
-      `${apiBase}/api/v4/projects/${encodedProject}/merge_requests/${mergeRequestIid}?include_diverged_commits_count=true`,
+      `${apiBase}/api/v4/projects/${encodedProject}/merge_requests/${mergeRequestIid}?include_diverged_commits_count=true&include_rebase_in_progress=true`,
     ),
     fetchDiscussionSummary(apiBase, encodedProject, mergeRequestIid),
-    fetchApprovedByHuman(apiBase, encodedProject, mergeRequestIid),
+    fetchHumanApprovedAt(apiBase, encodedProject, mergeRequestIid),
   ]);
 
   const detail = (await detailResponse.json()) as GitLabMergeRequestDetail;
-  return mapMergeRequestDetail(detail, discussions, approvedByHuman);
+  return mapMergeRequestDetail(detail, discussions, humanApprovedAt);
 }
 
 export async function fetchOpenMergeRequests(repoFullName: string): Promise<RepoReviewRequest[]> {
@@ -393,10 +438,85 @@ export async function fetchOpenMergeRequests(repoFullName: string): Promise<Repo
   return items;
 }
 
+interface GitLabMergeRequestListEntry {
+  iid: number;
+  sha: string;
+  source_project_id: number;
+  target_project_id: number;
+}
+
+export async function fetchMergeRequestApprovals(repoFullName: string, ids: string[]): Promise<ReviewRequestApproval[]> {
+  if (!isGitLabConfigured()) return [];
+
+  const apiBase = await gitlabApiBase();
+  const encodedProject = encodeURIComponent(repoFullName);
+  const wanted = new Set(ids);
+  const approvals: ReviewRequestApproval[] = [];
+  let page = 1;
+  const perPage = 100;
+
+  while (page <= MAX_PAGES) {
+    const response = await gitlabRequest(
+      "GET",
+      `${apiBase}/api/v4/projects/${encodedProject}/merge_requests?state=opened&per_page=${perPage}&page=${page}`,
+    );
+
+    const data = (await response.json()) as GitLabMergeRequestListEntry[];
+
+    if (data.length === 0) break;
+
+    const built = await mapWithConcurrency(
+      data.filter((mergeRequest) => wanted.has(String(mergeRequest.iid))),
+      10,
+      async (mergeRequest) => ({
+        id: String(mergeRequest.iid),
+        reference: `!${mergeRequest.iid}`,
+        headSha: mergeRequest.sha,
+        fromFork: mergeRequest.source_project_id !== mergeRequest.target_project_id,
+        humanApprovedAt: await fetchHumanApprovedAt(apiBase, encodedProject, mergeRequest.iid),
+      }),
+    );
+    approvals.push(...built);
+
+    if (data.length < perPage) break;
+    page++;
+  }
+
+  return approvals;
+}
+
 export async function fetchMergeRequest(repoFullName: string, id: string): Promise<RepoReviewRequest> {
   const apiBase = await gitlabApiBase();
   const encodedProject = encodeURIComponent(repoFullName);
   return buildMergeRequest(apiBase, encodedProject, parseInt(id, 10));
+}
+
+export async function fetchMergeRequestClosingReferences(repoFullName: string, id: string): Promise<string[]> {
+  const apiBase = await gitlabApiBase();
+  const mergeRequestUrl = `${apiBase}/api/v4/projects/${encodeURIComponent(repoFullName)}/merge_requests/${id}`;
+  const detailResponse = await gitlabRequest("GET", mergeRequestUrl);
+  const { target_project_id: projectId } = (await detailResponse.json()) as GitLabMergeRequestDetail;
+  if (typeof projectId !== "number") {
+    throw new Error(`GitLab merge request ${repoFullName}!${id} reported no target project id`);
+  }
+
+  const references: string[] = [];
+  const perPage = 100;
+
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const response = await gitlabRequest("GET", `${mergeRequestUrl}/closes_issues?per_page=${perPage}&page=${page}`);
+    const data = (await response.json()) as Array<{ iid?: number; project_id?: number }>;
+
+    for (const issue of data) {
+      if (issue.project_id === projectId && typeof issue.iid === "number") {
+        references.push(`#${issue.iid}`);
+      }
+    }
+
+    if (data.length < perPage) return references;
+  }
+
+  throw new Error(`GitLab merge request ${repoFullName}!${id} closes more than ${MAX_PAGES * perPage} issues`);
 }
 
 export interface GitLabMergeRequestDiff {
@@ -477,14 +597,109 @@ export async function rebaseMergeRequest(repoFullName: string, id: string): Prom
   await gitlabRequest("PUT", `${apiBase}/api/v4/projects/${encodedProject}/merge_requests/${id}/rebase`);
 }
 
-export async function mergeMergeRequest(repoFullName: string, id: string): Promise<void> {
-  const config = await loadConfigurations();
+export async function retargetMergeRequest(repoFullName: string, id: string, branch: string): Promise<void> {
+  const apiBase = await gitlabApiBase();
+  const encodedProject = encodeURIComponent(repoFullName);
+  await gitlabRequest("PUT", `${apiBase}/api/v4/projects/${encodedProject}/merge_requests/${id}`, {
+    target_branch: branch,
+  });
+}
+
+export async function fetchGitLabDefaultBranch(repoFullName: string): Promise<string> {
+  const apiBase = await gitlabApiBase();
+  const response = await gitlabRequest("GET", `${apiBase}/api/v4/projects/${encodeURIComponent(repoFullName)}`);
+  const { default_branch: defaultBranch } = (await response.json()) as { default_branch?: unknown };
+  if (typeof defaultBranch !== "string" || defaultBranch === "") {
+    throw new Error(`GitLab project ${repoFullName} reported no default branch`);
+  }
+  return defaultBranch;
+}
+
+export async function fetchGitLabBranchSha(repoFullName: string, branch: string): Promise<string> {
+  const apiBase = await gitlabApiBase();
+  const response = await gitlabRequest(
+    "GET",
+    `${apiBase}/api/v4/projects/${encodeURIComponent(repoFullName)}/repository/branches/${encodeURIComponent(branch)}`,
+  );
+  const { commit } = (await response.json()) as { commit?: { id?: unknown } };
+  if (typeof commit?.id !== "string" || commit.id === "") {
+    throw new Error(`GitLab branch ${repoFullName}@${branch} reported no commit sha`);
+  }
+  return commit.id;
+}
+
+export async function haveSameGitLabTree(repoFullName: string, shaA: string, shaB: string): Promise<boolean> {
+  const apiBase = await gitlabApiBase();
+  const query = new URLSearchParams({ from: shaA, to: shaB, straight: "true" });
+  const response = await gitlabRequest(
+    "GET",
+    `${apiBase}/api/v4/projects/${encodeURIComponent(repoFullName)}/repository/compare?${query}`,
+  );
+  const { diffs, compare_timeout: timedOut } = (await response.json()) as {
+    diffs?: unknown;
+    compare_timeout?: unknown;
+  };
+  if (!Array.isArray(diffs) || typeof timedOut !== "boolean") {
+    throw new Error(`GitLab comparison of ${repoFullName} ${shaA}..${shaB} reported no diffs or compare_timeout`);
+  }
+  return diffs.length === 0 && !timedOut;
+}
+
+export async function restackMergeRequestOnto(
+  repoFullName: string,
+  id: string,
+  { headSha, ontoSha }: RestackTarget,
+): Promise<string> {
+  throw new Error(
+    `GitLab cannot restack ${repoFullName}!${id} from ${headSha} onto ${ontoSha}: its API cannot create a commit from an existing tree`,
+  );
+}
+
+export async function approveMergeRequest(repoFullName: string, id: string, headSha: string): Promise<void> {
   const apiBase = await gitlabApiBase();
   const encodedProject = encodeURIComponent(repoFullName);
   await gitlabRequest(
+    "POST",
+    `${apiBase}/api/v4/projects/${encodedProject}/merge_requests/${id}/approve`,
+    { sha: headSha },
+    GITLAB_MERGE_TOKEN,
+  );
+}
+
+export async function unapproveMergeRequest(repoFullName: string, id: string): Promise<void> {
+  const apiBase = await gitlabApiBase();
+  const encodedProject = encodeURIComponent(repoFullName);
+  const [approvals, mergeUsername] = await Promise.all([
+    fetchApprovals(apiBase, encodedProject, id),
+    fetchMergeUsername(),
+  ]);
+  if (!approvals.some((approval) => approval.username === mergeUsername)) return;
+  await gitlabRequest(
+    "POST",
+    `${apiBase}/api/v4/projects/${encodedProject}/merge_requests/${id}/unapprove`,
+    undefined,
+    GITLAB_MERGE_TOKEN,
+  );
+}
+
+export async function mergeMergeRequest(repoFullName: string, id: string): Promise<string> {
+  const config = await loadConfigurations();
+  const apiBase = await gitlabApiBase();
+  const encodedProject = encodeURIComponent(repoFullName);
+  const response = await gitlabRequest(
     "PUT",
     `${apiBase}/api/v4/projects/${encodedProject}/merge_requests/${id}/merge`,
     config.merge_method === "squash" ? { squash: true } : undefined,
     GITLAB_MERGE_TOKEN,
   );
+  const merged = (await response.json()) as {
+    merge_commit_sha?: string | null;
+    squash_commit_sha?: string | null;
+    sha?: string | null;
+  };
+  const sha = merged.merge_commit_sha ?? merged.squash_commit_sha ?? merged.sha;
+  if (typeof sha !== "string" || sha === "") {
+    throw new Error(`GitLab merged ${repoFullName}!${id} without reporting the resulting commit sha`);
+  }
+  return sha;
 }

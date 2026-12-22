@@ -1,5 +1,4 @@
 import { Router } from "express";
-import crypto from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,12 +18,16 @@ import {
 import { getForge } from "./forge/index.js";
 import { fetchRepos as fetchGitHubRepos } from "./forge/github.js";
 import { fetchRepos as fetchGitLabRepos, isGitLabConfigured } from "./forge/gitlab.js";
+import { createClientTelemetryRouter } from "./client-telemetry.js";
+import { EVENT_STREAM_HEARTBEAT_MS, createEventStreamRouter } from "./event-stream.js";
+import { createConfigTemplatesRouter } from "./tasks/config-template-routes.js";
 import { createQuickPromptsRouter } from "./tasks/quick-prompt-routes.js";
 import { tasksRouter } from "./tasks/routes.js";
 import {
   broadcastQuickPromptRemoved,
   broadcastQuickPromptUpdated,
   broadcastTaskUpdated,
+  configTemplateStore,
   quickPromptStore,
   taskStore,
 } from "./tasks/runtime.js";
@@ -35,10 +38,20 @@ import type { ContainerCodeStatus, InstanceStatus } from "@crc/container-metadat
 export const router = Router();
 
 router.use(tasksRouter);
+router.use(createClientTelemetryRouter({ now: () => Date.now(), log: (line) => console.log(line) }));
+router.use(
+  createEventStreamRouter({
+    addClient: addSSEClient,
+    removeClient: removeSSEClient,
+    log: (line) => console.log(line),
+    heartbeatMs: EVENT_STREAM_HEARTBEAT_MS,
+  }),
+);
 router.use(
   createQuickPromptsRouter({
     quickPrompts: quickPromptStore,
     tasks: taskStore,
+    templates: configTemplateStore,
     loadConfigurations,
     broadcastQuickPromptUpdated,
     broadcastQuickPromptRemoved,
@@ -46,6 +59,8 @@ router.use(
     now: () => new Date(),
   }),
 );
+
+router.use(createConfigTemplatesRouter({ templates: configTemplateStore, loadConfigurations }));
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -421,7 +436,7 @@ router.get("/api/configs", async (_req, res) => {
     const configs = await loadConfigurations();
     const summary: ConfigSummaryFile = {
       root_domain: configs.root_domain,
-      configurations: configs.configurations.map((c) => ({ name: c.name })),
+      configurations: configs.configurations.map((c) => ({ name: c.name, agent: c.agent })),
     };
     res.json(summary);
   } catch (err) {
@@ -526,23 +541,4 @@ router.get("/api/repo-review-requests", async (req, res) => {
     console.error("Error fetching repo review requests:", err);
     res.status(500).json({ error: "Failed to fetch repository review requests" });
   }
-});
-
-router.get("/api/events", (req, res) => {
-  res.setHeader("Content-Type", "text/event-stream");
-  res.setHeader("Cache-Control", "no-cache");
-  res.setHeader("Connection", "keep-alive");
-  res.flushHeaders();
-
-  const clientId = crypto.randomUUID();
-  addSSEClient({ id: clientId, res });
-
-  const heartbeat = setInterval(() => {
-    res.write(":heartbeat\n\n");
-  }, 30000);
-
-  req.on("close", () => {
-    clearInterval(heartbeat);
-    removeSSEClient(clientId);
-  });
 });

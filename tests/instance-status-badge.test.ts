@@ -53,6 +53,42 @@ const BACKGROUND_CASES: Array<{ id: string; createdAt: string; status: InstanceS
     },
     label: "Waiting on agents",
   },
+  {
+    id: "abab000000000000",
+    createdAt: "2026-08-30T09:00:00.000Z",
+    status: {
+      state: "awaiting-background",
+      pendingTasks: [{ id: "bmd7gpnov", kind: "monitor", label: "Watch the build log" }],
+      updatedAt: UPDATED_AT,
+    },
+    label: "Waiting on shells",
+  },
+  {
+    id: "acac000000000000",
+    createdAt: "2026-08-30T08:59:00.000Z",
+    status: {
+      state: "awaiting-background",
+      pendingTasks: [
+        { id: "bmd7gpnov", kind: "monitor", label: "Watch the build log" },
+        { id: "bq17zaptz", kind: "shell", label: "Wait for the CI run" },
+      ],
+      updatedAt: UPDATED_AT,
+    },
+    label: "Waiting on shells",
+  },
+  {
+    id: "adad000000000000",
+    createdAt: "2026-08-30T08:58:00.000Z",
+    status: {
+      state: "awaiting-background",
+      pendingTasks: [
+        { id: "bmd7gpnov", kind: "monitor", label: "Watch the build log" },
+        { id: "agent-a1b", kind: "agent", label: "Review the diff" },
+      ],
+      updatedAt: UPDATED_AT,
+    },
+    label: "Waiting on background tasks",
+  },
 ];
 
 const stubs: Record<string, unknown> = {
@@ -64,6 +100,7 @@ for (const entry of [...CASES, ...BACKGROUND_CASES]) {
   stubs[`/api/containers/${entry.id}/code-status`] = {
     branch: "main",
     commitSha: "abc123",
+    headSha: "abc123",
     orgName: "example",
     repoName: "repo",
     provider: "github",
@@ -160,7 +197,7 @@ describe("instance status badge", () => {
 
       assert.deepEqual(
         (await badges.allTextContents()).map((text) => text.trim()),
-        ["Waiting", "Finished", "Working", "Waiting on background tasks", "Waiting on shells", "Waiting on agents"],
+        ["Waiting", "Finished", "Working", "Waiting on background tasks", "Waiting on shells", "Waiting on agents", "Waiting on shells", "Waiting on shells", "Waiting on background tasks"],
       );
     } finally {
       await page.close();

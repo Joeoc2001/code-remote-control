@@ -4,6 +4,7 @@ import {
   mapGitHubCiState,
   mapGitHubState,
   mapPullRequestNode,
+  PULL_REQUEST_APPROVALS_QUERY,
   PULL_REQUEST_QUERY,
   PULL_REQUESTS_QUERY,
   type GitHubPullRequestNode,
@@ -16,6 +17,9 @@ function makeNode(overrides: Partial<GitHubPullRequestNode> = {}): GitHubPullReq
     url: "https://github.com/acme/widgets/pull/12",
     body: "body",
     state: "OPEN",
+    headRefName: "feature/widgets",
+    baseRefName: "main",
+    isCrossRepository: false,
     headRefOid: "abc123",
     mergeable: "MERGEABLE",
     mergeStateStatus: "CLEAN",
@@ -63,12 +67,17 @@ describe("mapPullRequestNode", () => {
       body: "body",
       kind: "pull_request",
       state: "open",
+      sourceBranch: "feature/widgets",
+      targetBranch: "main",
+      fromFork: false,
       headSha: "abc123",
       ciState: "success",
       hasConflicts: false,
       needsRebase: false,
       mergeStateKnown: true,
-      approvedByHuman: false,
+      rebaseInProgress: false,
+      rebaseError: null,
+      humanApprovedAt: null,
       hasUnresolvedComments: false,
       hasPlaceholderComment: false,
     });
@@ -91,6 +100,19 @@ describe("mapPullRequestNode", () => {
     assert.equal(item.hasConflicts, true);
     assert.equal(item.needsRebase, false);
     assert.equal(item.hasUnresolvedComments, true);
+  });
+
+  it("maps the head branch and flags pull requests from forks", () => {
+    const item = mapPullRequestNode(makeNode({ headRefName: "fix/thing", isCrossRepository: true }), "bot-login");
+    assert.equal(item.sourceBranch, "fix/thing");
+    assert.equal(item.fromFork, true);
+  });
+
+  it("requests the head branch and fork flag in both pull request queries", () => {
+    for (const query of [PULL_REQUEST_QUERY, PULL_REQUESTS_QUERY]) {
+      assert.match(query, /headRefName/);
+      assert.match(query, /isCrossRepository/);
+    }
   });
 
   it("flags a PR behind its base branch as needing rebase", () => {
@@ -134,24 +156,39 @@ describe("mapPullRequestNode", () => {
 
   it("counts an approval only when it is not from the token's own account", () => {
     const selfApproved = makeNode({
-      latestOpinionatedReviews: { nodes: [{ state: "APPROVED", author: { login: "bot-login" } }] },
+      latestOpinionatedReviews: {
+        nodes: [{ state: "APPROVED", submittedAt: "2026-03-01T12:00:00Z", author: { login: "bot-login" } }],
+      },
     });
-    assert.equal(mapPullRequestNode(selfApproved, "bot-login").approvedByHuman, false);
+    assert.equal(mapPullRequestNode(selfApproved, "bot-login").humanApprovedAt, null);
 
     const humanApproved = makeNode({
       latestOpinionatedReviews: {
         nodes: [
-          { state: "CHANGES_REQUESTED", author: { login: "reviewer" } },
-          { state: "APPROVED", author: { login: "human" } },
+          { state: "CHANGES_REQUESTED", submittedAt: "2026-03-01T13:00:00Z", author: { login: "reviewer" } },
+          { state: "APPROVED", submittedAt: "2026-03-01T12:00:00Z", author: { login: "human" } },
         ],
       },
     });
-    assert.equal(mapPullRequestNode(humanApproved, "bot-login").approvedByHuman, true);
+    assert.equal(mapPullRequestNode(humanApproved, "bot-login").humanApprovedAt, "2026-03-01T12:00:00Z");
 
     const ghostApproved = makeNode({
-      latestOpinionatedReviews: { nodes: [{ state: "APPROVED", author: null }] },
+      latestOpinionatedReviews: { nodes: [{ state: "APPROVED", submittedAt: "2026-03-01T12:00:00Z", author: null }] },
     });
-    assert.equal(mapPullRequestNode(ghostApproved, "bot-login").approvedByHuman, false);
+    assert.equal(mapPullRequestNode(ghostApproved, "bot-login").humanApprovedAt, null);
+  });
+
+  it("reports the latest of several human approvals", () => {
+    const node = makeNode({
+      latestOpinionatedReviews: {
+        nodes: [
+          { state: "APPROVED", submittedAt: "2026-03-01T12:00:00Z", author: { login: "alice" } },
+          { state: "APPROVED", submittedAt: "2026-03-02T09:00:00Z", author: { login: "bob" } },
+          { state: "APPROVED", submittedAt: "2026-03-01T18:00:00Z", author: { login: "carol" } },
+        ],
+      },
+    });
+    assert.equal(mapPullRequestNode(node, "bot-login").humanApprovedAt, "2026-03-02T09:00:00Z");
   });
 
   it("flags a plain pull request comment whose whole body is a stdin placeholder", () => {
@@ -233,5 +270,10 @@ describe("GitHub GraphQL queries", () => {
 
   it("keep the single pull request lookup within GitHub's node limit", () => {
     assert.ok(countRequestedNodes(PULL_REQUEST_QUERY) < GITHUB_MAX_QUERY_NODES);
+  });
+
+  it("keep the approval poll within GitHub's node limit, and far cheaper than the full list", () => {
+    assert.ok(countRequestedNodes(PULL_REQUEST_APPROVALS_QUERY) < GITHUB_MAX_QUERY_NODES);
+    assert.ok(countRequestedNodes(PULL_REQUEST_APPROVALS_QUERY) * 10 < countRequestedNodes(PULL_REQUESTS_QUERY));
   });
 });

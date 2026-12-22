@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
-import type { ConfigSummary, QuickPrompt, Task, TaskStep } from "../types";
+import type { ConfigSummary, ConfigTemplate, QuickPrompt, Task } from "../types";
 import { TASK_STEPS } from "../types";
 import {
   createQuickPrompt,
   deleteQuickPrompt,
   fetchAllQuickPrompts,
   fetchConfigs,
+  fetchConfigTemplates,
   fetchGitHubRepos,
   fetchGitLabRepos,
   fetchTasks,
@@ -17,9 +18,9 @@ import {
 import Header from "../components/Header";
 import Footer from "../components/Footer";
 import RepoPicker, { type RepoEntry } from "../components/RepoPicker";
-import ConfigStepPicker, { pickConfigOverrides } from "../components/ConfigStepPicker";
+import ConfigTemplatePicker, { configChoice, configPickerFor } from "../components/ConfigTemplatePicker";
+import { describeConfig } from "../components/configDescription";
 import TaskPhaseBadge from "../components/TaskPhaseBadge";
-import { TASK_STEP_LABELS } from "../components/taskStepLabels";
 import { taskTitle } from "../components/taskTitle";
 
 function repoKey(repo: { repoSource: string; repoFullName: string }): string {
@@ -32,27 +33,6 @@ function upsertById<T extends { id: string }>(items: T[], item: T): T[] {
   const next = [...items];
   next[index] = item;
   return next;
-}
-
-function configDraftFrom(prompt: QuickPrompt, fallback: string) {
-  const configName = prompt.configByStep?.create_issue ?? fallback;
-  return {
-    configName,
-    configByStep: Object.fromEntries(
-      TASK_STEPS.flatMap((step) =>
-        prompt.configByStep && prompt.configByStep[step] !== configName ? [[step, prompt.configByStep[step]]] : [],
-      ),
-    ) as Partial<Record<TaskStep, string>>,
-  };
-}
-
-function describeConfig(configByStep: Record<TaskStep, string> | null): string {
-  if (!configByStep) return "No configuration stored yet";
-  const base = configByStep.create_issue;
-  const overrides = TASK_STEPS.filter((step) => configByStep[step] !== base).map(
-    (step) => `${TASK_STEP_LABELS[step]}: ${configByStep[step]}`,
-  );
-  return overrides.length === 0 ? base : `${base} (${overrides.join(", ")})`;
 }
 
 function blockReason(prompt: QuickPrompt, instances: Task[]): { text: string; task: Task | null } | null {
@@ -80,6 +60,7 @@ interface QuickPromptRowProps {
   prompt: QuickPrompt;
   instances: Task[];
   configs: ConfigSummary[];
+  templates: ConfigTemplate[];
   highlighted: boolean;
   onPromptChanged: (prompt: QuickPrompt) => void;
   onPromptRemoved: (id: string) => void;
@@ -90,30 +71,25 @@ function QuickPromptRow({
   prompt,
   instances,
   configs,
+  templates,
   highlighted,
   onPromptChanged,
   onPromptRemoved,
   onTaskCreated,
 }: QuickPromptRowProps) {
-  const fallbackConfig = configs[0]?.name ?? "";
   const storedConfigKey = JSON.stringify(prompt.configByStep);
-  const [draft, setDraft] = useState(() => configDraftFrom(prompt, fallbackConfig));
-  const [customised, setCustomised] = useState(() => Object.keys(draft.configByStep).length > 0);
+  const availableConfigKey = JSON.stringify([templates, configs.map((config) => config.name)]);
+  const [picker, setPicker] = useState(() => configPickerFor(prompt.configByStep, templates, configs));
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
-    const next = configDraftFrom(prompt, fallbackConfig);
-    setDraft(next);
-    setCustomised(Object.keys(next.configByStep).length > 0);
-  }, [storedConfigKey, fallbackConfig]);
+    setPicker(configPickerFor(prompt.configByStep, templates, configs));
+  }, [storedConfigKey, availableConfigKey]);
 
   const lastInstance = instances[0] ?? null;
   const reason = blockReason(prompt, instances);
-  const configRequest = () => ({
-    configName: draft.configName,
-    configByStep: customised ? pickConfigOverrides(TASK_STEPS, draft.configByStep) : {},
-  });
+  const choice = configChoice(picker, TASK_STEPS);
 
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -132,19 +108,19 @@ function QuickPromptRow({
       onPromptChanged(
         await updateQuickPrompt(
           prompt.id,
-          prompt.perpetual ? { perpetual: false } : { perpetual: true, ...configRequest() },
+          prompt.perpetual ? { perpetual: false } : { perpetual: true, ...choice },
         ),
       );
     });
 
   const handleSaveConfig = () =>
     run(async () => {
-      onPromptChanged(await updateQuickPrompt(prompt.id, configRequest()));
+      if (choice) onPromptChanged(await updateQuickPrompt(prompt.id, choice));
     });
 
   const handleLaunch = () =>
     run(async () => {
-      onTaskCreated(await launchQuickPrompt(prompt.id, configRequest()));
+      if (choice) onTaskCreated(await launchQuickPrompt(prompt.id, choice));
     });
 
   const handleDelete = () =>
@@ -239,24 +215,21 @@ function QuickPromptRow({
       <details>
         <summary className="cursor-pointer text-xs text-slate-400 hover:text-slate-200">Edit configuration</summary>
         <div className="mt-2 space-y-2">
-          <ConfigStepPicker
+          <ConfigTemplatePicker
             configs={configs}
+            templates={templates}
             steps={TASK_STEPS}
-            configName={draft.configName}
-            onConfigNameChange={(configName) => setDraft((prev) => ({ ...prev, configName }))}
-            configByStep={draft.configByStep}
-            onConfigByStepChange={(configByStep) => setDraft((prev) => ({ ...prev, configByStep }))}
-            customised={customised}
-            onCustomisedChange={setCustomised}
+            value={picker}
+            onChange={setPicker}
           />
-          <button type="button" onClick={handleSaveConfig} disabled={busy || !draft.configName} className={buttonClass}>
+          <button type="button" onClick={handleSaveConfig} disabled={busy || !choice} className={buttonClass}>
             Save configuration
           </button>
         </div>
       </details>
 
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" onClick={handleLaunch} disabled={busy || !draft.configName} className={buttonClass}>
+        <button type="button" onClick={handleLaunch} disabled={busy || !choice} className={buttonClass}>
           Launch now
         </button>
         <button
@@ -278,6 +251,7 @@ export default function QuickPrompts() {
   const [prompts, setPrompts] = useState<QuickPrompt[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [configs, setConfigs] = useState<ConfigSummary[]>([]);
+  const [templates, setTemplates] = useState<ConfigTemplate[]>([]);
   const [repos, setRepos] = useState<RepoEntry[]>([]);
   const [gitlabConfigured, setGitlabConfigured] = useState(false);
   const [repoFilter, setRepoFilter] = useState<RepoEntry | null>(null);
@@ -290,16 +264,18 @@ export default function QuickPrompts() {
 
   const load = useCallback(async () => {
     try {
-      const [promptData, taskData, configData, githubRepos, gitlabData] = await Promise.all([
+      const [promptData, taskData, configData, templateData, githubRepos, gitlabData] = await Promise.all([
         fetchAllQuickPrompts(),
         fetchTasks(),
         fetchConfigs(),
+        fetchConfigTemplates(),
         fetchGitHubRepos(),
         fetchGitLabRepos(),
       ]);
       setPrompts(promptData);
       setTasks(taskData);
       setConfigs(configData);
+      setTemplates(templateData);
       setGitlabConfigured(gitlabData.configured);
       setRepos([
         ...githubRepos.map((r) => ({ fullName: r.fullName, description: r.description, source: "github" as const })),
@@ -468,6 +444,7 @@ export default function QuickPrompts() {
                         prompt={prompt}
                         instances={instancesByPrompt.get(prompt.id) ?? []}
                         configs={configs}
+                        templates={templates}
                         highlighted={prompt.id === highlightedId}
                         onPromptChanged={upsertPrompt}
                         onPromptRemoved={removePrompt}

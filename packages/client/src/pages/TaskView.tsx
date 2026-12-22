@@ -1,10 +1,12 @@
 import { useState, useEffect, useCallback } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { currentStageFirstAttemptIndex, type Task, type TaskAttempt, type TaskStage } from "../types";
+import { currentStageFirstAttemptIndex, type ClosureNotice, type Task, type TaskApproval, type TaskAttempt, type TaskStage } from "../types";
 import { deleteTask, fetchTask, fetchTaskAttemptLog, subscribeToEvents, updateTask } from "../api";
 import Header from "../components/Header";
 import Footer from "../components/Footer";
 import TaskPhaseBadge from "../components/TaskPhaseBadge";
+import ApprovedCheck from "../components/ApprovedCheck";
+import { RELEASE_COOLDOWN_MINUTES, taskCooldownText } from "../components/releaseChainText";
 import QuickPromptBadge from "../components/QuickPromptBadge";
 import ReviewRequestBadge from "../components/ReviewRequestBadge";
 import WorkItemBadge from "../components/WorkItemBadge";
@@ -48,6 +50,97 @@ function PokeSummary({ attempt }: { attempt: TaskAttempt }) {
     >
       Poked {attempt.pokeCount}× · last {formatTimeAgo(attempt.lastPokedAt, Date.now())}
     </span>
+  );
+}
+
+function MaterialityChip({ isMaterial }: { isMaterial: boolean | null }) {
+  if (isMaterial === null) return null;
+  return isMaterial ? (
+    <span
+      className="inline-flex items-center rounded-full border border-amber-800/80 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-amber-300"
+      title="The agent reported a material change, which cancels any approval stored in CRC"
+    >
+      Material
+    </span>
+  ) : (
+    <span
+      className="inline-flex items-center rounded-full border border-slate-700/80 bg-slate-800/60 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-slate-300"
+      title="The agent reported a non-material change, so any approval stored in CRC carries over"
+    >
+      Not material
+    </span>
+  );
+}
+
+function ClosureNoticeChip({ notice }: { notice: ClosureNotice | null }) {
+  if (notice === null) return null;
+  return (
+    <span
+      className="inline-flex items-center rounded-full border border-sky-800/80 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-sky-300"
+      title={`The agent was told at ${formatTimestamp(notice.sentAt)} what the forge reported: its PR/MR ${notice.closesWorkItem ? "will close" : "will not close"} the issue when merged`}
+    >
+      {notice.closesWorkItem ? "Told: closes issue" : "Told: leaves issue open"}
+    </span>
+  );
+}
+
+function ReleaseCandidateSummary({
+  task,
+  onRemove,
+  busy,
+}: {
+  task: Task;
+  onRemove: () => void;
+  busy: boolean;
+}) {
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-teal-800/80 bg-teal-500/10 px-3 py-2">
+      <p className="text-sm text-teal-300">
+        Release candidate since {formatTimestamp(task.releaseCandidate!.enteredAt)}: stacked with the repository's
+        other approved PRs/MRs. Once every member has settled, the approved and ready members at the front of the
+        chain merge into the main branch in one go after their {RELEASE_COOLDOWN_MINUTES} minute approval cooldown.{" "}
+        <span data-testid="release-cooldown">{taskCooldownText(task, new Date())}</span>
+        {task.restack?.agentRequired && (
+          <span className="text-teal-300/80">
+            {" "}
+            Waiting for an agent to rebuild its branch without {task.restack.excludeBranches.join(", ")}.
+          </span>
+        )}
+      </p>
+      <button
+        onClick={onRemove}
+        disabled={busy}
+        className="ml-auto px-2.5 py-1 text-xs text-slate-300 hover:text-slate-100 border border-slate-700 hover:bg-slate-800 rounded-md transition-colors disabled:opacity-50"
+      >
+        Remove from release
+      </button>
+    </div>
+  );
+}
+
+function ApprovalSummary({ approval, onRevoke, busy }: { approval: TaskApproval; onRevoke: () => void; busy: boolean }) {
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-emerald-800/80 bg-emerald-500/10 px-3 py-2">
+      <p className="text-sm text-emerald-300">
+        Approved in CRC since {formatTimestamp(approval.approvedAt)}{" "}
+        <span className="text-emerald-300/80">
+          (head <code className="font-mono">{approval.headSha.slice(0, 8)}</code>
+          {approval.carriesTo !== null && (
+            <>
+              , carries over to <code className="font-mono">{approval.carriesTo.slice(0, 8)}</code>
+            </>
+          )}
+          {approval.rebasingFrom !== null && <>, carries over to the head the forge rebase produces</>})
+        </span>
+      </p>
+      <button
+        onClick={onRevoke}
+        disabled={busy}
+        className="ml-auto px-2.5 py-1 text-xs text-slate-300 hover:text-slate-100 border border-slate-700 hover:bg-slate-800 rounded-md transition-colors disabled:opacity-50"
+      >
+        Revoke approval
+      </button>
+    </div>
   );
 }
 
@@ -114,6 +207,8 @@ function AttemptRow({ taskId, attempt, index, isActive, activeContainerId }: Att
           {formatTimestamp(attempt.startedAt)}
           {attempt.finishedAt && ` · ${formatDuration(attempt.startedAt, attempt.finishedAt)}`}
         </span>
+        <MaterialityChip isMaterial={attempt.isMaterial} />
+        <ClosureNoticeChip notice={attempt.closureNotice} />
         <PokeSummary attempt={attempt} />
         <div className="ml-auto flex items-center gap-2">
           {isActive && activeContainerId && (
@@ -285,7 +380,7 @@ export default function TaskView() {
             <div className="rounded-2xl border border-slate-800/80 bg-slate-900/70 p-5">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <h1 className="text-lg font-semibold text-slate-100">
+                  <h1 className="flex items-center gap-2 text-lg font-semibold text-slate-100">
                     {task.workItem ? (
                       <a
                         href={task.workItem.url}
@@ -298,6 +393,7 @@ export default function TaskView() {
                     ) : (
                       taskTitle(task)
                     )}
+                    <ApprovedCheck task={task} />
                   </h1>
                   <p className="text-sm text-slate-400 mt-1">{task.repoFullName}</p>
                 </div>
@@ -369,6 +465,24 @@ export default function TaskView() {
                   />
                 )}
               </div>
+              {task.approval && (
+                <ApprovalSummary
+                  approval={task.approval}
+                  busy={busy}
+                  onRevoke={() =>
+                    runAction(async () => setTask(await updateTask(task.id, { approval: "revoke" })))
+                  }
+                />
+              )}
+              {task.releaseCandidate && (
+                <ReleaseCandidateSummary
+                  task={task}
+                  busy={busy}
+                  onRemove={() =>
+                    runAction(async () => setTask(await updateTask(task.id, { releaseCandidate: "remove" })))
+                  }
+                />
+              )}
               {task.sourceText && !task.workItem && <SourceText text={task.sourceText} />}
               {task.sourceText && task.workItem && (
                 <details className="mt-3">

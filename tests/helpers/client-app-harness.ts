@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, type Browser } from "playwright";
-import type { Task } from "@crc/shared";
+import { TASK_STEPS, type ConfigSummary, type ConfigTemplate, type Task, type TaskStep } from "@crc/shared";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -46,12 +46,22 @@ const stubTask: Task = {
   updatedAt: "2026-01-01T00:00:00.000Z",
 };
 
+export function builtInTemplatesFor(configs: Array<Pick<ConfigSummary, "name">>): ConfigTemplate[] {
+  return configs.map(({ name }) => ({
+    id: `builtin:${name}`,
+    name,
+    configByStep: Object.fromEntries(TASK_STEPS.map((step) => [step, name])) as Record<TaskStep, string>,
+    builtIn: true,
+  }));
+}
+
 const apiStubs: Record<string, unknown> = {
   "/api/containers": [],
   "/api/tasks": [],
   "/api/quick-prompts": [],
   "/api/tasks/task-1": stubTask,
-  "/api/configs": { configurations: [{ name: "default" }] },
+  "/api/configs": { configurations: [{ name: "default", agent: "claude" }] },
+  "/api/config-templates": builtInTemplatesFor([{ name: "default" }]),
   "/api/build-info": { buildId: "0000000" },
   "/api/root-domain": { rootDomain: "example.test" },
   "/api/github/repos": { repos: [] },
@@ -71,6 +81,10 @@ export interface ClientAppHarness {
   browser: Browser;
   unstubbedRequests: string[];
   sendEvent: (event: string, data: unknown) => void;
+  eventStreamRequests: () => number;
+  refuseEventStreams: (refuse: boolean) => void;
+  dropEventStreams: () => void;
+  telemetryEntries: () => { sessionId: string; type: string; detail: Record<string, unknown> }[];
   setStub: (path: string, response: unknown) => void;
   stop: () => Promise<void>;
 }
@@ -89,16 +103,37 @@ function startStubServer(
   unstubbedRequests: string[],
   eventStreams: Set<ServerResponse>,
   stubs: Record<string, unknown>,
+  eventStreamState: { requests: number; refuse: boolean },
+  telemetry: { sessionId: string; type: string; detail: Record<string, unknown> }[],
 ): Promise<{ server: Server; origin: string }> {
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     const path = url.pathname;
 
     if (path === "/api/events") {
+      eventStreamState.requests += 1;
+      if (eventStreamState.refuse) {
+        res.writeHead(502).end("event stream refused");
+        return;
+      }
       res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
       res.write(":ok\n\n");
       eventStreams.add(res);
       res.on("close", () => eventStreams.delete(res));
+      return;
+    }
+
+    if (path === "/api/client-telemetry" && req.method === "POST") {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const batch = JSON.parse(Buffer.concat(chunks).toString()) as {
+          sessionId: string;
+          entries: { type: string; detail: Record<string, unknown> }[];
+        };
+        for (const entry of batch.entries) telemetry.push({ sessionId: batch.sessionId, ...entry });
+        res.writeHead(204).end();
+      });
       return;
     }
 
@@ -133,8 +168,15 @@ export async function startClientApp(extraStubs: Record<string, unknown> = {}): 
   const distDir = buildClient();
   const unstubbedRequests: string[] = [];
   const eventStreams = new Set<ServerResponse>();
-  const stubs = { ...apiStubs, ...extraStubs };
-  const { server, origin } = await startStubServer(distDir, unstubbedRequests, eventStreams, stubs);
+  const extraConfigs = extraStubs["/api/configs"] as { configurations: ConfigSummary[] } | undefined;
+  const stubs = {
+    ...apiStubs,
+    ...(extraConfigs ? { "/api/config-templates": builtInTemplatesFor(extraConfigs.configurations) } : {}),
+    ...extraStubs,
+  };
+  const eventStreamState = { requests: 0, refuse: false };
+  const telemetry: { sessionId: string; type: string; detail: Record<string, unknown> }[] = [];
+  const { server, origin } = await startStubServer(distDir, unstubbedRequests, eventStreams, stubs, eventStreamState, telemetry);
   const browser = await chromium.launch();
 
   return {
@@ -145,6 +187,14 @@ export async function startClientApp(extraStubs: Record<string, unknown> = {}): 
       if (eventStreams.size === 0) throw new Error("no client is subscribed to /api/events");
       for (const stream of eventStreams) stream.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     },
+    eventStreamRequests: () => eventStreamState.requests,
+    refuseEventStreams: (refuse) => {
+      eventStreamState.refuse = refuse;
+    },
+    dropEventStreams: () => {
+      for (const stream of eventStreams) stream.destroy();
+    },
+    telemetryEntries: () => telemetry,
     setStub: (path, response) => {
       stubs[path] = response;
     },

@@ -20,6 +20,10 @@ function makeDetail(overrides: Partial<GitLabMergeRequestDetail> = {}): GitLabMe
     web_url: "https://gitlab.com/acme/widgets/-/merge_requests/34",
     description: "body",
     state: "opened",
+    source_branch: "feature/widgets",
+    target_branch: "main",
+    source_project_id: 5,
+    target_project_id: 5,
     sha: "abc123",
     has_conflicts: false,
     diverged_commits_count: 0,
@@ -65,14 +69,14 @@ describe("mapGitLabState", () => {
 
 describe("mapMergeRequestDetail", () => {
   it("keys the id off the iid so it matches in-container code-status ids", () => {
-    const item = mapMergeRequestDetail(makeDetail(), noDiscussionFlags, false);
+    const item = mapMergeRequestDetail(makeDetail(), noDiscussionFlags, null);
     assert.equal(item.id, "34");
     assert.equal(item.reference, "!34");
     assert.equal(item.kind, "merge_request");
   });
 
   it("maps a clean, green merge request", () => {
-    const item = mapMergeRequestDetail(makeDetail(), noDiscussionFlags, true);
+    const item = mapMergeRequestDetail(makeDetail(), noDiscussionFlags, "2026-03-01T12:00:00Z");
     assert.deepEqual(item, {
       id: "34",
       reference: "!34",
@@ -81,25 +85,61 @@ describe("mapMergeRequestDetail", () => {
       body: "body",
       kind: "merge_request",
       state: "open",
+      sourceBranch: "feature/widgets",
+      targetBranch: "main",
+      fromFork: false,
       headSha: "abc123",
       ciState: "success",
       hasConflicts: false,
       needsRebase: false,
       mergeStateKnown: true,
-      approvedByHuman: true,
+      rebaseInProgress: false,
+      rebaseError: null,
+      humanApprovedAt: "2026-03-01T12:00:00Z",
       hasUnresolvedComments: false,
       hasPlaceholderComment: false,
     });
   });
 
+  it("reports a rebase GitLab is still running", () => {
+    const item = mapMergeRequestDetail(makeDetail({ rebase_in_progress: true }), noDiscussionFlags, null);
+    assert.equal(item.rebaseInProgress, true);
+    assert.equal(item.rebaseError, null);
+  });
+
+  it("reports the error a failed rebase left on the merge request", () => {
+    const item = mapMergeRequestDetail(
+      makeDetail({ rebase_in_progress: false, merge_error: "Rebase failed: Rebase locally, resolve all conflicts, then push the branch." }),
+      noDiscussionFlags,
+      null,
+    );
+    assert.equal(item.rebaseInProgress, false);
+    assert.equal(item.rebaseError, "Rebase failed: Rebase locally, resolve all conflicts, then push the branch.");
+  });
+
+  it("treats a null or blank merge error as no rebase error", () => {
+    assert.equal(mapMergeRequestDetail(makeDetail({ merge_error: null }), noDiscussionFlags, null).rebaseError, null);
+    assert.equal(mapMergeRequestDetail(makeDetail({ merge_error: "  " }), noDiscussionFlags, null).rebaseError, null);
+  });
+
+  it("maps the source branch and flags merge requests from forks", () => {
+    const item = mapMergeRequestDetail(
+      makeDetail({ source_branch: "fix/thing", source_project_id: 6, target_project_id: 5 }),
+      noDiscussionFlags,
+      null,
+    );
+    assert.equal(item.sourceBranch, "fix/thing");
+    assert.equal(item.fromFork, true);
+  });
+
   it("flags divergence from the target branch as needing rebase", () => {
-    const item = mapMergeRequestDetail(makeDetail({ diverged_commits_count: 3 }), noDiscussionFlags, false);
+    const item = mapMergeRequestDetail(makeDetail({ diverged_commits_count: 3 }), noDiscussionFlags, null);
     assert.equal(item.needsRebase, true);
   });
 
   it("treats an unsettled merge status as unknown, never as clean", () => {
     for (const status of ["checking", "unchecked", "preparing"]) {
-      const item = mapMergeRequestDetail(makeDetail({ detailed_merge_status: status }), noDiscussionFlags, false);
+      const item = mapMergeRequestDetail(makeDetail({ detailed_merge_status: status }), noDiscussionFlags, null);
       assert.equal(item.mergeStateKnown, false, `detailed_merge_status=${status}`);
     }
   });
@@ -108,13 +148,13 @@ describe("mapMergeRequestDetail", () => {
     const item = mapMergeRequestDetail(
       makeDetail({ detailed_merge_status: undefined, merge_status: "checking" }),
       noDiscussionFlags,
-      false,
+      null,
     );
     assert.equal(item.mergeStateKnown, false);
   });
 
   it("treats a missing pipeline as no CI", () => {
-    const item = mapMergeRequestDetail(makeDetail({ head_pipeline: null }), noDiscussionFlags, false);
+    const item = mapMergeRequestDetail(makeDetail({ head_pipeline: null }), noDiscussionFlags, null);
     assert.equal(item.ciState, "none");
   });
 
@@ -122,7 +162,7 @@ describe("mapMergeRequestDetail", () => {
     const item = mapMergeRequestDetail(
       makeDetail(),
       { hasUnresolvedComments: false, hasPlaceholderComment: true },
-      false,
+      null,
     );
     assert.equal(item.hasPlaceholderComment, true);
   });
@@ -131,11 +171,11 @@ describe("mapMergeRequestDetail", () => {
     const item = mapMergeRequestDetail(
       makeDetail({ has_conflicts: true }),
       { hasUnresolvedComments: true, hasPlaceholderComment: false },
-      false,
+      null,
     );
     assert.equal(item.hasConflicts, true);
     assert.equal(item.hasUnresolvedComments, true);
-    assert.equal(item.approvedByHuman, false);
+    assert.equal(item.humanApprovedAt, null);
   });
 });
 

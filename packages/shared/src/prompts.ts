@@ -24,6 +24,12 @@ export function buildIssuePrompt(item: RepoWorkItem): string {
 
 export const CREATED_ISSUE_URL_PATH = "/run/crc-created-issue-url";
 
+export const IS_MATERIAL_PATH = "/run/crc-is-material";
+
+export function isMaterialGuidance(noun: string): string {
+  return `Before you finish, write \`true\` or \`false\` (and nothing else) to ${IS_MATERIAL_PATH}: \`true\` if your pushed changes alter the behaviour or substance of the ${noun} in a way a reviewer who already approved it would want to re-check; \`false\` if they are only a rebase onto main, conflict resolution that keeps the intended change, formatting, or a CI/nit fix that leaves the reviewed behaviour unchanged. If unsure, write \`true\`. The task is incomplete until that file holds \`true\` or \`false\`.`;
+}
+
 export function buildCreateIssuePrompt(text: string, source: RepoSource): string {
   const noun = source === "gitlab" ? "issue or work item" : "issue";
   const bodyCommand =
@@ -36,12 +42,32 @@ function earlierStagesGuidance(item: RepoWorkItem, mergedReviewRequestUrls: stri
   return ` Earlier pull/merge requests for this issue (${mergedReviewRequestUrls.join(", ")}) have already been merged but did not close it; work out what remains, implement only that, and make sure the new pull/merge request closes the issue when merged (e.g. \`Closes ${item.reference}\` in its description).`;
 }
 
+function negatedClosingKeywordGuidance(item: Pick<RepoWorkItem, "reference">): string {
+  return `If it does not fully address the issue, keep closing keywords next to the issue reference out of the description and commit messages: they match even when negated, so "does not close ${item.reference}" still closes the issue — write e.g. "Part of ${item.reference}" instead.`;
+}
+
 export function buildTaskImplementPrompt(
   item: RepoWorkItem,
   source: RepoSource,
   mergedReviewRequestUrls: string[] = [],
 ): string {
-  return `Address issue ${item.reference} at ${item.url}.${earlierStagesGuidance(item, mergedReviewRequestUrls)} Commit your work to a new branch, push it, and open a pull/merge request for it — the deliverable is an open pull/merge request, and the task is incomplete without one. If it fully addresses the issue, make it close the issue when merged (e.g. \`Closes ${item.reference}\` in its description). ${ISSUE_PROMPT_SUFFIX} ${forgeBodyGuidance(source)}`;
+  return `Address issue ${item.reference} at ${item.url}.${earlierStagesGuidance(item, mergedReviewRequestUrls)} Commit your work to a new branch, push it, and open a pull/merge request for it — the deliverable is an open pull/merge request, and the task is incomplete without one. If it fully addresses the issue, make it close the issue when merged (e.g. \`Closes ${item.reference}\` in its description). ${negatedClosingKeywordGuidance(item)} ${ISSUE_PROMPT_SUFFIX} ${isMaterialGuidance(source === "gitlab" ? "merge request" : "pull request")} ${forgeBodyGuidance(source)}`;
+}
+
+export function buildClosureNoticePrompt(
+  source: RepoSource,
+  reviewRequest: { id: string; url: string },
+  workItem: Pick<RepoWorkItem, "reference">,
+  closesWorkItem: boolean,
+): string {
+  const gitlab = source === "gitlab";
+  const forgeName = gitlab ? "GitLab" : "GitHub";
+  const noun = gitlab ? "merge request" : "pull request";
+  const reference = `${gitlab ? "!" : "#"}${reviewRequest.id}`;
+  const verdict = closesWorkItem
+    ? `According to ${forgeName}, ${noun} ${reference} at ${reviewRequest.url} is currently set to close ${workItem.reference} when merged. If the ${noun} fully addresses the issue, no action is needed. If it does not, reword its description (and any commit message) so the issue stays open: closing keywords match even when negated, so "does not close ${workItem.reference}" still closes it — write e.g. "Part of ${workItem.reference}" instead. Re-read the description after editing.`
+    : `According to ${forgeName}, ${noun} ${reference} at ${reviewRequest.url} will not close ${workItem.reference} when merged. If work remains on the issue, no action is needed. If the ${noun} fully addresses it, add \`Closes ${workItem.reference}\` on its own line in the description.`;
+  return `${verdict} ${forgeBodyGuidance(source)}`;
 }
 
 export type ReviewNitMode = "threads" | "comment";
@@ -62,20 +88,28 @@ export function buildReviewRequestPrompt(
 }
 
 export function buildReviewCommentsPrompt(item: Pick<RepoReviewRequest, "kind" | "reference" | "url">): string {
-  return `Address all open comments on ${reviewRequestNoun(item)} ${item.reference} at ${item.url}, closing comments as they are resolved. ${reviewRequestBodyGuidance(item)}`;
+  return `Address all open comments on ${reviewRequestNoun(item)} ${item.reference} at ${item.url}, closing comments as they are resolved. ${isMaterialGuidance(reviewRequestNoun(item))} ${reviewRequestBodyGuidance(item)}`;
 }
 
-export function buildRebasePrompt(item: Pick<RepoReviewRequest, "kind" | "reference" | "url">): string {
+type RebaseTarget = Pick<RepoReviewRequest, "kind" | "reference" | "url" | "targetBranch">;
+
+export function buildRebasePrompt(item: RebaseTarget): string {
   const noun = reviewRequestNoun(item);
-  return `Rebase ${noun} ${item.reference} at ${item.url} onto the main branch, resolving any merge conflicts, and force-push the rebased branch. Then, if previous review left any nits or minor non-blocking suggestions on the ${noun}, address them too in separate commits on top of the rebase and push those as well; if no such suggestions were given, or a suggestion is contentious or would expand the scope of the change, leave it alone rather than guessing. ${reviewRequestBodyGuidance(item)}`;
+  return `Rebase ${noun} ${item.reference} at ${item.url} onto its target branch \`${item.targetBranch}\`, resolving any merge conflicts, and force-push the rebased branch. Do not change the ${noun}'s target branch. Then, if previous review left any nits or minor non-blocking suggestions on the ${noun}, address them too in separate commits on top of the rebase and push those as well; if no such suggestions were given, or a suggestion is contentious or would expand the scope of the change, leave it alone rather than guessing. ${isMaterialGuidance(noun)} ${reviewRequestBodyGuidance(item)}`;
+}
+
+export function buildRestackPrompt(item: RebaseTarget, excludeBranches: string[]): string {
+  const noun = reviewRequestNoun(item);
+  const excluded = excludeBranches.map((branch) => `\`${branch}\``).join(", ");
+  return `${noun.charAt(0).toUpperCase()}${noun.slice(1)} ${item.reference} at ${item.url} has been restacked: its branch must now sit directly on top of its target branch \`${item.targetBranch}\` and contain only its own changes. The branch still carries commits from other ${noun}s it used to be stacked on (their branches: ${excluded}) which are no longer beneath it, or which have since landed in \`${item.targetBranch}\` in a different form. Rebase it onto \`origin/${item.targetBranch}\` (e.g. with \`git rebase --onto\`), dropping every commit that belongs to those branches rather than to this ${noun}, resolve any conflicts, and force-push. Do not change the ${noun}'s target branch. Afterwards confirm that the ${noun}'s diff against \`${item.targetBranch}\` shows only its own changes. ${isMaterialGuidance(noun)} ${reviewRequestBodyGuidance(item)}`;
 }
 
 export function buildFixCiPrompt(item: Pick<RepoReviewRequest, "kind" | "reference" | "url">): string {
-  return `Investigate the failing CI on ${reviewRequestNoun(item)} ${item.reference} at ${item.url} and push fixes to its branch until CI passes. ${reviewRequestBodyGuidance(item)}`;
+  return `Investigate the failing CI on ${reviewRequestNoun(item)} ${item.reference} at ${item.url} and push fixes to its branch until CI passes. ${isMaterialGuidance(reviewRequestNoun(item))} ${reviewRequestBodyGuidance(item)}`;
 }
 
 export interface StalledBackgroundTask {
-  kind: "shell" | "agent" | "remote";
+  kind: "shell" | "monitor" | "agent" | "remote";
   label: string;
 }
 
@@ -86,7 +120,7 @@ function singleLine(text: string): string {
 export function buildStallPokePrompt(pendingTasks: StalledBackgroundTask[] | null, idleMinutes: number): string {
   if (pendingTasks !== null && pendingTasks.length > 0) {
     const listed = pendingTasks.map((task) => `${task.kind} "${singleLine(task.label)}"`).join(", ");
-    return `This session has been waiting on background work for over ${idleMinutes} minutes without making progress: ${listed}. Check whether each one is still making progress by reading its output file or agent status. Stop any that are hung with TaskStop, then either carry on with the task or finish it.`;
+    return `This session has been waiting on background work for over ${idleMinutes} minutes without making progress: ${listed}. Check whether each one is still making progress by reading its output file or agent status. Stop any that are hung, then either carry on with the task or finish it.`;
   }
   return `No activity has been recorded in this session for over ${idleMinutes} minutes. If the command you are running is hung, interrupt it and retry it in the background or with a timeout; otherwise carry on with the task, and finish it if it is complete.`;
 }

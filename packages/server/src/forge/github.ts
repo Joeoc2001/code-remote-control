@@ -8,6 +8,8 @@ import type {
 import { GITHUB_AGENT_TOKEN, GITHUB_MERGE_TOKEN, loadConfigurations, type ForgeToken } from "../config.js";
 import { hashDiffText } from "./diff-hash.js";
 import { isStdinPlaceholderBody } from "./body.js";
+import { latestTimestamp } from "./timestamp.js";
+import type { RestackTarget, ReviewRequestApproval } from "./index.js";
 
 const MAX_PAGES = 10;
 const PULL_REQUESTS_PER_PAGE = 25;
@@ -17,6 +19,7 @@ const DIFF_TOO_LARGE_STATUS = 406;
 
 let repoCache: { repos: GitHubRepo[]; fetchedAt: number } | null = null;
 let viewerLoginPromise: Promise<string> | null = null;
+let mergeLoginPromise: Promise<string> | null = null;
 
 export async function fetchRepos(): Promise<GitHubRepo[]> {
   if (repoCache && Date.now() - repoCache.fetchedAt < CACHE_TTL_MS) {
@@ -123,6 +126,9 @@ export interface GitHubPullRequestNode {
   url: string;
   body: string;
   state: "OPEN" | "CLOSED" | "MERGED";
+  headRefName: string;
+  baseRefName: string;
+  isCrossRepository: boolean;
   headRefOid: string;
   mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
   mergeStateStatus: string;
@@ -140,9 +146,33 @@ export interface GitHubPullRequestNode {
     nodes: Array<{ isResolved: boolean; comments: { nodes: Array<{ body: string }> } }>;
   };
   latestOpinionatedReviews: {
-    nodes: Array<{ state: string; author: { login: string } | null }>;
+    nodes: Array<{ state: string; submittedAt: string | null; author: { login: string } | null }>;
   };
 }
+
+export type GitHubApprovalNode = Pick<
+  GitHubPullRequestNode,
+  "number" | "isCrossRepository" | "headRefOid" | "latestOpinionatedReviews"
+>;
+
+const APPROVALS_PER_PAGE = 100;
+
+export const PULL_REQUEST_APPROVALS_QUERY = `
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: ${APPROVALS_PER_PAGE}, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        isCrossRepository
+        headRefOid
+        latestOpinionatedReviews(first: 100) {
+          nodes { state submittedAt author { login } }
+        }
+      }
+    }
+  }
+}`;
 
 const PULL_REQUEST_FIELDS = `
   number
@@ -150,6 +180,9 @@ const PULL_REQUEST_FIELDS = `
   url
   body
   state
+  headRefName
+  baseRefName
+  isCrossRepository
   headRefOid
   mergeable
   mergeStateStatus
@@ -170,7 +203,7 @@ const PULL_REQUEST_FIELDS = `
     }
   }
   latestOpinionatedReviews(first: 100) {
-    nodes { state author { login } }
+    nodes { state submittedAt author { login } }
   }
 `;
 
@@ -188,6 +221,20 @@ export const PULL_REQUEST_QUERY = `
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) { ${PULL_REQUEST_FIELDS} }
+  }
+}`;
+
+const CLOSING_ISSUES_PER_PAGE = 100;
+
+export const CLOSING_ISSUES_QUERY = `
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      closingIssuesReferences(first: ${CLOSING_ISSUES_PER_PAGE}, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { number repository { nameWithOwner } }
+      }
+    }
   }
 }`;
 
@@ -262,6 +309,18 @@ export function mapGitHubState(state: GitHubPullRequestNode["state"]): ReviewReq
   }
 }
 
+function latestHumanApprovalAt(node: GitHubApprovalNode, viewerLogin: string): string | null {
+  const approvedAt = node.latestOpinionatedReviews.nodes
+    .filter((review) => review.state === "APPROVED" && review.author !== null && review.author.login !== viewerLogin)
+    .map((review) => {
+      if (review.submittedAt === null) {
+        throw new Error(`#${node.number} has an APPROVED review by ${review.author!.login} without a submittedAt`);
+      }
+      return review.submittedAt;
+    });
+  return latestTimestamp(approvedAt);
+}
+
 export function mapPullRequestNode(node: GitHubPullRequestNode, viewerLogin: string): RepoReviewRequest {
   const rollupState = node.commits.nodes[0]?.commit.statusCheckRollup?.state ?? null;
   return {
@@ -272,14 +331,17 @@ export function mapPullRequestNode(node: GitHubPullRequestNode, viewerLogin: str
     body: node.body || null,
     kind: "pull_request",
     state: mapGitHubState(node.state),
+    sourceBranch: node.headRefName,
+    targetBranch: node.baseRefName,
+    fromFork: node.isCrossRepository,
     headSha: node.headRefOid,
     ciState: mapGitHubCiState(rollupState),
     hasConflicts: node.mergeable === "CONFLICTING",
     needsRebase: node.mergeStateStatus === "BEHIND" || node.viewerCanUpdateBranch,
     mergeStateKnown: node.mergeable !== "UNKNOWN" && node.mergeStateStatus !== "UNKNOWN",
-    approvedByHuman: node.latestOpinionatedReviews.nodes.some(
-      (review) => review.state === "APPROVED" && review.author !== null && review.author.login !== viewerLogin,
-    ),
+    rebaseInProgress: false,
+    rebaseError: null,
+    humanApprovedAt: latestHumanApprovalAt(node, viewerLogin),
     hasUnresolvedComments: node.reviewThreads.nodes.some((thread) => !thread.isResolved),
     hasPlaceholderComment: [
       ...node.comments.nodes,
@@ -328,6 +390,52 @@ export async function fetchOpenPullRequests(repoFullName: string): Promise<RepoR
   return items;
 }
 
+interface PullRequestApprovalsPage {
+  repository: {
+    pullRequests: {
+      pageInfo: { hasNextPage: boolean; endCursor: string | null };
+      nodes: GitHubApprovalNode[];
+    };
+  } | null;
+}
+
+export async function fetchPullRequestApprovals(repoFullName: string, ids: string[]): Promise<ReviewRequestApproval[]> {
+  const [owner, name] = repoFullName.split("/");
+  const viewerLogin = await fetchViewerLogin();
+  const wanted = new Set(ids);
+  const approvals: ReviewRequestApproval[] = [];
+  let cursor: string | null = null;
+
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const data: PullRequestApprovalsPage = await githubGraphql<PullRequestApprovalsPage>(
+      PULL_REQUEST_APPROVALS_QUERY,
+      { owner, name, cursor },
+    );
+
+    if (!data.repository) {
+      throw new Error(`GitHub repository not found: ${repoFullName}`);
+    }
+
+    const { pageInfo, nodes } = data.repository.pullRequests;
+
+    for (const node of nodes) {
+      if (!wanted.has(String(node.number))) continue;
+      approvals.push({
+        id: String(node.number),
+        reference: `#${node.number}`,
+        headSha: node.headRefOid,
+        fromFork: node.isCrossRepository,
+        humanApprovedAt: latestHumanApprovalAt(node, viewerLogin),
+      });
+    }
+
+    if (!pageInfo.hasNextPage) break;
+    cursor = pageInfo.endCursor;
+  }
+
+  return approvals;
+}
+
 export async function fetchPullRequest(repoFullName: string, id: string): Promise<RepoReviewRequest> {
   const [owner, name] = repoFullName.split("/");
   const viewerLogin = await fetchViewerLogin();
@@ -341,6 +449,49 @@ export async function fetchPullRequest(repoFullName: string, id: string): Promis
   }
 
   return mapPullRequestNode(data.repository.pullRequest, viewerLogin);
+}
+
+interface ClosingIssuesPage {
+  repository: {
+    pullRequest: {
+      closingIssuesReferences: {
+        pageInfo: { hasNextPage: boolean; endCursor: string | null };
+        nodes: Array<{ number: number; repository: { nameWithOwner: string } }>;
+      };
+    } | null;
+  } | null;
+}
+
+export async function fetchPullRequestClosingReferences(repoFullName: string, id: string): Promise<string[]> {
+  const [owner, name] = repoFullName.split("/");
+  const references: string[] = [];
+  let cursor: string | null = null;
+
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const data: ClosingIssuesPage = await githubGraphql<ClosingIssuesPage>(CLOSING_ISSUES_QUERY, {
+      owner,
+      name,
+      number: parseInt(id, 10),
+      cursor,
+    });
+
+    const pullRequest = data.repository?.pullRequest;
+    if (!pullRequest) {
+      throw new Error(`GitHub pull request not found: ${repoFullName}#${id}`);
+    }
+
+    const { nodes, pageInfo } = pullRequest.closingIssuesReferences;
+    for (const node of nodes) {
+      if (node.repository.nameWithOwner.toLowerCase() === repoFullName.toLowerCase()) {
+        references.push(`#${node.number}`);
+      }
+    }
+
+    if (!pageInfo.hasNextPage) return references;
+    cursor = pageInfo.endCursor;
+  }
+
+  throw new Error(`${repoFullName}#${id} closes more than ${MAX_PAGES * CLOSING_ISSUES_PER_PAGE} issues`);
 }
 
 export async function fetchPullRequestDiffHash(
@@ -369,7 +520,7 @@ export async function fetchPullRequestDiffHash(
   return hashDiffText(await response.text());
 }
 
-async function githubRest(token: ForgeToken, method: string, path: string, body?: unknown): Promise<void> {
+async function githubRest(token: ForgeToken, method: string, path: string, body?: unknown): Promise<Response> {
   const response = await fetch(`https://api.github.com${path}`, {
     method,
     headers: {
@@ -386,15 +537,160 @@ async function githubRest(token: ForgeToken, method: string, path: string, body?
       `GitHub API error (using ${token.envName}): ${response.status} ${response.statusText}: ${detail}`,
     );
   }
+
+  return response;
 }
 
 export async function rebasePullRequest(repoFullName: string, id: string): Promise<void> {
   await githubRest(GITHUB_AGENT_TOKEN, "PUT", `/repos/${repoFullName}/pulls/${id}/update-branch`);
 }
 
-export async function mergePullRequest(repoFullName: string, id: string): Promise<void> {
+export async function retargetPullRequest(repoFullName: string, id: string, branch: string): Promise<void> {
+  await githubRest(GITHUB_AGENT_TOKEN, "PATCH", `/repos/${repoFullName}/pulls/${id}`, { base: branch });
+}
+
+export async function fetchGitHubDefaultBranch(repoFullName: string): Promise<string> {
+  const response = await githubRest(GITHUB_AGENT_TOKEN, "GET", `/repos/${repoFullName}`);
+  const { default_branch: defaultBranch } = (await response.json()) as { default_branch?: unknown };
+  if (typeof defaultBranch !== "string" || defaultBranch === "") {
+    throw new Error(`GitHub repository ${repoFullName} reported no default branch`);
+  }
+  return defaultBranch;
+}
+
+export async function fetchGitHubBranchSha(repoFullName: string, branch: string): Promise<string> {
+  const response = await githubRest(
+    GITHUB_AGENT_TOKEN,
+    "GET",
+    `/repos/${repoFullName}/branches/${encodeURIComponent(branch)}`,
+  );
+  const { commit } = (await response.json()) as { commit?: { sha?: unknown } };
+  if (typeof commit?.sha !== "string" || commit.sha === "") {
+    throw new Error(`GitHub branch ${repoFullName}@${branch} reported no commit sha`);
+  }
+  return commit.sha;
+}
+
+async function fetchGitHubTreeSha(repoFullName: string, sha: string): Promise<string> {
+  const response = await githubRest(GITHUB_AGENT_TOKEN, "GET", `/repos/${repoFullName}/git/commits/${sha}`);
+  const { tree } = (await response.json()) as { tree?: { sha?: unknown } };
+  if (typeof tree?.sha !== "string" || tree.sha === "") {
+    throw new Error(`GitHub commit ${repoFullName}@${sha} reported no tree sha`);
+  }
+  return tree.sha;
+}
+
+export async function haveSameGitHubTree(repoFullName: string, shaA: string, shaB: string): Promise<boolean> {
+  const [treeA, treeB] = await Promise.all([
+    fetchGitHubTreeSha(repoFullName, shaA),
+    fetchGitHubTreeSha(repoFullName, shaB),
+  ]);
+  return treeA === treeB;
+}
+
+async function fetchPullRequestHead(
+  repoFullName: string,
+  id: string,
+): Promise<{ title: string; branch: string; headSha: string }> {
+  const response = await githubRest(GITHUB_AGENT_TOKEN, "GET", `/repos/${repoFullName}/pulls/${id}`);
+  const { title, head } = (await response.json()) as { title?: unknown; head?: { ref?: unknown; sha?: unknown } };
+  if (typeof title !== "string" || typeof head?.ref !== "string" || typeof head.sha !== "string") {
+    throw new Error(`GitHub pull request ${repoFullName}#${id} reported no title, head branch or head sha`);
+  }
+  return { title, branch: head.ref, headSha: head.sha };
+}
+
+async function requirePullRequestHead(
+  repoFullName: string,
+  id: string,
+  { headSha, ontoSha }: RestackTarget,
+): Promise<{ title: string; branch: string }> {
+  const pullRequest = await fetchPullRequestHead(repoFullName, id);
+  if (pullRequest.headSha !== headSha) {
+    throw new Error(
+      `${repoFullName}#${id} moved from ${headSha} to ${pullRequest.headSha} while it was being restacked onto ${ontoSha}`,
+    );
+  }
+  return pullRequest;
+}
+
+export async function restackPullRequestOnto(repoFullName: string, id: string, target: RestackTarget): Promise<string> {
+  const { title } = await requirePullRequestHead(repoFullName, id, target);
+  const tree = await fetchGitHubTreeSha(repoFullName, target.headSha);
+  const created = await githubRest(GITHUB_AGENT_TOKEN, "POST", `/repos/${repoFullName}/git/commits`, {
+    message: title,
+    tree,
+    parents: [target.ontoSha],
+  });
+  const { sha } = (await created.json()) as { sha?: unknown };
+  if (typeof sha !== "string" || sha === "") {
+    throw new Error(`GitHub created the restacked commit of ${repoFullName}#${id} without reporting its sha`);
+  }
+  const { branch } = await requirePullRequestHead(repoFullName, id, target);
+  const ref = branch.split("/").map(encodeURIComponent).join("/");
+  await githubRest(GITHUB_AGENT_TOKEN, "PATCH", `/repos/${repoFullName}/git/refs/heads/${ref}`, { sha, force: true });
+  return sha;
+}
+
+export async function approvePullRequest(repoFullName: string, id: string, headSha: string): Promise<void> {
+  await githubRest(GITHUB_MERGE_TOKEN, "POST", `/repos/${repoFullName}/pulls/${id}/reviews`, {
+    commit_id: headSha,
+    event: "APPROVE",
+  });
+}
+
+async function fetchMergeLogin(): Promise<string> {
+  if (!mergeLoginPromise) {
+    mergeLoginPromise = githubRest(GITHUB_MERGE_TOKEN, "GET", "/user")
+      .then((response) => response.json() as Promise<{ login: string }>)
+      .then((user) => user.login);
+    mergeLoginPromise.catch(() => {
+      mergeLoginPromise = null;
+    });
+  }
+  return mergeLoginPromise;
+}
+
+interface GitHubReview {
+  id: number;
+  state: string;
+  user: { login: string } | null;
+}
+
+async function fetchReviews(repoFullName: string, id: string): Promise<GitHubReview[]> {
+  const reviews: GitHubReview[] = [];
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const response = await githubRest(
+      GITHUB_AGENT_TOKEN,
+      "GET",
+      `/repos/${repoFullName}/pulls/${id}/reviews?per_page=100&page=${page}`,
+    );
+    const batch = (await response.json()) as GitHubReview[];
+    reviews.push(...batch);
+    if (batch.length < 100) return reviews;
+  }
+  throw new Error(`${repoFullName}#${id} has more than ${MAX_PAGES * 100} reviews`);
+}
+
+export async function unapprovePullRequest(repoFullName: string, id: string): Promise<void> {
+  const [mergeLogin, reviews] = await Promise.all([fetchMergeLogin(), fetchReviews(repoFullName, id)]);
+  for (const review of reviews) {
+    if (review.state !== "APPROVED" || review.user?.login !== mergeLogin) continue;
+    await githubRest(GITHUB_MERGE_TOKEN, "PUT", `/repos/${repoFullName}/pulls/${id}/reviews/${review.id}/dismissals`, {
+      message: "Approval revoked in Code Remote Control",
+      event: "DISMISS",
+    });
+  }
+}
+
+export async function mergePullRequest(repoFullName: string, id: string): Promise<string> {
   const config = await loadConfigurations();
-  await githubRest(GITHUB_MERGE_TOKEN, "PUT", `/repos/${repoFullName}/pulls/${id}/merge`, {
+  const response = await githubRest(GITHUB_MERGE_TOKEN, "PUT", `/repos/${repoFullName}/pulls/${id}/merge`, {
     merge_method: config.merge_method ?? "merge",
   });
+  const { sha } = (await response.json()) as { sha?: unknown };
+  if (typeof sha !== "string" || sha === "") {
+    throw new Error(`GitHub merged ${repoFullName}#${id} without reporting the resulting commit sha`);
+  }
+  return sha;
 }

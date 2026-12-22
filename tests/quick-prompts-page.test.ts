@@ -78,16 +78,17 @@ async function installBackend(page: Page, prompts: QuickPrompt[], tasks: Task[])
       return;
     }
     if (method === "PATCH") {
-      const patch = body as { perpetual?: boolean; configName?: string };
-      if (patch.perpetual && patch.configName === "big") {
+      const patch = body as { perpetual?: boolean; templateId?: string; configName?: string };
+      const configName = patch.templateId?.replace(/^builtin:/, "") ?? patch.configName;
+      if (patch.perpetual && configName === "big") {
         await json(route, 400, { error: "Configuration 'big' for step 'review' not found" });
         return;
       }
       const updated: QuickPrompt = {
         ...prompt,
         perpetual: patch.perpetual ?? prompt.perpetual,
-        configByStep: patch.configName
-          ? (Object.fromEntries(Object.keys(ALL_DEFAULT).map((step) => [step, patch.configName])) as Record<
+        configByStep: configName
+          ? (Object.fromEntries(Object.keys(ALL_DEFAULT).map((step) => [step, configName])) as Record<
               TaskStep,
               string
             >)
@@ -117,7 +118,7 @@ describe("Quick-prompts page", () => {
 
   before(async () => {
     harness = await startClientApp({
-      "/api/configs": { configurations: [{ name: "default" }, { name: "big" }] },
+      "/api/configs": { configurations: [{ name: "default", agent: "claude" }, { name: "big", agent: "antigravity" }] },
       "/api/github/repos": {
         repos: [
           { fullName: "example/repo", description: null },
@@ -233,7 +234,7 @@ describe("Quick-prompts page", () => {
       assert.deepEqual(
         backend.requests.filter((r) => r.method === "PATCH"),
         [
-          { method: "PATCH", path: "/api/quick-prompts/a", body: { perpetual: true, configName: "default", configByStep: {} } },
+          { method: "PATCH", path: "/api/quick-prompts/a", body: { perpetual: true, templateId: "builtin:default" } },
           { method: "PATCH", path: "/api/quick-prompts/a", body: { perpetual: false } },
         ],
       );
@@ -259,13 +260,13 @@ describe("Quick-prompts page", () => {
     try {
       const prompt = row(page, "Configure me");
       await prompt.getByText("Edit configuration").click();
-      await prompt.getByRole("combobox", { name: "Configuration" }).selectOption("big");
+      await prompt.getByRole("combobox", { name: "Configuration" }).selectOption("builtin:big");
       await prompt.getByRole("button", { name: "Save configuration" }).click();
       await page.waitForFunction(
         () => document.querySelector("[data-testid=stored-config]")?.textContent === "big",
       );
       assert.deepEqual(backend.requests.filter((r) => r.method === "PATCH").map((r) => r.body), [
-        { configName: "big", configByStep: {} },
+        { templateId: "builtin:big" },
       ]);
     } finally {
       await page.close();
@@ -306,7 +307,7 @@ describe("Quick-prompts page", () => {
       await prompt.getByRole("button", { name: "Launch now" }).click();
       await prompt.getByRole("link", { name: "Instance launched-a" }).waitFor();
       assert.deepEqual(backend.requests.filter((r) => r.method === "POST"), [
-        { method: "POST", path: "/api/quick-prompts/a/tasks", body: { configName: "default", configByStep: {} } },
+        { method: "POST", path: "/api/quick-prompts/a/tasks", body: { templateId: "builtin:default" } },
       ]);
     } finally {
       await page.close();

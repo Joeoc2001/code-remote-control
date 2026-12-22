@@ -5,6 +5,7 @@ import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
+import { ConfigTemplateStore } from "./config-template-store.js";
 import { createQuickPromptsRouter } from "./quick-prompt-routes.js";
 import { QuickPromptStore } from "./quick-prompt-store.js";
 import { TaskStore } from "./store.js";
@@ -16,8 +17,8 @@ const CONFIG_FILE: ResolvedConfigFile = {
   root_domain: "example.com",
   git: { email: "bot@example.com", username: "bot" },
   configurations: [
-    { name: "default", oauth: { accessToken: "token" } },
-    { name: "big", oauth: { accessToken: "token" } },
+    { name: "default", agent: "claude", oauth: { accessToken: "token" } },
+    { name: "big", agent: "claude", oauth: { accessToken: "token" } },
   ],
 };
 
@@ -38,6 +39,7 @@ describe("quick-prompt routes", () => {
   let origin: string;
   let store: QuickPromptStore;
   let tasks: TaskStore;
+  let templates: ConfigTemplateStore;
   let configFile: ResolvedConfigFile;
   const promptBroadcasts: QuickPrompt[] = [];
   const removedBroadcasts: string[] = [];
@@ -46,12 +48,14 @@ describe("quick-prompt routes", () => {
   before(async () => {
     store = new QuickPromptStore(mkdtempSync(join(tmpdir(), "crc-quick-prompt-routes-")));
     tasks = new TaskStore(mkdtempSync(join(tmpdir(), "crc-quick-prompt-routes-tasks-")));
+    templates = new ConfigTemplateStore(mkdtempSync(join(tmpdir(), "crc-quick-prompt-routes-templates-")));
     const app = express();
     app.use(express.json());
     app.use(
       createQuickPromptsRouter({
         quickPrompts: store,
         tasks,
+        templates,
         loadConfigurations: async () => configFile,
         broadcastQuickPromptUpdated: (prompt) => promptBroadcasts.push(prompt),
         broadcastQuickPromptRemoved: (id) => removedBroadcasts.push(id),
@@ -129,6 +133,11 @@ describe("quick-prompt routes", () => {
       reviewRequest: null,
       lastReviewedSha: null,
       lastReviewedDiffHash: null,
+      approval: null,
+      approvalCancelledAt: null,
+      releaseCandidate: null,
+      restack: null,
+      forgeRebase: null,
       activeContainerId: null,
       activeStep: null,
       attemptsByStep: { create_issue: 0, implement: 0, fix_ci: 0, rebase: 0, review: 0, address_comments: 0 },
@@ -261,6 +270,19 @@ describe("quick-prompt routes", () => {
       assert.deepEqual(store.get(prompt.id)?.configByStep, allSteps("big", { review: "default" }));
     });
 
+    it("stores a template's mapping as the prompt's configuration", async () => {
+      const template = templates.add("Split", allSteps("default", { review: "big" }));
+      const prompt = store.add("github", "owner/patch-template", "Prompt");
+
+      const res = await update(prompt.id, { templateId: template.id, perpetual: true });
+      assert.equal(res.status, 200);
+      assert.deepEqual(store.get(prompt.id)?.configByStep, allSteps("default", { review: "big" }));
+      assert.equal(store.get(prompt.id)?.perpetual, true);
+
+      templates.update(template.id, { configByStep: allSteps("big") });
+      assert.deepEqual(store.get(prompt.id)?.configByStep, allSteps("default", { review: "big" }));
+    });
+
     it("refuses to make a prompt perpetual without a configuration", async () => {
       const prompt = store.add("github", "owner/patch-noconfig", "Prompt");
       const res = await update(prompt.id, { perpetual: true });
@@ -281,7 +303,10 @@ describe("quick-prompt routes", () => {
     it("validates the request body", async () => {
       const prompt = store.add("github", "owner/patch-validate", "Prompt");
       const cases: Array<{ body: unknown; error: RegExp }> = [
-        { body: {}, error: /Provide perpetual, configName or configByStep/ },
+        { body: {}, error: /Provide perpetual, templateId, configName or configByStep/ },
+        { body: { templateId: "builtin:big", configName: "big" }, error: /exactly one of templateId or configName/ },
+        { body: { templateId: "unknown" }, error: /Configuration template 'unknown' not found/ },
+        { body: { templateId: "builtin:big", configByStep: { review: "default" } }, error: /cannot be combined/ },
         { body: { perpetual: "yes", configName: "default" }, error: /perpetual must be a boolean/ },
         { body: { perpetual: true, configName: "missing" }, error: /Configuration 'missing' not found/ },
         { body: { configName: "default", configByStep: { bogus: "default" } }, error: /Unknown task step 'bogus'/ },
@@ -346,9 +371,49 @@ describe("quick-prompt routes", () => {
       assert.equal((await launch(prompt.id, { configName: "default" })).status, 201);
     });
 
+    it("launches with a user template's mapping, or a built-in's, which matches configName alone", async () => {
+      const template = templates.add("Big reviews", allSteps("default", { review: "big", address_comments: "big" }));
+      const prompt = store.add("github", "owner/launch-template", "Prompt");
+
+      const fromTemplate = await launch(prompt.id, { templateId: template.id });
+      assert.equal(fromTemplate.status, 201);
+      assert.deepEqual(
+        ((await fromTemplate.json()) as Task).configByStep,
+        allSteps("default", { review: "big", address_comments: "big" }),
+      );
+      assert.deepEqual(store.get(prompt.id)?.configByStep, allSteps("default", { review: "big", address_comments: "big" }));
+
+      const fromBuiltIn = (await (await launch(prompt.id, { templateId: "builtin:big" })).json()) as Task;
+      const fromName = (await (await launch(prompt.id, { configName: "big" })).json()) as Task;
+      assert.deepEqual(fromBuiltIn.configByStep, allSteps("big"));
+      assert.deepEqual(fromBuiltIn.configByStep, fromName.configByStep);
+    });
+
+    it("refuses a template that references a configuration since removed", async () => {
+      const template = templates.add("Retiring", allSteps("default", { fix_ci: "big" }));
+      const prompt = store.add("github", "owner/launch-retired", "Prompt");
+      configFile = { ...CONFIG_FILE, configurations: CONFIG_FILE.configurations.filter((c) => c.name !== "big") };
+
+      const res = await launch(prompt.id, { templateId: template.id });
+      assert.equal(res.status, 400);
+      assert.equal(await errorOf(res), "Configuration 'big' for step 'fix_ci' not found");
+      const builtIn = await launch(prompt.id, { templateId: "builtin:big" });
+      assert.equal(builtIn.status, 400);
+      assert.equal(await errorOf(builtIn), "Configuration template 'builtin:big' not found");
+      assert.equal(tasks.list().filter((task) => task.quickPromptId === prompt.id).length, 0);
+    });
+
     it("validates the configuration", async () => {
       const prompt = store.add("github", "owner/launch-validate", "Prompt");
-      for (const body of [{}, { configName: "missing" }, { configName: "default", configByStep: { review: "missing" } }]) {
+      for (const body of [
+        {},
+        { configName: "missing" },
+        { configName: "default", configByStep: { review: "missing" } },
+        { templateId: "builtin:default", configName: "default" },
+        { templateId: "builtin:default", configByStep: { review: "big" } },
+        { templateId: "nope" },
+        { templateId: 7 },
+      ]) {
         const res = await launch(prompt.id, body);
         assert.equal(res.status, 400, JSON.stringify(body));
       }

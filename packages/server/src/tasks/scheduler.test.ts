@@ -15,32 +15,40 @@ import type {
   TaskContainer,
   TaskSpawn,
 } from "../types.js";
+import { startRelease } from "./release-candidates.js";
+import { isPoolTerminal, RELEASE_COOLDOWN_MS, releaseCandidateStack, releaseSlice, releaseStateOf } from "../types.js";
+import type { MemberReleaseState } from "../types.js";
 import type { Forge } from "../forge/index.js";
 import { TaskStore } from "./store.js";
 import { QuickPromptStore } from "./quick-prompt-store.js";
-import { NIT_THREAD_REVIEW_LIMIT, REVIEW_CYCLE_CAP } from "./decide.js";
+import { FORGE_REBASE_TIMEOUT_MS, NIT_THREAD_REVIEW_LIMIT, PER_STEP_SPAWN_CAP, REVIEW_CYCLE_CAP } from "./decide.js";
 import {
   ATTEMPT_MAX_LIFETIME_MS,
+  HELD_CONTAINER_SUFFIX,
   CLOSURE_GRACE_MS,
   MAX_CONSECUTIVE_ERRORS,
-  MAX_STAGES,
   STALL_POKE_INTERVAL_MS,
   runTaskSchedulerTick,
   type SchedulerDeps,
 } from "./scheduler.js";
 import { DISCARDED_CONTAINER_ERROR, resumeTask } from "./resume.js";
+import { withdrawApproval } from "./approval.js";
+import { runApprovalPoll } from "./approval-poll.js";
+import { makeNewTask } from "./new-task.js";
 import { makeAttempt, makeLinkedTask, makeReviewRequest, makeTask, makeTextTask } from "../testing/fixtures.js";
 
 const NOW = new Date("2026-08-20T12:00:00.000Z");
 const RECENT_START = "2026-08-20T11:30:00.000Z";
 const minutesAgo = (minutes: number) => new Date(NOW.getTime() - minutes * 60_000).toISOString();
+const minutesAfter = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
+const AFTER_COOLDOWN = new Date(NOW.getTime() + RELEASE_COOLDOWN_MS);
 const CONTAINER_ID = "c0ffee0000000000";
 const CONTAINER_NAME = "crc-test-c0ffee";
 
 const CONFIG_FILE: ResolvedConfigFile = {
   root_domain: "example.com",
   git: { email: "bot@example.com", username: "bot" },
-  configurations: [{ name: "default", oauth: { accessToken: "token" } }],
+  configurations: [{ name: "default", agent: "claude", oauth: { accessToken: "token" } }],
 };
 
 function makeContainer(id: string, name: string, status = "running"): ManagedContainer {
@@ -48,9 +56,10 @@ function makeContainer(id: string, name: string, status = "running"): ManagedCon
     id,
     name,
     configName: "default",
+    agent: "claude",
     repoName: "acme/widgets",
     status,
-    health: { container: "running", claude: "healthy" },
+    health: { container: "running", agent: "healthy" },
     subdomain: name,
     createdAt: RECENT_START,
   };
@@ -67,15 +76,18 @@ function instanceStatus(
 function makeCodeStatus(
   reviewRequest: { id: string; url: string; sourceBranch: string } | null,
   createdIssueUrl: string | null = null,
+  isMaterialChange: boolean | null = false,
 ): ContainerCodeStatus {
   return {
     branch: "feature",
     commitSha: "abc123",
+    headSha: "abc123",
     orgName: "acme",
     repoName: "widgets",
     provider: "github",
     currentTaskDescription: null,
     createdIssueUrl,
+    isMaterialChange,
     reviewRequest: reviewRequest
       ? {
           id: reviewRequest.id,
@@ -106,15 +118,26 @@ interface HarnessOptions {
   getContainerError?: Error;
   getReviewRequest?: (repoFullName: string, id: string) => Promise<RepoReviewRequest>;
   diffHash?: string | null;
+  closingReferences?: string[];
+  closingReferencesError?: Error;
   workItemsError?: Error;
   instanceStatus?: Record<string, InstanceStatus>;
   codeStatus?: Record<string, ContainerCodeStatus>;
   pokeError?: Error;
+  approveError?: Error;
+  mergeError?: Error;
+  mergeChangesTree?: boolean;
+  restackError?: Error;
+  treeComparisonError?: Error;
+  mainTipSha?: string;
+  forgeApprovedIds?: string[];
   now?: Date;
+  stateDir?: string;
 }
 
 function makeHarness(options: HarnessOptions) {
-  const store = new TaskStore(mkdtempSync(join(tmpdir(), "crc-scheduler-")));
+  const stateDir = options.stateDir ?? mkdtempSync(join(tmpdir(), "crc-scheduler-"));
+  const store = new TaskStore(stateDir);
   for (const task of options.tasks) store.save(task);
   const quickPrompts = new QuickPromptStore(mkdtempSync(join(tmpdir(), "crc-scheduler-prompts-")));
   const promptBroadcasts: QuickPrompt[] = [];
@@ -124,7 +147,16 @@ function makeHarness(options: HarnessOptions) {
   const removed: string[] = [];
   const rebased: string[] = [];
   const diffHashFetches: string[] = [];
+  const closingReferenceFetches: Array<{ repoFullName: string; id: string }> = [];
   const merged: string[] = [];
+  const retargeted: Array<{ id: string; branch: string }> = [];
+  const restacked: Array<{ id: string; headSha: string; ontoSha: string }> = [];
+  const treeComparisons: Array<[string, string]> = [];
+  const trees = new Map<string, string>();
+  const treeOf = (sha: string) => trees.get(sha) ?? sha;
+  const approved: Array<{ id: string; headSha: string }> = [];
+  const unapproved: string[] = [];
+  const forgeApprovedAt = new Map((options.forgeApprovedIds ?? []).map((id) => [id, "2026-08-20T10:00:00.000Z"]));
   const pokes: Array<{ containerId: string; message: string }> = [];
   const broadcasts: Task[] = [];
   const containers = new Map(
@@ -142,13 +174,23 @@ function makeHarness(options: HarnessOptions) {
       options.onListReviewRequests?.(repoFullName);
       if (options.listError) throw options.listError;
       if (options.listErrorFor === repoFullName) throw new Error(`listing ${repoFullName} failed`);
-      return options.snapshot ?? [];
+      return (options.snapshot ?? []).map((item) =>
+        forgeApprovedAt.has(item.id) ? { ...item, humanApprovedAt: forgeApprovedAt.get(item.id)! } : item,
+      );
+    },
+    listApprovals: async () => {
+      throw new Error("The scheduler tick must not poll approvals");
     },
     getReviewRequest:
       options.getReviewRequest ??
       (async (_repo, id) => {
         throw new Error(`No single-item fetch stubbed for ${id}`);
       }),
+    getClosingWorkItemReferences: async (repoFullName, id) => {
+      closingReferenceFetches.push({ repoFullName, id });
+      if (options.closingReferencesError) throw options.closingReferencesError;
+      return options.closingReferences ?? [];
+    },
     getDiffHash: async (_repo, id) => {
       diffHashFetches.push(id);
       return options.diffHash === undefined ? "diff-hash-1" : options.diffHash;
@@ -156,8 +198,39 @@ function makeHarness(options: HarnessOptions) {
     rebase: async (_repo, id) => {
       rebased.push(id);
     },
+    approve: async (_repo, id, headSha) => {
+      if (options.approveError) throw options.approveError;
+      approved.push({ id, headSha });
+      forgeApprovedAt.set(id, NOW.toISOString());
+    },
+    unapprove: async (_repo, id) => {
+      unapproved.push(id);
+      forgeApprovedAt.delete(id);
+    },
     merge: async (_repo, id) => {
+      if (options.mergeError) throw options.mergeError;
       merged.push(id);
+      const mergeSha = `merge-of-${id}`;
+      const mergedHead = options.snapshot?.find((item) => item.id === id)?.headSha;
+      if (mergedHead !== undefined && !options.mergeChangesTree) trees.set(mergeSha, treeOf(mergedHead));
+      return mergeSha;
+    },
+    retarget: async (_repo, id, branch) => {
+      retargeted.push({ id, branch });
+    },
+    getDefaultBranch: async () => "main",
+    getBranchSha: async () => options.mainTipSha ?? "main-tip",
+    haveSameTree: async (_repo, shaA, shaB) => {
+      treeComparisons.push([shaA, shaB]);
+      if (options.treeComparisonError) throw options.treeComparisonError;
+      return treeOf(shaA) === treeOf(shaB);
+    },
+    restackOnto: async (_repo, id, { headSha, ontoSha }) => {
+      if (options.restackError) throw options.restackError;
+      restacked.push({ id, headSha, ontoSha });
+      const restackedSha = `restack-${restacked.length}-of-${id}`;
+      trees.set(restackedSha, treeOf(headSha));
+      return restackedSha;
     },
   };
 
@@ -206,18 +279,32 @@ function makeHarness(options: HarnessOptions) {
 
   return {
     deps,
+    options,
+    stateDir,
     store,
     quickPrompts,
     created,
     removed,
     rebased,
     merged,
+    retargeted,
+    restacked,
+    treeComparisons,
+    trees,
+    approved,
+    unapproved,
     pokes,
     broadcasts,
     promptBroadcasts,
     reviewRequestListings,
     diffHashFetches,
+    closingReferenceFetches,
   };
+}
+
+async function tickAfterCooldown(harness: ReturnType<typeof makeHarness>): Promise<void> {
+  harness.options.now = AFTER_COOLDOWN;
+  await runTaskSchedulerTick(harness.deps);
 }
 
 function makeActiveTask(overrides: Partial<Task> = {}): Task {
@@ -282,6 +369,36 @@ describe("scheduler: spawning", () => {
     assert.equal(task.attempts[0].headShaBefore, "def456");
     assert.equal(task.attempts[0].diffHashBefore, "diff-hash-1");
     assert.deepEqual(harness.diffHashFetches, ["12"]);
+  });
+
+  it("goes straight to reviewing on the first tick of a task attached to an existing PR/MR", async () => {
+    const task = makeNewTask(
+      "acme/widgets",
+      "github",
+      makeTask().configByStep,
+      {
+        workItem: makeTask().workItem!,
+        reviewRequest: { id: "12", url: "https://github.com/acme/widgets/pull/12", sourceBranch: "feature" },
+      },
+      NOW,
+    );
+    const harness = makeHarness({ tasks: [task], snapshot: [makeReviewRequest({ headSha: "def456" })] });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(harness.created.length, 1);
+    assert.match(harness.created[0].prompt, /Review pull request #12/);
+    assert.doesNotMatch(harness.created[0].prompt, /open a pull\/merge request/);
+    assert.equal(task.phase, "agent_running");
+    assert.equal(task.activeStep, "review");
+    assert.equal(task.attemptsByStep.implement, 0);
+    assert.equal(task.attemptsByStep.review, 1);
+    assert.equal(task.attempts[0].headShaBefore, "def456");
+    assert.deepEqual(task.reviewRequest, {
+      id: "12",
+      url: "https://github.com/acme/widgets/pull/12",
+      sourceBranch: "feature",
+    });
   });
 
   it("tells the first review agent to leave nits as resolvable threads", async () => {
@@ -368,7 +485,7 @@ describe("scheduler: spawning", () => {
     assert.equal(harness.created.length, 1);
     assert.equal(task.activeStep, "rebase");
     const prompt = harness.created[0].prompt;
-    assert.match(prompt, /^Rebase pull request #12 at https:\/\/github\.com\/acme\/widgets\/pull\/12 onto the main branch/);
+    assert.match(prompt, /^Rebase pull request #12 at https:\/\/github\.com\/acme\/widgets\/pull\/12 onto its target branch `main`/);
     assert.match(prompt, /resolving any merge conflicts, and force-push the rebased branch/);
     assert.match(prompt, /if previous review left any nits or minor non-blocking suggestions on the pull request, address them too in separate commits on top of the rebase/);
     assert.match(prompt, /if no such suggestions were given, or a suggestion is contentious or would expand the scope of the change, leave it alone/);
@@ -586,7 +703,7 @@ describe("scheduler: watching a running agent", () => {
     await runTaskSchedulerTick(harness.deps);
     assert.equal(task.attempts[1].finishedObservation?.headSha, "abc123");
 
-    options.codeStatus = { [CONTAINER_NAME]: { ...makeCodeStatus(null), commitSha: "pushed456" } };
+    options.codeStatus = { [CONTAINER_NAME]: { ...makeCodeStatus(null), headSha: "pushed456" } };
     await runTaskSchedulerTick(harness.deps);
 
     assert.equal(harness.removed.length, 0);
@@ -691,7 +808,7 @@ describe("scheduler: watching a running agent", () => {
     assert.equal(harness.pokes[0].containerId, CONTAINER_ID);
     assert.match(harness.pokes[0].message, /waiting on background work for over 30 minutes/);
     assert.match(harness.pokes[0].message, /shell "Wait for CI", agent "Review the diff"/);
-    assert.match(harness.pokes[0].message, /TaskStop/);
+    assert.match(harness.pokes[0].message, /Stop any that are hung/);
     assert.equal(task.attempts[0].pokeCount, 1);
     assert.equal(task.attempts[0].lastPokedAt, NOW.toISOString());
     assert.equal(task.phase, "agent_running");
@@ -1180,7 +1297,7 @@ describe("scheduler: resuming a held attempt", () => {
       codeStatus: {
         [CONTAINER_NAME]: {
           ...makeCodeStatus({ id: "12", url: "https://github.com/acme/widgets/pull/12", sourceBranch: "feature" }),
-          commitSha: "def456",
+          headSha: "def456",
         },
       },
       snapshot: [makeReviewRequest({ ciState: "failed" })],
@@ -1199,7 +1316,15 @@ describe("scheduler: resuming a held attempt", () => {
     await runTaskSchedulerTick(harness.deps);
     await runTaskSchedulerTick(harness.deps);
 
+    assert.deepEqual(harness.removed, []);
+    assert.equal(harness.pokes.length, 1);
+    assert.match(harness.pokes[0].message, /pull request #12 .* will not close #7 when merged/);
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
     assert.deepEqual(harness.removed, [CONTAINER_ID]);
+    assert.equal(harness.pokes.length, 1);
     assert.equal(task.reviewRequest?.id, "12");
     assert.equal(task.activeContainerId, null);
     assert.ok(task.attempts[0].finishedAt);
@@ -1244,7 +1369,7 @@ describe("scheduler: resuming a held attempt", () => {
       codeStatus: {
         [CONTAINER_NAME]: {
           ...makeCodeStatus({ id: "12", url: "https://github.com/acme/widgets/pull/12", sourceBranch: "feature" }),
-          commitSha: "def456",
+          headSha: "def456",
         },
       },
       snapshot: [makeReviewRequest({ ciState: "failed" })],
@@ -1255,7 +1380,15 @@ describe("scheduler: resuming a held attempt", () => {
     await runTaskSchedulerTick(harness.deps);
     await runTaskSchedulerTick(harness.deps);
 
+    assert.deepEqual(harness.removed, []);
+    assert.equal(harness.pokes.length, 1);
+    assert.match(harness.pokes[0].message, /pull request #12 .* will not close #7 when merged/);
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
     assert.deepEqual(harness.removed, [CONTAINER_ID]);
+    assert.equal(harness.pokes.length, 1);
     assert.equal(task.reviewRequest?.id, "12");
     assert.equal(task.activeContainerId, null);
     assert.ok(task.attempts[0].finishedAt);
@@ -1632,22 +1765,172 @@ describe("scheduler: forge-state evaluation", () => {
     await runTaskSchedulerTick(harness.deps);
 
     assert.deepEqual(harness.rebased, ["12"]);
-    assert.equal(task.phase, "waiting_ci");
+    assert.equal(task.phase, "rebasing");
+    assert.deepEqual(task.forgeRebase, { headSha: "abc123", requestedAt: NOW.toISOString() });
+    assert.deepEqual(harness.store.get(task.id)?.forgeRebase, task.forgeRebase);
     assert.equal(harness.created.length, 0);
+  });
+
+  it("asks the forge to rebase a head once, however many ticks the head stays put", async () => {
+    const task = makeLinkedTask({ repoSource: "gitlab" });
+    const harness = makeHarness({
+      tasks: [task],
+      snapshot: [makeReviewRequest({ kind: "merge_request", needsRebase: true })],
+    });
+
+    for (let tick = 0; tick < 5; tick++) {
+      harness.options.now = new Date(NOW.getTime() + tick * 30_000);
+      await runTaskSchedulerTick(harness.deps);
+      assert.equal(task.phase, "rebasing");
+    }
+
+    assert.deepEqual(harness.rebased, ["12"]);
+    assert.deepEqual(task.forgeRebase, { headSha: "abc123", requestedAt: NOW.toISOString() });
+    assert.equal(harness.created.length, 0);
+    assert.equal(harness.broadcasts.length, 1);
+  });
+
+  it("sends a rebase agent when the forge reports that the requested rebase failed", async () => {
+    const task = makeLinkedTask({ repoSource: "gitlab" });
+    const options: HarnessOptions = {
+      tasks: [task],
+      snapshot: [makeReviewRequest({ kind: "merge_request", needsRebase: true })],
+    };
+    const harness = makeHarness(options);
+
+    await runTaskSchedulerTick(harness.deps);
+    options.snapshot = [makeReviewRequest({ kind: "merge_request", needsRebase: true, rebaseInProgress: true })];
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(harness.created.length, 0);
+    assert.equal(task.phase, "rebasing");
+
+    options.snapshot = [makeReviewRequest({ kind: "merge_request", needsRebase: true, rebaseError: "Rebase failed" })];
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.rebased, ["12"]);
+    assert.deepEqual(harness.created.map(({ spawn }) => spawn.step), ["rebase"]);
+    assert.equal(task.attempts[task.attempts.length - 1].headShaBefore, "abc123");
+    assert.equal(task.phase, "agent_running");
+  });
+
+  it("sends a rebase agent when a requested forge rebase has not moved the head within the timeout", async () => {
+    const task = makeLinkedTask({ repoSource: "gitlab" });
+    const harness = makeHarness({
+      tasks: [task],
+      snapshot: [makeReviewRequest({ kind: "merge_request", needsRebase: true })],
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+    harness.options.now = new Date(NOW.getTime() + FORGE_REBASE_TIMEOUT_MS - 1);
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(harness.created.length, 0);
+
+    harness.options.now = new Date(NOW.getTime() + FORGE_REBASE_TIMEOUT_MS);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.rebased, ["12"]);
+    assert.deepEqual(harness.created.map(({ spawn }) => spawn.step), ["rebase"]);
+  });
+
+  it("fails the task loudly when neither the forge nor the rebase agents can move the head", async () => {
+    const task = makeLinkedTask({
+      repoSource: "gitlab",
+      forgeRebase: { headSha: "abc123", requestedAt: NOW.toISOString() },
+      attemptsByStep: { create_issue: 0, implement: 1, fix_ci: 0, rebase: PER_STEP_SPAWN_CAP, review: 0, address_comments: 0 },
+    });
+    const harness = makeHarness({
+      tasks: [task],
+      snapshot: [makeReviewRequest({ kind: "merge_request", needsRebase: true, rebaseError: "Rebase failed" })],
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(task.phase, "failed");
+    assert.match(task.error ?? "", /Step 'rebase' hit its spawn cap/);
+    assert.deepEqual(harness.rebased, []);
+  });
+
+  it("forgets the request once the head moves, and asks again when the new head falls behind", async () => {
+    const task = makeLinkedTask({ repoSource: "gitlab", lastReviewedSha: "abc123", lastReviewedDiffHash: "diff-hash-1" });
+    const options: HarnessOptions = {
+      tasks: [task],
+      snapshot: [makeReviewRequest({ kind: "merge_request", needsRebase: true })],
+    };
+    const harness = makeHarness(options);
+
+    await runTaskSchedulerTick(harness.deps);
+    options.snapshot = [makeReviewRequest({ kind: "merge_request", headSha: "rebased789", ciState: "running" })];
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(task.forgeRebase, null);
+    assert.equal(harness.store.get(task.id)?.forgeRebase, null);
+    assert.equal(task.phase, "waiting_ci");
+
+    options.now = new Date(NOW.getTime() + 2 * FORGE_REBASE_TIMEOUT_MS);
+    options.snapshot = [makeReviewRequest({ kind: "merge_request", headSha: "rebased789", needsRebase: true })];
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.rebased, ["12", "12"]);
+    assert.deepEqual(task.forgeRebase, { headSha: "rebased789", requestedAt: options.now.toISOString() });
+    assert.equal(harness.created.length, 0);
+  });
+
+  it("forgets the request when the head no longer needs a rebase, so a later one goes to the forge again", async () => {
+    const task = makeLinkedTask({ repoSource: "gitlab", lastReviewedSha: "abc123" });
+    const options: HarnessOptions = {
+      tasks: [task],
+      snapshot: [makeReviewRequest({ kind: "merge_request", needsRebase: true })],
+    };
+    const harness = makeHarness(options);
+
+    await runTaskSchedulerTick(harness.deps);
+    options.snapshot = [makeReviewRequest({ kind: "merge_request" })];
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.forgeRebase, null);
+
+    options.now = new Date(NOW.getTime() + 2 * FORGE_REBASE_TIMEOUT_MS);
+    options.snapshot = [makeReviewRequest({ kind: "merge_request", needsRebase: true })];
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.rebased, ["12", "12"]);
+    assert.equal(harness.created.length, 0);
+  });
+
+  it("keeps the request while the forge has not yet computed whether the head is behind", async () => {
+    const task = makeLinkedTask({ repoSource: "gitlab" });
+    const options: HarnessOptions = {
+      tasks: [task],
+      snapshot: [makeReviewRequest({ kind: "merge_request", needsRebase: true })],
+    };
+    const harness = makeHarness(options);
+
+    await runTaskSchedulerTick(harness.deps);
+    options.snapshot = [makeReviewRequest({ kind: "merge_request", mergeStateKnown: false })];
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(task.forgeRebase, { headSha: "abc123", requestedAt: NOW.toISOString() });
+
+    options.snapshot = [makeReviewRequest({ kind: "merge_request", needsRebase: true })];
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.rebased, ["12"]);
   });
 
   it("merges an approved, reviewed, comment-free PR", async () => {
     const task = makeLinkedTask({ lastReviewedSha: "abc123" });
     const harness = makeHarness({
       tasks: [task],
-      snapshot: [makeReviewRequest({ approvedByHuman: true })],
+      snapshot: [makeReviewRequest({ humanApprovedAt: "2026-08-20T10:00:00.000Z" })],
     });
 
     await runTaskSchedulerTick(harness.deps);
 
+    assert.deepEqual(harness.merged, []);
+    assert.equal(task.phase, "waiting_release");
+
+    await tickAfterCooldown(harness);
+
     assert.deepEqual(harness.merged, ["12"]);
     assert.equal(task.phase, "checking_closure");
-    assert.equal(task.mergedAt, NOW.toISOString());
+    assert.equal(task.mergedAt, AFTER_COOLDOWN.toISOString());
   });
 
   it("holds in waiting_approval until a human approves", async () => {
@@ -1843,6 +2126,8 @@ describe("scheduler: recovering agent containers after a restart", () => {
       pokeCount: 0,
       lastPokedAt: null,
       resumedAt: null,
+      isMaterial: null,
+      closureNotice: null,
     });
     assert.equal(harness.store.list()[0].activeContainerId, ORPHAN_ID);
   });
@@ -2222,15 +2507,16 @@ describe("scheduler: multi-stage tasks", () => {
     const task = makeLinkedTask({ lastReviewedSha: "abc123" });
     const options: HarnessOptions = {
       tasks: [task],
-      snapshot: [makeReviewRequest({ approvedByHuman: true })],
+      snapshot: [makeReviewRequest({ humanApprovedAt: "2026-08-20T10:00:00.000Z" })],
       workItems: [openIssue()],
     };
     const harness = makeHarness(options);
 
     await runTaskSchedulerTick(harness.deps);
+    await tickAfterCooldown(harness);
     assert.deepEqual(harness.merged, ["12"]);
     assert.equal(task.phase, "checking_closure");
-    assert.equal(task.mergedAt, NOW.toISOString());
+    assert.equal(task.mergedAt, AFTER_COOLDOWN.toISOString());
 
     options.workItems = [];
     await runTaskSchedulerTick(harness.deps);
@@ -2405,40 +2691,8 @@ describe("scheduler: multi-stage tasks", () => {
     );
   });
 
-  it("fails instead of starting another stage once the stage cap is reached", async () => {
-    const earlierStages = Array.from({ length: MAX_STAGES - 1 }, (_, index) => ({
-      reviewRequest: { id: `${index}`, url: `https://github.com/acme/widgets/pull/${index}`, sourceBranch: "b" },
-      startedAt: "2026-08-20T08:00:00.000Z",
-      mergedAt: "2026-08-20T09:00:00.000Z",
-      firstAttemptIndex: 0,
-      attemptCount: 0,
-    }));
-    const task = makeCheckingTask({ completedStages: earlierStages });
-    const options: HarnessOptions = { tasks: [task], workItems: [openIssue()], now: AFTER_GRACE };
-    const harness = makeHarness(options);
-
-    await runTaskSchedulerTick(harness.deps);
-
-    assert.equal(task.phase, "failed");
-    assert.match(task.error ?? "", new RegExp(`#7 is still open after ${MAX_STAGES} merged stages`));
-    assert.match(task.error ?? "", /close it by hand before resuming/);
-    assert.equal(task.completedStages.length, MAX_STAGES - 1);
-    assert.equal(harness.created.length, 0);
-
-    await resumeTask({ removeContainer: async () => {}, now: () => AFTER_GRACE }, task, false);
-    await runTaskSchedulerTick(harness.deps);
-    assert.equal(task.phase, "failed");
-    assert.match(task.error ?? "", /still open after/);
-
-    await resumeTask({ removeContainer: async () => {}, now: () => AFTER_GRACE }, task, false);
-    assert.equal(task.phase, "checking_closure");
-    options.workItems = [];
-    await runTaskSchedulerTick(harness.deps);
-    assert.equal(task.phase, "merged");
-  });
-
-  it("starts the last allowed stage when one below the cap", async () => {
-    const earlierStages = Array.from({ length: MAX_STAGES - 2 }, (_, index) => ({
+  it("keeps starting new stages however many have already merged", async () => {
+    const earlierStages = Array.from({ length: 10 }, (_, index) => ({
       reviewRequest: { id: `${index}`, url: `https://github.com/acme/widgets/pull/${index}`, sourceBranch: "b" },
       startedAt: "2026-08-20T08:00:00.000Z",
       mergedAt: "2026-08-20T09:00:00.000Z",
@@ -2451,7 +2705,8 @@ describe("scheduler: multi-stage tasks", () => {
     await runTaskSchedulerTick(harness.deps);
 
     assert.equal(task.phase, "spawning");
-    assert.equal(task.completedStages.length, MAX_STAGES - 1);
+    assert.equal(task.completedStages.length, 11);
+    assert.equal(task.error, null);
   });
 
   it("records a forge error during the closure check as a task error and keeps checking", async () => {
@@ -2876,5 +3131,2794 @@ describe("scheduler: perpetual quick-prompts", () => {
     assert.equal(task?.reviewRequest?.id, "12");
     assert.equal(task?.error, null);
     assert.deepEqual(harness.promptBroadcasts, []);
+  });
+});
+
+describe("scheduler: approvals stored in CRC", () => {
+  const APPROVED_AT = "2026-08-20T11:00:00.000Z";
+
+  function approvalWhenMerging(harness: ReturnType<typeof makeHarness>) {
+    const merging = harness.broadcasts.filter((task) => task.phase === "merging");
+    assert.ok(merging.length > 0, "the task never entered the merging phase");
+    return merging[merging.length - 1].approval;
+  }
+
+  function finishActiveAttempt(step: TaskAttempt["step"], isMaterialChange: boolean | null, overrides: Partial<Task> = {}) {
+    const task = makeActiveTask({
+      activeStep: step,
+      attempts: [
+        makeAttempt({
+          step,
+          containerId: CONTAINER_ID,
+          startedAt: RECENT_START,
+          headShaBefore: "abc123",
+          closureNotice: step === "implement" ? { closesWorkItem: true, sentAt: RECENT_START } : null,
+        }),
+      ],
+      attemptsByStep: { create_issue: 0, implement: 1, fix_ci: 0, rebase: 0, review: 0, address_comments: 0, [step]: 1 },
+      approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null },
+      ...overrides,
+    });
+    const harness = makeHarness({
+      tasks: [task],
+      containers: [makeContainer(CONTAINER_ID, CONTAINER_NAME)],
+      instanceStatus: { [CONTAINER_NAME]: instanceStatus("finished", NOW.toISOString()) },
+      codeStatus: {
+        [CONTAINER_NAME]: makeCodeStatus(
+          { id: "12", url: "https://github.com/acme/widgets/pull/12", sourceBranch: "feature" },
+          null,
+          isMaterialChange,
+        ),
+      },
+      snapshot: [makeReviewRequest({ ciState: "pending" })],
+    });
+    return { task, harness };
+  }
+
+  for (const step of ["implement", "rebase", "fix_ci", "address_comments"] as const) {
+    it(`records what a finished ${step} agent reported in is_material on its attempt`, async () => {
+      const { task, harness } = finishActiveAttempt(step, true);
+
+      await runTaskSchedulerTick(harness.deps);
+      await runTaskSchedulerTick(harness.deps);
+
+      assert.deepEqual(harness.removed, [CONTAINER_ID]);
+      assert.equal(task.attempts[0].error, null);
+      assert.equal(task.attempts[0].isMaterial, true);
+      assert.equal(harness.store.get(task.id)?.attempts[0].isMaterial, true);
+    });
+
+    it(`holds the ${step} agent when it finished without writing is_material`, async () => {
+      const { task, harness } = finishActiveAttempt(step, null);
+
+      await runTaskSchedulerTick(harness.deps);
+      await runTaskSchedulerTick(harness.deps);
+
+      assert.equal(task.phase, "failed");
+      assert.equal(
+        task.error,
+        `Agent finished without writing true/false to /run/crc-is-material${HELD_CONTAINER_SUFFIX}`,
+      );
+      assert.deepEqual(harness.removed, []);
+      assert.equal(task.activeContainerId, CONTAINER_ID);
+      assert.equal(task.attempts[0].finishedAt, null);
+      assert.equal(task.attempts[0].isMaterial, null);
+      assert.deepEqual(task.approval, { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null });
+    });
+  }
+
+  for (const step of ["review", "create_issue"] as const) {
+    it(`neither asks a ${step} agent for is_material nor records one`, async () => {
+      const overrides: Partial<Task> =
+        step === "create_issue" ? { workItem: null, sourceText: "Add widgets", reviewRequest: null } : {};
+      const { task, harness } = finishActiveAttempt(step, null, overrides);
+      harness.deps.fetchCodeStatus = async () => ({
+        ...makeCodeStatus(null, "https://github.com/acme/widgets/issues/7", true),
+      });
+
+      await runTaskSchedulerTick(harness.deps);
+      await runTaskSchedulerTick(harness.deps);
+
+      assert.deepEqual(harness.removed, [CONTAINER_ID]);
+      assert.equal(task.attempts[0].error, null);
+      assert.equal(task.attempts[0].isMaterial, null);
+      assert.deepEqual(task.approval, { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null });
+    });
+  }
+
+  it("cancels the stored approval, and withdraws CRC's approval on the forge, when an agent reports a material change", async () => {
+    const { task, harness } = finishActiveAttempt("address_comments", true);
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(task.approval, null);
+    assert.equal(harness.store.get(task.id)?.approval, null);
+    assert.deepEqual(harness.unapproved, ["12"]);
+  });
+
+  it("keeps the agent's container and the approval when withdrawing the forge approval fails", async () => {
+    const { task, harness } = finishActiveAttempt("address_comments", true);
+    harness.deps.getForge("github").unapprove = async () => {
+      throw new Error("GitHub API error (using GITHUB_MERGE_TOKEN): 403 Forbidden");
+    };
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(task.error, "GitHub API error (using GITHUB_MERGE_TOKEN): 403 Forbidden");
+    assert.deepEqual(harness.removed, []);
+    assert.equal(task.activeContainerId, CONTAINER_ID);
+    assert.deepEqual(task.approval, { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null });
+  });
+
+  it("does not merge a material change on the strength of CRC's own earlier re-approval", async () => {
+    const task = makeActiveTask({
+      activeStep: "address_comments",
+      lastReviewedSha: "abc123",
+      lastReviewedDiffHash: "diff-hash-1",
+      attempts: [makeAttempt({ step: "address_comments", containerId: CONTAINER_ID, startedAt: RECENT_START })],
+      attemptsByStep: { create_issue: 0, implement: 1, fix_ci: 0, rebase: 0, review: 1, address_comments: 1 },
+      approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null },
+    });
+    const options: HarnessOptions = {
+      tasks: [task],
+      containers: [makeContainer(CONTAINER_ID, CONTAINER_NAME)],
+      instanceStatus: { [CONTAINER_NAME]: instanceStatus("finished", NOW.toISOString()) },
+      codeStatus: {
+        [CONTAINER_NAME]: makeCodeStatus(
+          { id: "12", url: "https://github.com/acme/widgets/pull/12", sourceBranch: "feature" },
+          null,
+          true,
+        ),
+      },
+      snapshot: [makeReviewRequest({ ciState: "pending" })],
+      forgeApprovedIds: ["12"],
+    };
+    const harness = makeHarness(options);
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.activeContainerId, null);
+
+    options.snapshot = [makeReviewRequest()];
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.unapproved, ["12"]);
+    assert.deepEqual(harness.merged, []);
+    assert.equal(task.approval, null);
+    assert.equal(task.phase, "waiting_approval");
+  });
+
+  it("does not merge after a manual revoke that follows CRC re-approving and the merge being refused", async () => {
+    const task = makeLinkedTask({
+      lastReviewedSha: "rebased789",
+      lastReviewedDiffHash: "diff-hash-1",
+      approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: "rebased789", rebasingFrom: null },
+    });
+    const harness = makeHarness({ tasks: [task], snapshot: [makeReviewRequest({ headSha: "rebased789" })] });
+    const forge = harness.deps.getForge("github");
+    const merge = forge.merge;
+    let refuse = true;
+    forge.merge = async (repo, id) => {
+      if (refuse) throw new Error("merge refused");
+      return merge(repo, id);
+    };
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.approved, [{ id: "12", headSha: "rebased789" }]);
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.error, "merge refused");
+
+    refuse = false;
+    await withdrawApproval(forge, task, NOW);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.unapproved, ["12"]);
+    assert.deepEqual(harness.merged, []);
+    assert.equal(task.approval, null);
+    assert.equal(task.phase, "waiting_approval");
+  });
+
+  it("clears the approval once the PR/MR has merged", async () => {
+    const task = makeLinkedTask({
+      lastReviewedSha: "abc123",
+      lastReviewedDiffHash: "diff-hash-1",
+      approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null },
+    });
+    const harness = makeHarness({ tasks: [task], snapshot: [makeReviewRequest({ humanApprovedAt: "2026-08-20T10:00:00.000Z" })] });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.equal(task.phase, "checking_closure");
+    assert.equal(task.approval, null);
+    assert.equal(harness.store.get(task.id)?.approval, null);
+  });
+
+  it("carries the stored approval onto exactly the head a non-material change pushed", async () => {
+    const { task, harness } = finishActiveAttempt("rebase", false);
+    harness.options.codeStatus![CONTAINER_NAME].headSha = "nitfix456";
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(task.approval, { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: "nitfix456", rebasingFrom: null });
+  });
+
+  it("carries the approval onto the full SHA the forge reports, not the short SHA the container displays", async () => {
+    const approvedSha = "0123456789abcdef0123456789abcdef01234567";
+    const pushedSha = "89abcdef0123456789abcdef0123456789abcdef";
+    const { task, harness } = finishActiveAttempt("rebase", false, {
+      attempts: [makeAttempt({ step: "rebase", containerId: CONTAINER_ID, startedAt: RECENT_START, headShaBefore: approvedSha })],
+      approval: { approvedAt: APPROVED_AT, headSha: approvedSha, diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null },
+    });
+    Object.assign(harness.options.codeStatus![CONTAINER_NAME], { commitSha: pushedSha.slice(0, 7), headSha: pushedSha });
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.approval?.carriesTo, pushedSha);
+
+    task.lastReviewedSha = pushedSha;
+    task.lastReviewedDiffHash = "diff-hash-2";
+    harness.options.snapshot = [makeReviewRequest({ headSha: pushedSha })];
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.approved, [{ id: "12", headSha: pushedSha }]);
+    assert.deepEqual(harness.merged, ["12"]);
+  });
+
+  it("does not carry the approval onto an outside push that lands after a non-material change", async () => {
+    const { task, harness } = finishActiveAttempt("address_comments", false);
+    harness.options.codeStatus![CONTAINER_NAME].headSha = "nitfix456";
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.activeContainerId, null);
+    assert.equal(task.approval?.carriesTo, "nitfix456");
+
+    task.lastReviewedSha = "outside999";
+    task.lastReviewedDiffHash = "diff-hash-3";
+    harness.options.snapshot = [makeReviewRequest({ headSha: "outside999" })];
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.approved, []);
+    assert.deepEqual(harness.merged, []);
+    assert.equal(task.approval, null);
+    assert.equal(task.phase, "waiting_approval");
+  });
+
+  it("carries a carried-over approval through a further non-material change", async () => {
+    const { task, harness } = finishActiveAttempt("fix_ci", false, {
+      attempts: [makeAttempt({ step: "fix_ci", containerId: CONTAINER_ID, startedAt: RECENT_START, headShaBefore: "nitfix456" })],
+      approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: "nitfix456", rebasingFrom: null },
+    });
+    harness.options.codeStatus![CONTAINER_NAME].headSha = "cifix789";
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(task.approval?.carriesTo, "cifix789");
+  });
+
+  for (const step of ["address_comments", "fix_ci"] as const) {
+    it(`keeps the approval pinned when a non-material ${step} agent started from a head nobody approved`, async () => {
+      const { task, harness } = finishActiveAttempt(step, false, {
+        lastReviewedSha: "pushed789",
+        lastReviewedDiffHash: "diff-hash-2",
+        attempts: [
+          makeAttempt({ step, containerId: CONTAINER_ID, startedAt: RECENT_START, headShaBefore: "pushed789" }),
+        ],
+      });
+
+      await runTaskSchedulerTick(harness.deps);
+      await runTaskSchedulerTick(harness.deps);
+      assert.equal(task.activeContainerId, null);
+      assert.deepEqual(task.approval, { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null });
+
+      task.lastReviewedSha = "nitfix999";
+      harness.options.snapshot = [makeReviewRequest({ headSha: "nitfix999" })];
+      await runTaskSchedulerTick(harness.deps);
+
+      assert.deepEqual(harness.approved, []);
+      assert.deepEqual(harness.merged, []);
+      assert.equal(task.approval, null);
+      assert.equal(task.phase, "waiting_approval");
+    });
+  }
+
+  it("keeps the approval pinned across a forge rebase of a head nobody approved", async () => {
+    const task = makeLinkedTask({
+      repoSource: "gitlab",
+      lastReviewedSha: "pushed789",
+      lastReviewedDiffHash: "diff-hash-2",
+      approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null },
+    });
+    const options: HarnessOptions = {
+      tasks: [task],
+      snapshot: [makeReviewRequest({ kind: "merge_request", headSha: "pushed789", needsRebase: true })],
+      diffHash: "diff-hash-2",
+    };
+    const harness = makeHarness(options);
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.rebased, ["12"]);
+    assert.deepEqual(task.approval, { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null });
+
+    options.snapshot = [makeReviewRequest({ kind: "merge_request", headSha: "rebased789" })];
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.lastReviewedSha, "rebased789");
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.approved, []);
+    assert.deepEqual(harness.merged, []);
+    assert.equal(task.approval, null);
+    assert.equal(task.phase, "waiting_approval");
+  });
+
+  it("does not re-record an approval another human left on the forge once a material change cancelled it", async () => {
+    const { task, harness } = finishActiveAttempt("address_comments", true, { lastReviewedSha: "abc123" });
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.approval, null);
+    assert.equal(task.approvalCancelledAt, NOW.toISOString());
+
+    harness.options.snapshot = [makeReviewRequest({ humanApprovedAt: "2026-08-20T11:00:00.000Z" })];
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.equal(task.approval, null);
+    assert.equal(task.phase, "waiting_approval");
+
+    harness.options.snapshot = [makeReviewRequest({ humanApprovedAt: "2026-08-20T12:05:00.000Z" })];
+    await runTaskSchedulerTick(harness.deps);
+    await tickAfterCooldown(harness);
+
+    assert.deepEqual(harness.merged, ["12"]);
+  });
+
+  it("does not record a forge approval CRC had not stored yet once a material change lands", async () => {
+    const { task, harness } = finishActiveAttempt("fix_ci", true, { lastReviewedSha: "abc123", approval: null });
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.approvalCancelledAt, NOW.toISOString());
+    assert.deepEqual(harness.unapproved, []);
+
+    harness.options.snapshot = [makeReviewRequest({ humanApprovedAt: "2026-08-20T11:00:00.000Z" })];
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.equal(task.phase, "waiting_approval");
+  });
+
+  it("does not re-record an approval another human left on the forge after a manual revoke", async () => {
+    const task = makeLinkedTask({
+      lastReviewedSha: "abc123",
+      lastReviewedDiffHash: "diff-hash-1",
+      approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null },
+    });
+    const harness = makeHarness({
+      tasks: [task],
+      snapshot: [makeReviewRequest({ humanApprovedAt: "2026-08-20T11:00:00.000Z" })],
+    });
+
+    await withdrawApproval(harness.deps.getForge("github"), task, NOW);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.equal(task.approval, null);
+    assert.equal(task.phase, "waiting_approval");
+  });
+
+  function pollSeesApproval(harness: ReturnType<typeof makeHarness>, headSha: string) {
+    harness.deps.getForge("github").listApprovals = async () => [
+      { id: "12", reference: "#12", headSha, fromFork: false, humanApprovedAt: minutesAgo(1) },
+    ];
+    return runApprovalPoll(harness.deps);
+  }
+
+  it("withdraws an approval the poll recorded mid-attempt when the agent reports a material change, keeping the pool slot", async () => {
+    const { task, harness } = finishActiveAttempt("fix_ci", true, { approval: null });
+
+    await pollSeesApproval(harness, "abc123");
+    assert.deepEqual(task.approval, { approvedAt: NOW.toISOString(), headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null });
+    assert.equal(task.phase, "agent_running");
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(task.approval, null);
+    assert.equal(task.approvalCancelledAt, NOW.toISOString());
+    assert.deepEqual(harness.unapproved, ["12"]);
+    assert.equal(task.releaseCandidate?.enteredAt, NOW.toISOString());
+
+    await pollSeesApproval(harness, "abc123");
+    assert.equal(task.approval, null);
+  });
+
+  it("carries an approval the poll recorded mid-attempt across a non-material change", async () => {
+    const { task, harness } = finishActiveAttempt("fix_ci", false, { approval: null });
+    harness.options.codeStatus![CONTAINER_NAME].headSha = "cifix789";
+
+    await pollSeesApproval(harness, "abc123");
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(task.approval, { approvedAt: NOW.toISOString(), headSha: "abc123", diffHash: "diff-hash-1", carriesTo: "cifix789", rebasingFrom: null });
+    assert.deepEqual(harness.unapproved, []);
+    assert.ok(task.releaseCandidate);
+  });
+
+  it("puts the is_material instruction in every prompt for a step that pushes code, and in no other", async () => {
+    const steps = [
+      { step: "implement", task: makeTask(), snapshot: [] },
+      { step: "fix_ci", task: makeLinkedTask(), snapshot: [makeReviewRequest({ ciState: "failed" })] },
+      { step: "rebase", task: makeLinkedTask(), snapshot: [makeReviewRequest({ hasConflicts: true })] },
+      { step: "review", task: makeLinkedTask(), snapshot: [makeReviewRequest()] },
+      {
+        step: "address_comments",
+        task: makeLinkedTask({ lastReviewedSha: "abc123" }),
+        snapshot: [makeReviewRequest({ hasUnresolvedComments: true })],
+      },
+      { step: "create_issue", task: makeTextTask(), snapshot: [] },
+    ];
+    for (const { step, task, snapshot } of steps) {
+      const harness = makeHarness({ tasks: [task], snapshot });
+      await runTaskSchedulerTick(harness.deps);
+      assert.equal(harness.created[0].spawn.step, step);
+      const pushesCode = step !== "review" && step !== "create_issue";
+      assert.equal(
+        harness.created[0].prompt.includes("write `true` or `false` (and nothing else) to /run/crc-is-material"),
+        pushesCode,
+        step,
+      );
+    }
+  });
+
+  it("records a human approval the first time it sees one and holds the merge for the cooldown", async () => {
+    const task = makeLinkedTask({ lastReviewedSha: "abc123", lastReviewedDiffHash: "diff-hash-1" });
+    const harness = makeHarness({ tasks: [task], snapshot: [makeReviewRequest({ humanApprovedAt: "2026-08-20T10:00:00.000Z" })] });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(task.approval, { approvedAt: NOW.toISOString(), headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null });
+    assert.equal(task.releaseCandidate?.enteredAt, NOW.toISOString());
+    assert.equal(task.phase, "waiting_release");
+    assert.deepEqual(harness.merged, []);
+
+    await tickAfterCooldown(harness);
+
+    assert.deepEqual(approvalWhenMerging(harness), { approvedAt: NOW.toISOString(), headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null });
+    assert.equal(task.approval, null);
+    assert.deepEqual(harness.approved, []);
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.equal(task.phase, "checking_closure");
+  });
+
+  it("keeps the recorded approval when the merge is refused, and merges on the next tick", async () => {
+    const task = makeLinkedTask({ lastReviewedSha: "abc123", lastReviewedDiffHash: "diff-hash-1" });
+    const harness = makeHarness({ tasks: [task], snapshot: [makeReviewRequest({ humanApprovedAt: "2026-08-20T10:00:00.000Z" })] });
+    const merge = harness.deps.getForge("github").merge;
+    let refuse = true;
+    harness.deps.getForge("github").merge = async (repo, id) => {
+      if (refuse) throw new Error("merge refused");
+      return merge(repo, id);
+    };
+
+    await runTaskSchedulerTick(harness.deps);
+    await tickAfterCooldown(harness);
+
+    assert.equal(task.error, "merge refused");
+    assert.equal(task.phase, "merging");
+    assert.deepEqual(harness.store.get(task.id)?.approval, { approvedAt: NOW.toISOString(), headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null });
+
+    refuse = false;
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.equal(task.phase, "checking_closure");
+  });
+
+  it("re-approves on the forge at the new head and merges when the forge reset a stored approval", async () => {
+    const task = makeLinkedTask({
+      repoSource: "gitlab",
+      lastReviewedSha: "rebased789",
+      lastReviewedDiffHash: "diff-hash-1",
+      approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: "rebased789", rebasingFrom: null },
+    });
+    const harness = makeHarness({
+      tasks: [task],
+      snapshot: [makeReviewRequest({ kind: "merge_request", headSha: "rebased789", humanApprovedAt: null })],
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.approved, [{ id: "12", headSha: "rebased789" }]);
+    assert.deepEqual(harness.merged, []);
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.deepEqual(approvalWhenMerging(harness), { approvedAt: APPROVED_AT, headSha: "rebased789", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null });
+    assert.equal(task.approval, null);
+    assert.equal(task.phase, "checking_closure");
+  });
+
+  it("does not merge or pin the approval when re-approving on the forge fails", async () => {
+    const task = makeLinkedTask({
+      repoSource: "gitlab",
+      lastReviewedSha: "rebased789",
+      lastReviewedDiffHash: "diff-hash-1",
+      approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: "rebased789", rebasingFrom: null },
+    });
+    const harness = makeHarness({
+      tasks: [task],
+      snapshot: [makeReviewRequest({ kind: "merge_request", headSha: "rebased789" })],
+      approveError: new Error("GitLab API error (using GITLAB_MERGE_TOKEN): 401 Unauthorized"),
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.equal(task.error, "GitLab API error (using GITLAB_MERGE_TOKEN): 401 Unauthorized");
+    assert.equal(task.consecutiveErrors, 1);
+    assert.deepEqual(task.approval, { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: "rebased789", rebasingFrom: null });
+  });
+
+  it("revokes a stored approval and waits for a human after an unexplained push changed the diff", async () => {
+    const task = makeLinkedTask({
+      lastReviewedSha: "pushed789",
+      lastReviewedDiffHash: "diff-hash-2",
+      approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null },
+    });
+    const harness = makeHarness({ tasks: [task], snapshot: [makeReviewRequest({ headSha: "pushed789" })] });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(task.approval, null);
+    assert.equal(task.phase, "waiting_approval");
+    assert.deepEqual(harness.approved, []);
+    assert.deepEqual(harness.unapproved, ["12"]);
+    assert.deepEqual(harness.merged, []);
+    assert.equal(harness.store.get(task.id)?.approval, null);
+  });
+
+  it("records the approval and merges once a GitLab rebase settles with the forge still approving", async () => {
+    const task = makeLinkedTask({
+      repoSource: "gitlab",
+      lastReviewedSha: "abc123",
+      lastReviewedDiffHash: "diff-hash-1",
+      attemptsByStep: { create_issue: 0, implement: 1, fix_ci: 0, rebase: 0, review: 1, address_comments: 0 },
+    });
+    const options: HarnessOptions = {
+      tasks: [task],
+      snapshot: [makeReviewRequest({ kind: "merge_request", humanApprovedAt: "2026-08-20T10:00:00.000Z", needsRebase: true })],
+      diffHash: "diff-hash-1",
+    };
+    const harness = makeHarness(options);
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.rebased, ["12"]);
+    assert.equal(task.approval, null);
+
+    options.snapshot = [makeReviewRequest({ kind: "merge_request", humanApprovedAt: "2026-08-20T10:00:00.000Z" })];
+    await runTaskSchedulerTick(harness.deps);
+    await tickAfterCooldown(harness);
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.deepEqual(approvalWhenMerging(harness), { approvedAt: NOW.toISOString(), headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null });
+    assert.equal(task.approval, null);
+  });
+
+  it("carries a recorded approval across a forge rebase whose new head the forge no longer approves", async () => {
+    const task = makeLinkedTask({
+      repoSource: "gitlab",
+      lastReviewedSha: "abc123",
+      lastReviewedDiffHash: "diff-hash-1",
+      attemptsByStep: { create_issue: 0, implement: 1, fix_ci: 0, rebase: 0, review: 1, address_comments: 0 },
+      approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null },
+    });
+    const options: HarnessOptions = {
+      tasks: [task],
+      snapshot: [makeReviewRequest({ kind: "merge_request", humanApprovedAt: "2026-08-20T10:00:00.000Z", needsRebase: true })],
+      diffHash: "diff-hash-2",
+    };
+    const harness = makeHarness(options);
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.rebased, ["12"]);
+    assert.deepEqual(task.approval, { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: "abc123" });
+    assert.deepEqual(harness.store.get(task.id)?.approval, task.approval);
+
+    options.snapshot = [makeReviewRequest({ kind: "merge_request", ciState: "running" })];
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.approval?.rebasingFrom, "abc123");
+
+    options.snapshot = [makeReviewRequest({ kind: "merge_request", headSha: "rebased789", ciState: "running" })];
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.phase, "waiting_ci");
+    assert.deepEqual(task.approval, { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: "rebased789", rebasingFrom: null });
+    assert.deepEqual(harness.store.get(task.id)?.approval, task.approval);
+
+    options.snapshot = [makeReviewRequest({ kind: "merge_request", headSha: "rebased789" })];
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(harness.created.length, 1);
+    assert.equal(harness.created[0].spawn.step, "review");
+    assert.deepEqual(harness.merged, []);
+
+    const reviewAttempt = task.attempts[task.attempts.length - 1];
+    reviewAttempt.finishedAt = NOW.toISOString();
+    task.activeContainerId = null;
+    task.activeStep = null;
+    task.lastReviewedSha = "rebased789";
+    task.lastReviewedDiffHash = "diff-hash-2";
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.phase, "checking_closure");
+    assert.deepEqual(harness.approved, [{ id: "12", headSha: "rebased789" }]);
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.deepEqual(approvalWhenMerging(harness), { approvedAt: APPROVED_AT, headSha: "rebased789", diffHash: "diff-hash-2", carriesTo: null, rebasingFrom: null });
+    assert.equal(task.approval, null);
+  });
+
+  it("does not carry the approval onto an outside push that lands after a forge rebase settled", async () => {
+    const task = makeLinkedTask({
+      repoSource: "gitlab",
+      lastReviewedSha: "abc123",
+      lastReviewedDiffHash: "diff-hash-1",
+      approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null },
+    });
+    const options: HarnessOptions = {
+      tasks: [task],
+      snapshot: [makeReviewRequest({ kind: "merge_request", needsRebase: true })],
+      diffHash: "diff-hash-2",
+    };
+    const harness = makeHarness(options);
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.rebased, ["12"]);
+
+    options.snapshot = [makeReviewRequest({ kind: "merge_request", headSha: "rebased789", ciState: "running" })];
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.approval?.carriesTo, "rebased789");
+
+    task.lastReviewedSha = "outside999";
+    task.lastReviewedDiffHash = "diff-hash-3";
+    options.snapshot = [makeReviewRequest({ kind: "merge_request", headSha: "outside999" })];
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.approved, []);
+    assert.deepEqual(harness.merged, []);
+    assert.equal(task.approval, null);
+    assert.equal(task.phase, "waiting_approval");
+  });
+
+  it("clears the approval when a new stage starts", async () => {
+    const task = makeLinkedTask({
+      phase: "checking_closure",
+      mergedAt: "2026-08-20T11:00:00.000Z",
+      approval: { approvedAt: APPROVED_AT, headSha: "abc123", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null },
+    });
+    const harness = makeHarness({
+      tasks: [task],
+      workItems: [
+        {
+          id: "7",
+          reference: "#7",
+          title: "Add widgets",
+          url: "https://github.com/acme/widgets/issues/7",
+          body: null,
+          kind: "issue",
+        },
+      ],
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(task.completedStages.length, 1);
+    assert.equal(task.approval, null);
+  });
+});
+
+describe("scheduler: telling the implement agent whether its PR/MR closes the work item", () => {
+  const PR = { id: "12", url: "https://github.com/acme/widgets/pull/12", sourceBranch: "feature" };
+
+  function makeImplementHarness(
+    overrides: Partial<HarnessOptions> = {},
+    taskOverrides: Partial<Task> = {},
+    attemptOverrides: Partial<TaskAttempt> = {},
+  ) {
+    const task = makeTask({
+      phase: "agent_running",
+      activeContainerId: CONTAINER_ID,
+      activeStep: "implement",
+      attemptsByStep: { create_issue: 0, implement: 1, fix_ci: 0, rebase: 0, review: 0, address_comments: 0 },
+      attempts: [makeAttempt({ step: "implement", containerId: CONTAINER_ID, startedAt: RECENT_START, ...attemptOverrides })],
+      ...taskOverrides,
+    });
+    const harness = makeHarness({
+      tasks: [task],
+      containers: [makeContainer(CONTAINER_ID, CONTAINER_NAME)],
+      instanceStatus: { [CONTAINER_NAME]: instanceStatus("finished", NOW.toISOString()) },
+      codeStatus: { [CONTAINER_NAME]: makeCodeStatus(PR) },
+      snapshot: [makeReviewRequest({ ciState: "pending" })],
+      ...overrides,
+    });
+    return { task, harness };
+  }
+
+  async function tick(harness: ReturnType<typeof makeHarness>, times: number): Promise<void> {
+    for (let i = 0; i < times; i++) await runTaskSchedulerTick(harness.deps);
+  }
+
+  it("tells the agent once that its PR will close the issue when the forge lists it, and keeps the container", async () => {
+    const { task, harness } = makeImplementHarness({ closingReferences: ["#3", "#7"] });
+
+    await tick(harness, 1);
+    assert.equal(harness.pokes.length, 0);
+    assert.equal(harness.closingReferenceFetches.length, 0);
+
+    await tick(harness, 1);
+
+    assert.deepEqual(harness.closingReferenceFetches, [{ repoFullName: "acme/widgets", id: "12" }]);
+    assert.equal(harness.pokes.length, 1);
+    assert.equal(harness.pokes[0].containerId, CONTAINER_ID);
+    assert.match(
+      harness.pokes[0].message,
+      /^According to GitHub, pull request #12 at https:\/\/github\.com\/acme\/widgets\/pull\/12 is currently set to close #7 when merged\./,
+    );
+    assert.doesNotMatch(harness.pokes[0].message, /[\r\n]/);
+    assert.deepEqual(harness.removed, []);
+    assert.equal(task.activeContainerId, CONTAINER_ID);
+    assert.equal(task.phase, "agent_running");
+    assert.equal(task.attempts[0].finishedAt, null);
+    assert.equal(task.attempts[0].finishedObservation, null);
+    assert.deepEqual(task.attempts[0].closureNotice, { closesWorkItem: true, sentAt: NOW.toISOString() });
+    assert.deepEqual(harness.store.get(task.id)?.attempts[0].closureNotice, {
+      closesWorkItem: true,
+      sentAt: NOW.toISOString(),
+    });
+    assert.equal(task.attempts[0].pokeCount, 0);
+  });
+
+  it("tells the agent its PR will not close the issue when the forge does not list it", async () => {
+    const { task, harness } = makeImplementHarness({ closingReferences: ["#3", "#70"] });
+
+    await tick(harness, 2);
+
+    assert.equal(harness.pokes.length, 1);
+    assert.match(
+      harness.pokes[0].message,
+      /^According to GitHub, pull request #12 at https:\/\/github\.com\/acme\/widgets\/pull\/12 will not close #7 when merged\./,
+    );
+    assert.doesNotMatch(harness.pokes[0].message, /[\r\n]/);
+    assert.deepEqual(harness.removed, []);
+    assert.deepEqual(task.attempts[0].closureNotice, { closesWorkItem: false, sentAt: NOW.toISOString() });
+  });
+
+  it("words the notice for GitLab on a GitLab task", async () => {
+    const { harness } = makeImplementHarness(
+      {
+        closingReferences: ["#7"],
+        codeStatus: {
+          [CONTAINER_NAME]: makeCodeStatus({
+            id: "45",
+            url: "https://gitlab.com/acme/widgets/-/merge_requests/45",
+            sourceBranch: "feature",
+          }),
+        },
+      },
+      { repoSource: "gitlab" },
+    );
+
+    await tick(harness, 2);
+
+    assert.deepEqual(harness.closingReferenceFetches, [{ repoFullName: "acme/widgets", id: "45" }]);
+    assert.match(
+      harness.pokes[0].message,
+      /^According to GitLab, merge request !45 at https:\/\/gitlab\.com\/acme\/widgets\/-\/merge_requests\/45 is currently set to close #7 when merged\./,
+    );
+  });
+
+  it("finishes the attempt normally once the agent has settled again, without a second notice", async () => {
+    const { task, harness } = makeImplementHarness({ closingReferences: ["#7"] });
+
+    await tick(harness, 2);
+    assert.equal(harness.pokes.length, 1);
+
+    await tick(harness, 1);
+    assert.deepEqual(harness.removed, []);
+    assert.deepEqual(task.attempts[0].finishedObservation, { headSha: "abc123", observedAt: NOW.toISOString() });
+
+    await tick(harness, 1);
+
+    assert.deepEqual(harness.removed, [CONTAINER_ID]);
+    assert.equal(harness.pokes.length, 1);
+    assert.equal(harness.closingReferenceFetches.length, 1);
+    assert.equal(task.activeContainerId, null);
+    assert.ok(task.attempts[0].finishedAt);
+    assert.equal(task.attempts[0].error, null);
+    assert.equal(task.reviewRequest?.id, "12");
+    assert.deepEqual(task.attempts[0].closureNotice, { closesWorkItem: true, sentAt: NOW.toISOString() });
+  });
+
+  it("waits while the agent works on the notice, then settles on the head it pushed", async () => {
+    const { task, harness } = makeImplementHarness({ closingReferences: [] });
+
+    await tick(harness, 2);
+    assert.equal(harness.pokes.length, 1);
+
+    harness.options.instanceStatus = { [CONTAINER_NAME]: instanceStatus("working", NOW.toISOString()) };
+    await tick(harness, 3);
+    assert.deepEqual(harness.removed, []);
+    assert.equal(task.attempts[0].finishedObservation, null);
+
+    harness.options.instanceStatus = { [CONTAINER_NAME]: instanceStatus("finished", NOW.toISOString()) };
+    harness.options.codeStatus = { [CONTAINER_NAME]: { ...makeCodeStatus(PR), headSha: "def456" } };
+    await tick(harness, 1);
+    assert.deepEqual(harness.removed, []);
+    assert.deepEqual(task.attempts[0].finishedObservation, { headSha: "def456", observedAt: NOW.toISOString() });
+
+    await tick(harness, 1);
+
+    assert.deepEqual(harness.removed, [CONTAINER_ID]);
+    assert.equal(harness.pokes.length, 1);
+    assert.equal(harness.closingReferenceFetches.length, 1);
+    assert.ok(task.attempts[0].finishedAt);
+  });
+
+  for (const step of ["fix_ci", "rebase", "address_comments", "review"] as const) {
+    it(`sends no notice to a finished ${step} agent`, async () => {
+      const task = makeActiveTask({
+        activeStep: step,
+        attempts: [makeAttempt({ step, containerId: CONTAINER_ID, startedAt: RECENT_START, headShaBefore: "abc123" })],
+        attemptsByStep: { create_issue: 0, implement: 1, fix_ci: 0, rebase: 0, review: 0, address_comments: 0, [step]: 1 },
+      });
+      const harness = makeHarness({
+        tasks: [task],
+        containers: [makeContainer(CONTAINER_ID, CONTAINER_NAME)],
+        instanceStatus: { [CONTAINER_NAME]: instanceStatus("finished", NOW.toISOString()) },
+        codeStatus: { [CONTAINER_NAME]: makeCodeStatus(PR) },
+        snapshot: [makeReviewRequest({ ciState: "pending" })],
+        closingReferences: ["#7"],
+      });
+
+      await tick(harness, 2);
+
+      assert.deepEqual(harness.pokes, []);
+      assert.deepEqual(harness.closingReferenceFetches, []);
+      assert.deepEqual(harness.removed, [CONTAINER_ID]);
+      assert.equal(task.attempts[0].closureNotice, null);
+    });
+  }
+
+  it("sends no notice to a finished create_issue agent", async () => {
+    const task = makeTextTask({
+      phase: "agent_running",
+      activeContainerId: CONTAINER_ID,
+      activeStep: "create_issue",
+      attemptsByStep: { create_issue: 1, implement: 0, fix_ci: 0, rebase: 0, review: 0, address_comments: 0 },
+      attempts: [makeAttempt({ step: "create_issue", containerId: CONTAINER_ID, startedAt: RECENT_START })],
+    });
+    const harness = makeHarness({
+      tasks: [task],
+      containers: [makeContainer(CONTAINER_ID, CONTAINER_NAME)],
+      instanceStatus: { [CONTAINER_NAME]: instanceStatus("finished", NOW.toISOString()) },
+      codeStatus: { [CONTAINER_NAME]: makeCodeStatus(null, "https://github.com/acme/widgets/issues/7") },
+      workItems: [makeTask().workItem!],
+    });
+
+    await tick(harness, 2);
+
+    assert.deepEqual(harness.pokes, []);
+    assert.deepEqual(harness.closingReferenceFetches, []);
+    assert.deepEqual(harness.removed, [CONTAINER_ID]);
+  });
+
+  it("holds the attempt without a notice when the agent opened no PR/MR", async () => {
+    const { task, harness } = makeImplementHarness({
+      closingReferences: ["#7"],
+      codeStatus: { [CONTAINER_NAME]: makeCodeStatus(null) },
+    });
+
+    await tick(harness, 2);
+
+    assert.deepEqual(harness.pokes, []);
+    assert.deepEqual(harness.closingReferenceFetches, []);
+    assert.equal(task.phase, "failed");
+    assert.match(task.error ?? "", /Implement agent finished without opening a PR\/MR/);
+    assert.equal(task.attempts[0].closureNotice, null);
+    assert.deepEqual(harness.removed, []);
+  });
+
+  it("holds the attempt without a notice when the agent did not report is_material", async () => {
+    const { task, harness } = makeImplementHarness({
+      closingReferences: ["#7"],
+      codeStatus: { [CONTAINER_NAME]: makeCodeStatus(PR, null, null) },
+    });
+
+    await tick(harness, 2);
+
+    assert.deepEqual(harness.pokes, []);
+    assert.deepEqual(harness.closingReferenceFetches, []);
+    assert.equal(task.phase, "failed");
+    assert.match(task.error ?? "", /without writing true\/false/);
+    assert.equal(task.attempts[0].closureNotice, null);
+  });
+
+  it("records a task error and keeps the attempt active when the forge cannot report closing links, then retries", async () => {
+    const { task, harness } = makeImplementHarness({
+      closingReferences: ["#7"],
+      closingReferencesError: new Error("GitLab API error: 500"),
+    });
+
+    await tick(harness, 2);
+
+    assert.deepEqual(harness.pokes, []);
+    assert.deepEqual(harness.removed, []);
+    assert.equal(task.error, "GitLab API error: 500");
+    assert.equal(task.consecutiveErrors, 1);
+    assert.equal(task.phase, "agent_running");
+    assert.equal(task.activeContainerId, CONTAINER_ID);
+    assert.equal(task.attempts[0].finishedAt, null);
+    assert.equal(task.attempts[0].closureNotice, null);
+
+    harness.options.closingReferencesError = undefined;
+    await tick(harness, 1);
+
+    assert.equal(harness.pokes.length, 1);
+    assert.equal(task.error, null);
+    assert.equal(task.consecutiveErrors, 0);
+    assert.deepEqual(task.attempts[0].closureNotice, { closesWorkItem: true, sentAt: NOW.toISOString() });
+  });
+
+  it("holds the container after repeated forge errors instead of finishing without a notice", async () => {
+    const { task, harness } = makeImplementHarness({ closingReferencesError: new Error("GitLab API error: 500") });
+
+    await tick(harness, 1 + MAX_CONSECUTIVE_ERRORS);
+
+    assert.deepEqual(harness.pokes, []);
+    assert.deepEqual(harness.removed, []);
+    assert.equal(task.phase, "failed");
+    assert.match(task.error ?? "", /GitLab API error: 500; its container was kept/);
+    assert.equal(task.activeContainerId, CONTAINER_ID);
+    assert.equal(task.attempts[0].closureNotice, null);
+  });
+
+  it("does not record the notice as sent when the poke fails, and sends it on the next tick", async () => {
+    const { task, harness } = makeImplementHarness({
+      closingReferences: ["#7"],
+      pokeError: new Error("'tmux send-keys -t' exited with status 1"),
+    });
+
+    await tick(harness, 2);
+
+    assert.equal(task.attempts[0].closureNotice, null);
+    assert.equal(task.consecutiveErrors, 1);
+    assert.deepEqual(harness.removed, []);
+
+    harness.options.pokeError = undefined;
+    await tick(harness, 1);
+
+    assert.equal(harness.pokes.length, 1);
+    assert.deepEqual(task.attempts[0].closureNotice, { closesWorkItem: true, sentAt: NOW.toISOString() });
+    assert.equal(task.consecutiveErrors, 0);
+  });
+
+  it("counts the notice as a sign of life so the agent is not stall-poked straight after it", async () => {
+    const stale = minutesAgo(STALL_POKE_INTERVAL_MS / 60_000 + 5);
+    const { task, harness } = makeImplementHarness(
+      { instanceStatus: { [CONTAINER_NAME]: instanceStatus("working", stale) } },
+      {},
+      { startedAt: stale, closureNotice: { closesWorkItem: true, sentAt: minutesAgo(1) } },
+    );
+
+    await tick(harness, 1);
+
+    assert.deepEqual(harness.pokes, []);
+    assert.equal(task.attempts[0].pokeCount, 0);
+  });
+
+  it("still stall-pokes an agent that has been silent for the whole interval since the notice", async () => {
+    const stale = minutesAgo(STALL_POKE_INTERVAL_MS / 60_000 + 5);
+    const { task, harness } = makeImplementHarness(
+      { instanceStatus: { [CONTAINER_NAME]: instanceStatus("working", stale) } },
+      {},
+      { startedAt: stale, closureNotice: { closesWorkItem: true, sentAt: stale } },
+    );
+
+    await tick(harness, 1);
+
+    assert.equal(harness.pokes.length, 1);
+    assert.match(harness.pokes[0].message, /No activity has been recorded/);
+    assert.equal(task.attempts[0].pokeCount, 1);
+  });
+});
+
+describe("scheduler: release-candidate stack", () => {
+  const ENTERED = [0, 1, 2, 3, 4, 5].map((minute) => `2026-08-20T11:0${minute}:00.000Z`);
+
+  function pullRequest(id: string, overrides: Partial<RepoReviewRequest> = {}): RepoReviewRequest {
+    return makeReviewRequest({
+      id,
+      reference: `#${id}`,
+      url: `https://github.com/acme/widgets/pull/${id}`,
+      sourceBranch: `feature-${id}`,
+      headSha: `head-${id}`,
+      ...overrides,
+    });
+  }
+
+  function reviewedTask(id: string, overrides: Partial<Task> = {}): Task {
+    return makeLinkedTask({
+      id: `task-${id}`,
+      reviewRequest: { id, url: `https://github.com/acme/widgets/pull/${id}`, sourceBranch: `feature-${id}` },
+      lastReviewedSha: `head-${id}`,
+      lastReviewedDiffHash: "diff-hash-1",
+      ...overrides,
+    });
+  }
+
+  function candidateTask(id: string, position: number, overrides: Partial<Task> = {}): Task {
+    return reviewedTask(id, {
+      releaseCandidate: { enteredAt: ENTERED[position], state: "pending" as const, verified: null, landing: null, releasing: null },
+      ...overrides,
+    });
+  }
+
+  function approvalAt(id: string): Task["approval"] {
+    return { approvedAt: "2026-08-20T10:00:00.000Z", headSha: `head-${id}`, diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null };
+  }
+
+  function approvedCandidate(id: string, position: number, overrides: Partial<Task> = {}): Task {
+    return candidateTask(id, position, { approval: approvalAt(id), ...overrides });
+  }
+
+  function stackedPullRequests(ids: string[]): RepoReviewRequest[] {
+    return ids.map((id, index) =>
+      pullRequest(id, {
+        humanApprovedAt: "2026-08-20T10:00:00.000Z",
+        targetBranch: index === 0 ? "main" : `feature-${ids[index - 1]}`,
+      }),
+    );
+  }
+
+  interface ForgeBehaviour {
+    settlesRetargets: boolean;
+    conflictsAfterMerge?: boolean;
+    settlesRestacks?: boolean;
+    restackDismissesApproval?: boolean;
+    refusesMerge?: (item: RepoReviewRequest) => boolean;
+  }
+
+  function simulateForge(
+    harness: ReturnType<typeof makeHarness>,
+    snapshot: RepoReviewRequest[],
+    behaviour: ForgeBehaviour = { settlesRetargets: true },
+  ) {
+    const forge = harness.deps.getForge("github");
+    const { merge, retarget, restackOnto, approve } = forge;
+    const carryingMergedCommits = new Set<string>();
+    const find = (id: string) => {
+      const item = snapshot.find((candidate) => candidate.id === id);
+      if (!item) throw new Error(`#${id} is not open`);
+      return item;
+    };
+    forge.merge = async (repo, id) => {
+      const item = find(id);
+      if (behaviour.refusesMerge?.(item)) throw new Error("branch is not up to date");
+      const sha = await merge(repo, id);
+      snapshot.splice(snapshot.indexOf(item), 1);
+      for (const remaining of snapshot) carryingMergedCommits.add(remaining.id);
+      harness.options.mainTipSha = sha;
+      return sha;
+    };
+    forge.retarget = async (repo, id, branch) => {
+      await retarget(repo, id, branch);
+      const conflicts = behaviour.conflictsAfterMerge === true && branch === "main" && carryingMergedCommits.has(id);
+      Object.assign(find(id), {
+        targetBranch: branch,
+        mergeStateKnown: behaviour.settlesRetargets,
+        ...(conflicts ? { hasConflicts: true, needsRebase: true } : {}),
+      });
+    };
+    forge.restackOnto = async (repo, id, target) => {
+      const item = find(id);
+      assert.equal(item.headSha, target.headSha);
+      assert.equal(harness.options.mainTipSha ?? "main-tip", target.ontoSha);
+      const sha = await restackOnto(repo, id, target);
+      carryingMergedCommits.delete(id);
+      Object.assign(item, {
+        headSha: sha,
+        hasConflicts: false,
+        needsRebase: false,
+        ciState: "running",
+        mergeStateKnown: behaviour.settlesRestacks ?? true,
+        ...(behaviour.restackDismissesApproval ? { humanApprovedAt: null } : {}),
+      });
+      return sha;
+    };
+    forge.approve = async (repo, id, headSha) => {
+      await approve(repo, id, headSha);
+      Object.assign(find(id), { humanApprovedAt: NOW.toISOString() });
+    };
+    forge.getReviewRequest = async (_repo, id) => ({ ...find(id) });
+    return {
+      settle: (id: string, overrides: Partial<RepoReviewRequest> = {}) =>
+        Object.assign(find(id), { mergeStateKnown: true, ...overrides }),
+    };
+  }
+
+  function releasingOf(tasks: Task[]) {
+    return tasks.map((task) => task.releaseCandidate?.releasing ?? null);
+  }
+
+  it("stacks a task the approval poll entered while it was still waiting on CI, and holds the chain for it", async () => {
+    const bottom = approvedCandidate("12", 0);
+    const waiting = reviewedTask("13", { phase: "waiting_ci" });
+    const snapshot = [
+      ...stackedPullRequests(["12"]),
+      pullRequest("13", { ciState: "running", humanApprovedAt: minutesAgo(1) }),
+    ];
+    const harness = makeHarness({ tasks: [bottom, waiting], snapshot });
+    simulateForge(harness, snapshot);
+    harness.deps.getForge("github").listApprovals = async (_repo, ids) => {
+      assert.deepEqual(ids, ["12", "13"]);
+      return [{ id: "13", reference: "#13", headSha: "head-13", fromFork: false, humanApprovedAt: minutesAgo(1) }];
+    };
+
+    await runApprovalPoll(harness.deps);
+
+    assert.equal(waiting.phase, "waiting_ci");
+    assert.deepEqual(
+      releaseCandidateStack(harness.store.list(), waiting).map((task) => task.id),
+      ["task-12", "task-13"],
+    );
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.retargeted, [{ id: "13", branch: "feature-12" }]);
+
+    Object.assign(snapshot[1], { needsRebase: true });
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.rebased, ["13"]);
+    assert.equal(waiting.approval?.rebasingFrom, "head-13");
+    assert.deepEqual(harness.merged, []);
+    assert.equal(bottom.phase, "waiting_release");
+
+    Object.assign(snapshot[1], { needsRebase: false, ciState: "success", headSha: "head-13-rebased" });
+    for (let tick = 0; tick < 3; tick++) await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(waiting.approval, { approvedAt: NOW.toISOString(), headSha: "head-13-rebased", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null });
+    assert.equal(waiting.phase, "waiting_release");
+    assert.deepEqual(harness.merged, []);
+    assert.equal(harness.created.length, 0);
+
+    await tickAfterCooldown(harness);
+    assert.deepEqual(harness.merged, ["12", "13"]);
+  });
+
+  it("holds several tasks approved together as one chain instead of merging the first", async () => {
+    const tasks = [
+      reviewedTask("12", { createdAt: "2026-08-20T09:00:00.000Z" }),
+      reviewedTask("13", { createdAt: "2026-08-20T09:01:00.000Z" }),
+      reviewedTask("14", { createdAt: "2026-08-20T09:02:00.000Z" }),
+    ];
+    const harness = makeHarness({
+      tasks,
+      snapshot: [pullRequest("12"), pullRequest("13"), pullRequest("14")],
+      forgeApprovedIds: ["12", "13", "14"],
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(tasks.map((task) => task.phase), ["waiting_release", "waiting_release", "waiting_release"]);
+    assert.deepEqual(
+      releaseCandidateStack(harness.store.list(), tasks[0]).map((task) => task.id),
+      ["task-12", "task-13", "task-14"],
+    );
+    assert.deepEqual(tasks.map((task) => task.approval?.approvedAt), [NOW.toISOString(), NOW.toISOString(), NOW.toISOString()]);
+    assert.deepEqual(releasingOf(tasks), [null, null, null]);
+  });
+
+  it("carries three tasks approved together from approval to merged with no rebases and no agents", async () => {
+    const tasks = ["12", "13", "14"].map((id, index) =>
+      reviewedTask(id, { createdAt: `2026-08-20T09:0${index}:00.000Z` }),
+    );
+    const snapshot = ["12", "13", "14"].map((id) => pullRequest(id, { humanApprovedAt: "2026-08-20T10:00:00.000Z" }));
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    for (let tick = 0; tick < 4; tick++) await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.retargeted, [
+      { id: "13", branch: "feature-12" },
+      { id: "14", branch: "feature-13" },
+    ]);
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(tasks.map((task) => task.phase), ["waiting_release", "waiting_release", "waiting_release"]);
+
+    await tickAfterCooldown(harness);
+
+    assert.deepEqual(harness.merged, ["12", "13", "14"]);
+    assert.deepEqual(harness.retargeted.slice(2), [
+      { id: "13", branch: "main" },
+      { id: "14", branch: "main" },
+    ]);
+    assert.deepEqual(harness.rebased, []);
+    assert.deepEqual(harness.created, []);
+    assert.deepEqual(tasks.map((task) => task.phase), ["checking_closure", "checking_closure", "checking_closure"]);
+    assert.deepEqual(tasks.map((task) => task.error), [null, null, null]);
+  });
+
+  it("uses a cooldown of 15 minutes from the approval, merging at the end of it and not a moment before", async () => {
+    assert.equal(RELEASE_COOLDOWN_MS, 15 * 60 * 1000);
+    const task = candidateTask("12", 0, { approval: { ...approvalAt("12")!, approvedAt: NOW.toISOString() } });
+    const harness = makeHarness({ tasks: [task], snapshot: stackedPullRequests(["12"]) });
+
+    await runTaskSchedulerTick(harness.deps);
+    harness.options.now = new Date(AFTER_COOLDOWN.getTime() - 1);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.equal(task.phase, "waiting_release");
+    assert.equal(task.releaseCandidate?.releasing, null);
+
+    await tickAfterCooldown(harness);
+
+    assert.deepEqual(harness.merged, ["12"]);
+  });
+
+  it("holds an earlier approval until the cooldown of one given ten minutes later has passed", async () => {
+    const first = candidateTask("12", 0, { approval: { ...approvalAt("12")!, approvedAt: NOW.toISOString() } });
+    const second = candidateTask("13", 1, {
+      approval: { ...approvalAt("13")!, approvedAt: minutesAfter(10).toISOString() },
+    });
+    const snapshot = stackedPullRequests(["12", "13"]);
+    const harness = makeHarness({ tasks: [first, second], snapshot });
+    simulateForge(harness, snapshot);
+
+    harness.options.now = minutesAfter(16);
+    await runTaskSchedulerTick(harness.deps);
+    harness.options.now = new Date(minutesAfter(25).getTime() - 1);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual([first.phase, second.phase], ["waiting_release", "waiting_release"]);
+
+    harness.options.now = minutesAfter(25);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12", "13"]);
+  });
+
+  const HOLDING_TOPS: Array<{ name: string; task: Partial<Task>; pullRequest: Partial<RepoReviewRequest> }> = [
+    { name: "is waiting on CI", task: {}, pullRequest: { ciState: "running" } },
+    { name: "has failing CI being fixed", task: { phase: "agent_running", activeContainerId: CONTAINER_ID, activeStep: "fix_ci", attempts: [makeAttempt({ step: "fix_ci", containerId: CONTAINER_ID, startedAt: RECENT_START })] }, pullRequest: { ciState: "failed" } },
+    { name: "has unresolved comments still to address", task: {}, pullRequest: { hasUnresolvedComments: true } },
+    { name: "has an agent container that just finished", task: { phase: "agent_running", releaseCandidate: { enteredAt: ENTERED[1], state: "releasable", verified: null, landing: null, releasing: null } }, pullRequest: { ciState: "running" } },
+  ];
+
+  for (const holding of HOLDING_TOPS) {
+    it(`does not release the chain while its top ${holding.name}`, async () => {
+      const bottom = approvedCandidate("12", 0);
+      const top = approvedCandidate("13", 1, holding.task);
+      const snapshot = stackedPullRequests(["12", "13"]);
+      Object.assign(snapshot[1], holding.pullRequest);
+      const harness = makeHarness({
+        tasks: [bottom, top],
+        snapshot,
+        containers: [makeContainer(CONTAINER_ID, CONTAINER_NAME)],
+        instanceStatus: { [CONTAINER_NAME]: instanceStatus("working", NOW.toISOString()) },
+      });
+      simulateForge(harness, snapshot);
+
+      await runTaskSchedulerTick(harness.deps);
+      await runTaskSchedulerTick(harness.deps);
+
+      assert.deepEqual(harness.merged, []);
+      assert.equal(bottom.phase, "waiting_release");
+      assert.deepEqual(releasingOf([bottom, top]), [null, null]);
+      assert.deepEqual([releaseStateOf(bottom), releaseStateOf(top)], ["releasable", "pending"]);
+    });
+  }
+
+  const SETTLED_TOPS: Array<{ name: string; task: Partial<Task>; state: MemberReleaseState; retargets: boolean }> = [
+    { name: "awaits approval again", task: { approval: null, approvalCancelledAt: NOW.toISOString() }, state: "awaiting_approval", retargets: true },
+    { name: "has failed", task: { phase: "failed", error: "Step 'fix_ci' hit its spawn cap" }, state: "failed", retargets: false },
+    { name: "is paused", task: { phase: "paused" }, state: "paused", retargets: false },
+  ];
+
+  for (const settled of SETTLED_TOPS) {
+    it(`releases only the members below one that ${settled.name}, leaving it and everything above it in the pool`, async () => {
+      const tasks = [
+        approvedCandidate("12", 0),
+        approvedCandidate("13", 1),
+        approvedCandidate("14", 2, settled.task),
+        approvedCandidate("15", 3, { approval: { ...approvalAt("15")!, approvedAt: NOW.toISOString() } }),
+      ];
+      const snapshot = stackedPullRequests(["12", "13", "14", "15"]);
+      const harness = makeHarness({ tasks, snapshot });
+      simulateForge(harness, snapshot);
+
+      await runTaskSchedulerTick(harness.deps);
+
+      assert.deepEqual(harness.merged, ["12", "13"]);
+      assert.deepEqual(
+        releaseCandidateStack(harness.store.list(), tasks[0]).map((task) => task.id),
+        ["task-14", "task-15"],
+      );
+      assert.deepEqual(releasingOf(tasks.slice(2)), [null, null]);
+      assert.equal(releaseStateOf(tasks[2]), settled.state);
+      assert.equal(releaseStateOf(tasks[3]), settled.retargets ? "releasable" : "blocked");
+      const drained = [{ id: "13", branch: "main" }];
+      assert.deepEqual(harness.retargeted, drained);
+
+      harness.options.now = AFTER_COOLDOWN;
+      for (let tick = 0; tick < 3; tick++) await runTaskSchedulerTick(harness.deps);
+
+      assert.deepEqual(harness.merged, ["12", "13"]);
+      assert.deepEqual(harness.retargeted, settled.retargets ? [...drained, { id: "14", branch: "main" }] : drained);
+      assert.deepEqual(releasingOf(tasks.slice(2)), [null, null]);
+      assert.equal(releaseStateOf(tasks[2]), settled.state);
+      assert.equal(harness.created.length, 0);
+    });
+  }
+
+  it("stamps a release on the slice alone and broadcasts it before anything merges", async () => {
+    const tasks = [approvedCandidate("12", 0), approvedCandidate("13", 1), approvedCandidate("14", 2, { approval: null, approvalCancelledAt: NOW.toISOString() })];
+    const snapshot = stackedPullRequests(["12", "13", "14"]);
+    const harness = makeHarness({ tasks, snapshot });
+    const forge = harness.deps.getForge("github");
+    const stamped: Array<Array<string | null>> = [];
+    const { merge } = forge;
+    forge.merge = async (repo, id) => {
+      stamped.push(tasks.map((task) => task.releaseCandidate?.releasing?.startedAt ?? null));
+      return merge(repo, id);
+    };
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(stamped, [[NOW.toISOString(), NOW.toISOString(), null]]);
+    assert.deepEqual(harness.merged, ["12"]);
+  });
+
+  it("releases nothing while the bottom member is not releasable, however ready the members above it are", async () => {
+    const tasks = [
+      approvedCandidate("12", 0, { approval: null, approvalCancelledAt: NOW.toISOString() }),
+      approvedCandidate("13", 1),
+      approvedCandidate("14", 2),
+    ];
+    const snapshot = stackedPullRequests(["12", "13", "14"]);
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+    await tickAfterCooldown(harness);
+
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(releasingOf(tasks), [null, null, null]);
+    assert.deepEqual(tasks.map(releaseStateOf), ["awaiting_approval", "releasable", "releasable"]);
+    assert.deepEqual(releaseSlice(releaseCandidateStack(harness.store.list(), tasks[0])), []);
+  });
+
+  it("holds the slice while a member above the threshold is still pending, then releases the slice alone", async () => {
+    const tasks = [
+      approvedCandidate("12", 0),
+      approvedCandidate("13", 1, { approval: null, approvalCancelledAt: NOW.toISOString() }),
+      approvedCandidate("14", 2),
+    ];
+    const snapshot = stackedPullRequests(["12", "13", "14"]);
+    Object.assign(snapshot[2], { ciState: "running" });
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+    await tickAfterCooldown(harness);
+
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(releasingOf(tasks), [null, null, null]);
+    assert.deepEqual(tasks.map(releaseStateOf), ["releasable", "awaiting_approval", "pending"]);
+    assert.equal(isPoolTerminal(tasks), false);
+
+    Object.assign(snapshot[2], { ciState: "success" });
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.deepEqual(releasingOf(tasks.slice(1)), [null, null]);
+  });
+
+  it("holds the slice while a member above the threshold has an agent running", async () => {
+    const tasks = [
+      approvedCandidate("12", 0),
+      approvedCandidate("13", 1, {
+        phase: "agent_running",
+        activeContainerId: CONTAINER_ID,
+        activeStep: "fix_ci",
+        attempts: [makeAttempt({ step: "fix_ci", containerId: CONTAINER_ID, startedAt: RECENT_START })],
+        releaseCandidate: { enteredAt: ENTERED[1], state: "releasable", verified: null, landing: null, releasing: null },
+      }),
+    ];
+    const snapshot = stackedPullRequests(["12", "13"]);
+    const harness = makeHarness({
+      tasks,
+      snapshot,
+      containers: [makeContainer(CONTAINER_ID, CONTAINER_NAME)],
+      instanceStatus: { [CONTAINER_NAME]: instanceStatus("working", NOW.toISOString()) },
+    });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(releasingOf(tasks), [null, null]);
+    assert.equal(tasks[1].releaseCandidate?.state, "pending");
+    assert.equal(harness.store.get("task-13")?.releaseCandidate?.state, "pending");
+  });
+
+  it("does not wait for the cooldown of a member above the threshold", async () => {
+    const tasks = [
+      approvedCandidate("12", 0),
+      approvedCandidate("13", 1, { approval: null, approvalCancelledAt: NOW.toISOString() }),
+      approvedCandidate("14", 2, { approval: { ...approvalAt("14")!, approvedAt: NOW.toISOString() } }),
+    ];
+    const snapshot = stackedPullRequests(["12", "13", "14"]);
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.deepEqual(releasingOf(tasks.slice(1)), [null, null]);
+  });
+
+  it("waits for the cooldown of every member of the slice, and of no one else", async () => {
+    const tasks = [
+      approvedCandidate("12", 0),
+      approvedCandidate("13", 1, { approval: { ...approvalAt("13")!, approvedAt: NOW.toISOString() } }),
+      approvedCandidate("14", 2, { approval: null, approvalCancelledAt: NOW.toISOString() }),
+      approvedCandidate("15", 3, { approval: { ...approvalAt("15")!, approvedAt: minutesAfter(10).toISOString() } }),
+    ];
+    const snapshot = stackedPullRequests(["12", "13", "14", "15"]);
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+    harness.options.now = new Date(AFTER_COOLDOWN.getTime() - 1);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(releasingOf(tasks), [null, null, null, null]);
+
+    await tickAfterCooldown(harness);
+
+    assert.deepEqual(harness.merged, ["12", "13"]);
+  });
+
+  it("drains a release started by hand on the slice, without its cooldown and without waiting for a pending member above", async () => {
+    const justApproved = (id: string) => ({ ...approvalAt(id)!, approvedAt: NOW.toISOString() });
+    const tasks = [
+      approvedCandidate("12", 0, { approval: justApproved("12") }),
+      approvedCandidate("13", 1, { approval: justApproved("13") }),
+      approvedCandidate("14", 2, { approval: justApproved("14") }),
+    ];
+    const snapshot = stackedPullRequests(["12", "13", "14"]);
+    Object.assign(snapshot[2], { ciState: "running" });
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(tasks.map(releaseStateOf), ["releasable", "releasable", "pending"]);
+
+    const slice = releaseSlice(releaseCandidateStack(harness.store.list(), tasks[0]));
+    assert.deepEqual(slice.map((task) => task.id), ["task-12", "task-13"]);
+    startRelease(slice, NOW);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12", "13"]);
+    assert.equal(tasks[2].releaseCandidate?.releasing, null);
+    assert.deepEqual(
+      releaseCandidateStack(harness.store.list(), tasks[2]).map((task) => task.id),
+      ["task-14"],
+    );
+  });
+
+  it("records each member's release state every tick", async () => {
+    const tasks = [
+      approvedCandidate("12", 0, { phase: "failed", error: "Step 'fix_ci' hit its spawn cap" }),
+      approvedCandidate("13", 1),
+      approvedCandidate("14", 2),
+      approvedCandidate("15", 3),
+      approvedCandidate("16", 4, { approval: null, approvalCancelledAt: NOW.toISOString() }),
+      approvedCandidate("17", 5),
+    ];
+    const snapshot = stackedPullRequests(["12", "13", "14", "15", "16", "17"]);
+    Object.assign(snapshot[1], { needsRebase: true });
+    Object.assign(snapshot[5], { ciState: "running" });
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(tasks.map(releaseStateOf), ["failed", "blocked", "blocked", "releasable", "awaiting_approval", "pending"]);
+    assert.deepEqual(
+      harness.store.list().map((task) => task.releaseCandidate?.state),
+      ["pending", "blocked", "blocked", "releasable", "awaiting_approval", "pending"],
+    );
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(harness.rebased, []);
+    assert.equal(harness.created.length, 0);
+
+    const savesBefore = harness.broadcasts.length;
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(
+      harness.broadcasts.slice(savesBefore).map((task) => task.id),
+      ["task-14", "task-15"],
+      "only the members queued for release again are saved: an unchanged release state is not written",
+    );
+  });
+
+  it("counts a member waiting on a parent that is still moving as pending, not blocked", async () => {
+    const tasks = [approvedCandidate("12", 0), approvedCandidate("13", 1)];
+    const snapshot = stackedPullRequests(["12", "13"]);
+    Object.assign(snapshot[0], { ciState: "running" });
+    Object.assign(snapshot[1], { needsRebase: true });
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(tasks.map((task) => task.releaseCandidate?.state), ["pending", "pending"]);
+    assert.equal(tasks[1].phase, "waiting_release");
+  });
+
+  it("marks every evaluated member pending when the forge listing fails", async () => {
+    const tasks = [approvedCandidate("12", 0), approvedCandidate("13", 1)];
+    const snapshot = stackedPullRequests(["12", "13"]);
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+    harness.options.now = new Date(minutesAgo(1));
+    harness.deps.getForge("github").merge = async () => {
+      throw new Error("no merge expected");
+    };
+    tasks[1].approval = { ...approvalAt("13")!, approvedAt: NOW.toISOString() };
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(tasks.map((task) => task.releaseCandidate?.state), ["releasable", "releasable"]);
+
+    harness.options.listError = new Error("forge is down");
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(tasks.map((task) => task.releaseCandidate?.state), ["pending", "pending"]);
+  });
+
+  for (const change of ["paused", "unapproved"] as const) {
+    it(`leaves a member ${change} after it was found ready in the same tick, and everything above it, out of the release`, async () => {
+      const bottom = approvedCandidate("12", 0);
+      const top = approvedCandidate("13", 1);
+      const unreviewed = reviewedTask("20", { lastReviewedSha: "older-head" });
+      const snapshot = [...stackedPullRequests(["12", "13"]), pullRequest("20")];
+      const harness = makeHarness({ tasks: [bottom, top, unreviewed], snapshot });
+      simulateForge(harness, snapshot);
+      const forge = harness.deps.getForge("github");
+      const { getDiffHash } = forge;
+      forge.getDiffHash = async (repo, id) => {
+        if (change === "paused") bottom.phase = "paused";
+        else top.approval = null;
+        return getDiffHash(repo, id);
+      };
+
+      await runTaskSchedulerTick(harness.deps);
+
+      assert.deepEqual(harness.diffHashFetches, ["20"]);
+      assert.deepEqual(harness.merged, change === "paused" ? [] : ["12"]);
+      assert.equal(top.releaseCandidate?.releasing, null);
+      if (change === "paused") assert.equal(bottom.releaseCandidate?.releasing, null);
+    });
+  }
+
+  it("releases a three-member chain in one tick when the forge reports each next member mergeable", async () => {
+    const tasks = ["12", "13", "14"].map((id, index) => approvedCandidate(id, index));
+    const snapshot = stackedPullRequests(["12", "13", "14"]);
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12", "13", "14"]);
+    assert.deepEqual(harness.retargeted, [
+      { id: "13", branch: "main" },
+      { id: "14", branch: "main" },
+    ]);
+    assert.deepEqual(harness.rebased, []);
+    assert.deepEqual(harness.created, []);
+    assert.deepEqual(tasks.map((task) => task.phase), ["checking_closure", "checking_closure", "checking_closure"]);
+    assert.deepEqual(tasks.map((task) => task.releaseCandidate), [null, null, null]);
+    assert.deepEqual(tasks.map((task) => task.error), [null, null, null]);
+  });
+
+  it("continues a release over the following ticks while the forge has not recomputed mergeability, without waiting for CI again", async () => {
+    const tasks = ["12", "13", "14"].map((id, index) => approvedCandidate(id, index));
+    const [, middle, top] = tasks;
+    const snapshot = stackedPullRequests(["12", "13", "14"]);
+    const harness = makeHarness({ tasks, snapshot });
+    const forge = simulateForge(harness, snapshot, { settlesRetargets: false });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.deepEqual(harness.retargeted, [{ id: "13", branch: "main" }]);
+    assert.deepEqual(middle.releaseCandidate?.landing, { mainSha: "merge-of-12", headSha: "head-13", refusedHeadSha: null });
+    assert.deepEqual(releasingOf([middle, top]), [{ startedAt: NOW.toISOString() }, { startedAt: NOW.toISOString() }]);
+    assert.deepEqual(harness.store.get("task-14")?.releaseCandidate?.releasing, { startedAt: NOW.toISOString() });
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.merged, ["12"]);
+
+    forge.settle("13", { needsRebase: true, ciState: "running" });
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12", "13"]);
+    assert.deepEqual(harness.retargeted.at(-1), { id: "14", branch: "main" });
+
+    forge.settle("14", { needsRebase: true, ciState: "running" });
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12", "13", "14"]);
+    assert.deepEqual(harness.rebased, []);
+    assert.deepEqual(harness.created, []);
+    assert.deepEqual(tasks.map((task) => task.error), [null, null, null]);
+  });
+
+  it("holds the other tasks' rebases while a release drains, then rebases them once", async () => {
+    const tasks = [approvedCandidate("12", 0), approvedCandidate("13", 1), reviewedTask("20")];
+    const snapshot = [...stackedPullRequests(["12", "13"]), pullRequest("20")];
+    const harness = makeHarness({ tasks, snapshot });
+    const forge = simulateForge(harness, snapshot, { settlesRetargets: false });
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.merged, ["12"]);
+
+    forge.settle("20", { needsRebase: true });
+    await runTaskSchedulerTick(harness.deps);
+    forge.settle("13");
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12", "13"]);
+    assert.equal(harness.created.length, 0);
+    assert.deepEqual(harness.rebased, []);
+    assert.equal(tasks[2].phase, "waiting_approval");
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.created.map(({ spawn }) => [spawn.taskId, spawn.step]), [["task-20", "rebase"]]);
+  });
+
+  it("holds a GitLab task's forge rebase while a release drains", async () => {
+    const tasks = [
+      approvedCandidate("12", 0, { repoSource: "gitlab" }),
+      approvedCandidate("13", 1, { repoSource: "gitlab" }),
+      reviewedTask("20", { repoSource: "gitlab" }),
+    ];
+    const snapshot = [...stackedPullRequests(["12", "13"]), pullRequest("20")];
+    const harness = makeHarness({ tasks, snapshot });
+    const forge = simulateForge(harness, snapshot, { settlesRetargets: false });
+
+    await runTaskSchedulerTick(harness.deps);
+    forge.settle("20", { needsRebase: true });
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.deepEqual(harness.rebased, []);
+
+    forge.settle("13");
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12", "13"]);
+    assert.deepEqual(harness.rebased, ["20"]);
+  });
+
+  const ABORTING_MEMBERS: Array<{ name: string; task: Partial<Task> }> = [
+    { name: "has failed", task: { phase: "failed", error: "Step 'fix_ci' hit its spawn cap" } },
+    { name: "is paused", task: { phase: "paused" } },
+    { name: "has lost its approval", task: { approval: null, approvalCancelledAt: NOW.toISOString() } },
+  ];
+
+  for (const aborting of ABORTING_MEMBERS) {
+    it(`abandons a release when a member ${aborting.name}, lets the other tasks rebase again and releases the slice below it`, async () => {
+      const releasing = { startedAt: minutesAgo(1) };
+      const bottom = approvedCandidate("13", 0, {
+        releaseCandidate: { enteredAt: ENTERED[0], state: "pending" as const, verified: null, landing: null, releasing },
+      });
+      const top = approvedCandidate("14", 1, {
+        releaseCandidate: { enteredAt: ENTERED[1], state: "pending" as const, verified: null, landing: null, releasing },
+        ...aborting.task,
+      });
+      const other = reviewedTask("20");
+      const snapshot = [...stackedPullRequests(["13", "14"]), pullRequest("20", { needsRebase: true })];
+      const harness = makeHarness({ tasks: [bottom, top, other], snapshot });
+      simulateForge(harness, snapshot);
+
+      await runTaskSchedulerTick(harness.deps);
+
+      assert.equal(top.releaseCandidate?.releasing, null);
+      assert.equal(harness.store.get("task-14")?.releaseCandidate?.releasing, null);
+      assert.deepEqual(harness.merged, ["13"]);
+      assert.deepEqual(
+        releaseCandidateStack(harness.store.list(), top).map((task) => task.id),
+        ["task-14"],
+      );
+      assert.ok(harness.created.some(({ spawn }) => spawn.taskId === "task-20" && spawn.step === "rebase"));
+    });
+
+    it(`abandons a release whose bottom member ${aborting.name} without starting another`, async () => {
+      const releasing = { startedAt: minutesAgo(1) };
+      const bottom = approvedCandidate("13", 0, {
+        releaseCandidate: { enteredAt: ENTERED[0], state: "releasable", verified: null, landing: null, releasing },
+        ...aborting.task,
+      });
+      const top = approvedCandidate("14", 1, {
+        releaseCandidate: { enteredAt: ENTERED[1], state: "releasable", verified: null, landing: null, releasing },
+      });
+      const snapshot = stackedPullRequests(["13", "14"]);
+      const harness = makeHarness({ tasks: [bottom, top], snapshot });
+      simulateForge(harness, snapshot);
+
+      await runTaskSchedulerTick(harness.deps);
+      await runTaskSchedulerTick(harness.deps);
+
+      assert.deepEqual(releasingOf([bottom, top]), [null, null]);
+      assert.deepEqual(harness.merged, []);
+    });
+  }
+
+  for (const settlesRetargets of [true, false]) {
+    it(`releases a GitLab squash chain without restack agents when the forge ${settlesRetargets ? "settles" : "is slow to settle"} each retarget`, async () => {
+      const tasks = ["12", "13", "14"].map((id, index) => approvedCandidate(id, index, { repoSource: "gitlab" }));
+      const snapshot = stackedPullRequests(["12", "13", "14"]);
+      const harness = makeHarness({ tasks, snapshot, configFile: { ...CONFIG_FILE, merge_method: "squash" } });
+      const forge = simulateForge(harness, snapshot, { settlesRetargets });
+
+      await runTaskSchedulerTick(harness.deps);
+      if (!settlesRetargets) {
+        assert.deepEqual(harness.merged, ["12"]);
+        assert.deepEqual(tasks[1].restack?.excludeBranches, ["feature-12"]);
+        forge.settle("13");
+        await runTaskSchedulerTick(harness.deps);
+        assert.deepEqual(harness.merged, ["12", "13"]);
+        forge.settle("14");
+        await runTaskSchedulerTick(harness.deps);
+      }
+
+      assert.deepEqual(harness.merged, ["12", "13", "14"]);
+      assert.equal(harness.created.length, 0);
+      assert.deepEqual(harness.rebased, []);
+      assert.deepEqual(tasks.map((task) => task.error), [null, null, null]);
+    });
+  }
+
+  it("sends the restack agent to a GitLab squash member whose landing was lost, keeping it in the release", async () => {
+    const releasing = { startedAt: minutesAgo(1) };
+    const task = approvedCandidate("13", 0, {
+      repoSource: "gitlab",
+      restack: { excludeBranches: ["feature-12"], requestedAt: minutesAgo(1), agentRequired: true },
+      releaseCandidate: { enteredAt: ENTERED[0], state: "pending" as const, verified: null, landing: { mainSha: "merge-of-12", headSha: "head-13", refusedHeadSha: null }, releasing },
+    });
+    const harness = makeHarness({
+      tasks: [task],
+      snapshot: stackedPullRequests(["13"]),
+      mainTipSha: "someone-elses-commit",
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(harness.created.map(({ spawn }) => [spawn.taskId, spawn.step]), [["task-13", "rebase"]]);
+    assert.deepEqual(task.releaseCandidate?.releasing, releasing);
+  });
+
+  it("ignores a landing held by a task that is not part of a release", async () => {
+    const task = approvedCandidate("13", 0, {
+      releaseCandidate: { enteredAt: ENTERED[0], state: "pending" as const, verified: null, landing: { mainSha: "main-tip", headSha: "head-13", refusedHeadSha: null }, releasing: null },
+    });
+    const snapshot = stackedPullRequests(["13"]);
+    snapshot[0].ciState = "running";
+    const harness = makeHarness({ tasks: [task], snapshot });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.equal(task.phase, "waiting_ci");
+  });
+
+  it("fails a member whose merge the forge keeps refusing, aborting the release and freeing held rebases", async () => {
+    const tasks = [approvedCandidate("12", 0), approvedCandidate("13", 1), reviewedTask("20")];
+    const [bottom, top, other] = tasks;
+    const snapshot = [...stackedPullRequests(["12", "13"]), pullRequest("20")];
+    const harness = makeHarness({ tasks, snapshot });
+    harness.deps.getForge("github").merge = async () => {
+      throw new Error("merge refused by branch protection");
+    };
+
+    await runTaskSchedulerTick(harness.deps);
+    Object.assign(snapshot[2], { needsRebase: true });
+
+    for (let tick = 2; tick <= MAX_CONSECUTIVE_ERRORS; tick++) {
+      assert.equal(bottom.consecutiveErrors, tick - 1);
+      assert.deepEqual(releasingOf([bottom, top]), [{ startedAt: NOW.toISOString() }, { startedAt: NOW.toISOString() }]);
+      assert.equal(harness.created.length, 0);
+      await runTaskSchedulerTick(harness.deps);
+    }
+
+    assert.equal(bottom.phase, "failed");
+    assert.match(bottom.error ?? "", /merge refused by branch protection/);
+    assert.equal(other.phase, "waiting_approval");
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(top.releaseCandidate?.releasing, null);
+    assert.deepEqual(harness.created.map(({ spawn }) => [spawn.taskId, spawn.step]), [["task-20", "rebase"]]);
+  });
+
+  it("clears the errors of a releasing member above the bottom after each good tick", async () => {
+    const releasing = { startedAt: minutesAgo(1) };
+    const bottom = approvedCandidate("13", 0, {
+      releaseCandidate: { enteredAt: ENTERED[0], state: "pending" as const, verified: null, landing: null, releasing },
+    });
+    const top = approvedCandidate("14", 1, {
+      releaseCandidate: { enteredAt: ENTERED[1], state: "pending" as const, verified: null, landing: null, releasing },
+    });
+    const snapshot = stackedPullRequests(["13", "14"]);
+    snapshot[0].ciState = "running";
+    const harness = makeHarness({ tasks: [bottom, top], snapshot });
+    const forge = harness.deps.getForge("github");
+    const list = forge.listReviewRequests;
+    let failing = false;
+    forge.listReviewRequests = async (repo) => {
+      if (failing) throw new Error("forge unavailable");
+      return list(repo);
+    };
+
+    for (let tick = 0; tick < MAX_CONSECUTIVE_ERRORS * 2; tick++) {
+      failing = tick % 2 === 0;
+      await runTaskSchedulerTick(harness.deps);
+      assert.equal(top.consecutiveErrors, failing ? 1 : 0);
+      assert.equal(top.error, failing ? "forge unavailable" : null);
+    }
+
+    assert.equal(top.phase, "waiting_release");
+    assert.deepEqual(releasingOf([bottom, top]), [releasing, releasing]);
+    assert.deepEqual(harness.merged, []);
+  });
+
+  it("aborts a release whose bottom member is no longer part of it", async () => {
+    const bottom = approvedCandidate("13", 0);
+    const top = approvedCandidate("14", 1, {
+      releaseCandidate: { enteredAt: ENTERED[1], state: "pending" as const, verified: null, landing: null, releasing: { startedAt: minutesAgo(1) } },
+    });
+    const snapshot = [...stackedPullRequests(["13", "14"])];
+    snapshot[0].ciState = "running";
+    const harness = makeHarness({ tasks: [bottom, top], snapshot });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(releasingOf([bottom, top]), [null, null]);
+    assert.deepEqual(harness.merged, []);
+  });
+
+  it("re-verifies a releasing member whose landing was lost and merges it without a second cooldown", async () => {
+    const approvedAt = minutesAgo(5);
+    const task = candidateTask("13", 0, {
+      approval: { ...approvalAt("13")!, approvedAt },
+      releaseCandidate: {
+        enteredAt: ENTERED[0],
+        state: "pending",
+        verified: null,
+        landing: { mainSha: "merge-of-12", headSha: "head-13", refusedHeadSha: null },
+        releasing: { startedAt: minutesAgo(1) },
+      },
+    });
+    const snapshot = [pullRequest("13", { needsRebase: true, humanApprovedAt: "2026-08-20T10:00:00.000Z" })];
+    const harness = makeHarness({ tasks: [task], snapshot, mainTipSha: "someone-elses-commit" });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.rebased, ["13"]);
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(task.releaseCandidate?.releasing, { startedAt: minutesAgo(1) });
+
+    snapshot[0] = pullRequest("13", { headSha: "head-13-on-main", humanApprovedAt: "2026-08-20T10:00:00.000Z" });
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(task.approval, { approvedAt, headSha: "head-13-on-main", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null });
+    assert.deepEqual(harness.merged, []);
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["13"]);
+    assert.deepEqual(harness.created, []);
+  });
+
+  it("queues a task approved while a release is draining for the next chain", async () => {
+    const tasks = [approvedCandidate("12", 0), approvedCandidate("13", 1)];
+    const snapshot = stackedPullRequests(["12", "13"]);
+    const harness = makeHarness({ tasks, snapshot });
+    const forge = simulateForge(harness, snapshot, { settlesRetargets: false });
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.merged, ["12"]);
+
+    const late = reviewedTask("15");
+    harness.store.save(late);
+    snapshot.push(pullRequest("15", { humanApprovedAt: "2026-08-20T10:00:00.000Z" }));
+    harness.options.now = minutesAfter(1);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(
+      releaseCandidateStack(harness.store.list(), late).map((task) => task.id),
+      ["task-13", "task-15"],
+    );
+    assert.equal(late.releaseCandidate?.releasing, null);
+
+    forge.settle("13");
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.merged, ["12", "13"]);
+
+    forge.settle("15");
+    for (let tick = 0; tick < 3; tick++) {
+      forge.settle("15");
+      await runTaskSchedulerTick(harness.deps);
+    }
+
+    assert.deepEqual(harness.merged, ["12", "13"]);
+    assert.equal(late.phase, "waiting_release");
+    assert.equal(late.releaseCandidate?.releasing, null);
+
+    harness.options.now = minutesAfter(16);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12", "13", "15"]);
+  });
+
+  it("keeps the original approval time when the forge still approves a head that has moved", async () => {
+    const approvedAt = minutesAgo(10);
+    const task = candidateTask("12", 0, {
+      approval: { approvedAt, headSha: "older-head", diffHash: "diff-hash-0", carriesTo: null, rebasingFrom: null },
+    });
+    const harness = makeHarness({ tasks: [task], snapshot: stackedPullRequests(["12"]) });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(task.approval, { approvedAt, headSha: "head-12", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null });
+    assert.deepEqual(harness.merged, []);
+
+    harness.options.now = minutesAfter(5);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+  });
+
+  it("resumes a release from the stored state after a restart", async () => {
+    const snapshot = stackedPullRequests(["12", "13"]);
+    const before = makeHarness({ tasks: [approvedCandidate("12", 0), approvedCandidate("13", 1)], snapshot });
+    simulateForge(before, snapshot, { settlesRetargets: false });
+
+    await runTaskSchedulerTick(before.deps);
+    assert.deepEqual(before.merged, ["12"]);
+
+    const after = makeHarness({
+      tasks: [],
+      stateDir: before.stateDir,
+      snapshot: [pullRequest("13", { humanApprovedAt: "2026-08-20T10:00:00.000Z", needsRebase: true })],
+      mainTipSha: "merge-of-12",
+    });
+    assert.deepEqual(after.store.get("task-13")?.releaseCandidate?.releasing, { startedAt: NOW.toISOString() });
+
+    await runTaskSchedulerTick(after.deps);
+
+    assert.deepEqual(after.merged, ["13"]);
+    assert.deepEqual(after.rebased, []);
+  });
+
+  it("resumes a release of a slice after a restart without widening it", async () => {
+    const snapshot = stackedPullRequests(["12", "13", "14"]);
+    const before = makeHarness({
+      tasks: [
+        approvedCandidate("12", 0),
+        approvedCandidate("13", 1),
+        approvedCandidate("14", 2, { approval: null, approvalCancelledAt: NOW.toISOString() }),
+      ],
+      snapshot,
+    });
+    simulateForge(before, snapshot, { settlesRetargets: false });
+
+    await runTaskSchedulerTick(before.deps);
+    assert.deepEqual(before.merged, ["12"]);
+
+    const remaining = [
+      pullRequest("13", { humanApprovedAt: "2026-08-20T10:00:00.000Z", needsRebase: true }),
+      pullRequest("14", { humanApprovedAt: "2026-08-20T10:00:00.000Z", targetBranch: "feature-13" }),
+    ];
+    const after = makeHarness({ tasks: [], stateDir: before.stateDir, snapshot: remaining, mainTipSha: "merge-of-12" });
+    simulateForge(after, remaining);
+    assert.deepEqual(after.store.get("task-13")?.releaseCandidate?.releasing, { startedAt: NOW.toISOString() });
+    assert.equal(after.store.get("task-14")?.releaseCandidate?.releasing, null);
+
+    for (let tick = 0; tick < 3; tick++) await runTaskSchedulerTick(after.deps);
+
+    assert.deepEqual(after.merged, ["13"]);
+    assert.deepEqual(after.rebased, []);
+    assert.equal(after.store.get("task-14")?.releaseCandidate?.releasing, null);
+    assert.equal(after.store.get("task-14")?.phase, "waiting_approval");
+    assert.deepEqual(after.retargeted, [{ id: "14", branch: "main" }]);
+  });
+
+  it("stacks an approved task on a blocked one below it: retargets, then rebases through the forge", async () => {
+    const bottom = candidateTask("12", 0, { approvalCancelledAt: "2026-08-20T12:00:00.000Z" });
+    const upper = candidateTask("13", 1, { approval: approvalAt("13") });
+    const snapshot = [pullRequest("12"), pullRequest("13")];
+    const harness = makeHarness({ tasks: [upper, bottom], snapshot, forgeApprovedIds: ["13"] });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(bottom.phase, "waiting_approval");
+    assert.deepEqual(harness.retargeted, [{ id: "13", branch: "feature-12" }]);
+    assert.deepEqual(harness.merged, []);
+
+    snapshot[1] = pullRequest("13", { targetBranch: "feature-12", needsRebase: true });
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.rebased, ["13"]);
+    assert.deepEqual(harness.created, []);
+    assert.equal(upper.approval?.rebasingFrom, "head-13");
+  });
+
+  it("never merges a stacked task into its parent's branch, and records what it was verified on", async () => {
+    const bottom = candidateTask("12", 0, { approvalCancelledAt: "2026-08-20T12:00:00.000Z" });
+    const upper = candidateTask("13", 1, { approval: approvalAt("13") });
+    const harness = makeHarness({
+      tasks: [bottom, upper],
+      snapshot: [pullRequest("12"), pullRequest("13", { targetBranch: "feature-12" })],
+      forgeApprovedIds: ["13"],
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.equal(upper.phase, "waiting_release");
+    assert.deepEqual(upper.releaseCandidate?.verified, { headSha: "head-13", parentHeadSha: "head-12" });
+  });
+
+  it("leaves a stale stacked task alone while the task below it is still waiting on CI", async () => {
+    const bottom = candidateTask("12", 0);
+    const upper = candidateTask("13", 1, { approval: approvalAt("13") });
+    const harness = makeHarness({
+      tasks: [bottom, upper],
+      snapshot: [pullRequest("12", { ciState: "running" }), pullRequest("13")],
+      forgeApprovedIds: ["13"],
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.retargeted, []);
+    assert.deepEqual(harness.rebased, []);
+    assert.equal(upper.phase, "waiting_release");
+  });
+
+  it("restacks onto main and waits for CI when something else landed after the parent", async () => {
+    const task = candidateTask("13", 0, {
+      approval: approvalAt("13"),
+      releaseCandidate: { enteredAt: ENTERED[0], state: "pending" as const, verified: null, landing: { mainSha: "merge-of-12", headSha: "head-13", refusedHeadSha: null }, releasing: null },
+    });
+    const harness = makeHarness({
+      tasks: [task],
+      snapshot: [pullRequest("13", { needsRebase: true })],
+      forgeApprovedIds: ["13"],
+      mainTipSha: "someone-elses-commit",
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(harness.rebased, ["13"]);
+    assert.equal(task.phase, "rebasing");
+  });
+
+  it("stops re-requesting a silently failing forge rebase of a candidate and hands it to a rebase agent", async () => {
+    const SPAWNED_NAME = "crc-spawned-abcd000000000000";
+    const tasks = [
+      approvedCandidate("12", 0, { repoSource: "gitlab" }),
+      approvedCandidate("13", 1, { repoSource: "gitlab" }),
+    ];
+    const [front, stuck] = tasks;
+    const snapshot = stackedPullRequests(["12", "13"]);
+    Object.assign(snapshot[1], { needsRebase: true });
+    const harness = makeHarness({ tasks, snapshot });
+    simulateForge(harness, snapshot);
+
+    for (let tick = 0; tick < 6; tick++) {
+      harness.options.now = new Date(NOW.getTime() + tick * 30_000);
+      await runTaskSchedulerTick(harness.deps);
+    }
+
+    assert.deepEqual(harness.rebased, ["13"]);
+    assert.equal(stuck.phase, "rebasing");
+    assert.equal(stuck.releaseCandidate?.state, "pending");
+    assert.deepEqual(stuck.forgeRebase, { headSha: "head-13", requestedAt: NOW.toISOString() });
+    assert.equal(stuck.approval?.rebasingFrom, "head-13");
+    assert.equal(front.phase, "waiting_release");
+    assert.deepEqual(harness.merged, []);
+    assert.equal(harness.created.length, 0);
+
+    Object.assign(snapshot[1], { rebaseError: "Rebase failed: Rebase locally, resolve all conflicts, then push the branch." });
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.rebased, ["13"]);
+    assert.deepEqual(harness.created.map(({ spawn }) => [spawn.taskId, spawn.step]), [["task-13", "rebase"]]);
+    assert.equal(stuck.phase, "agent_running");
+
+    harness.options.instanceStatus = { [SPAWNED_NAME]: instanceStatus("finished", NOW.toISOString()) };
+    harness.options.codeStatus = {
+      [SPAWNED_NAME]: {
+        ...makeCodeStatus({ id: "13", url: "https://github.com/acme/widgets/pull/13", sourceBranch: "feature-13" }, null, false),
+        headSha: "rebased-13",
+      },
+    };
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(stuck.activeContainerId, null);
+    assert.equal(stuck.attempts[stuck.attempts.length - 1].error, null);
+    assert.deepEqual(stuck.approval, { ...approvalAt("13"), carriesTo: "rebased-13", rebasingFrom: null });
+
+    Object.assign(snapshot[1], { headSha: "rebased-13", needsRebase: false, rebaseError: null });
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(stuck.forgeRebase, null);
+    assert.deepEqual(harness.rebased, ["13"]);
+    assert.equal(stuck.approval?.headSha, "rebased-13");
+    assert.equal(stuck.approval?.approvedAt, approvalAt("13")?.approvedAt);
+    assert.equal(stuck.phase, "waiting_release");
+    assert.deepEqual(harness.merged, []);
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12", "13"]);
+    assert.equal(harness.created.length, 1);
+  });
+
+  const SQUASH_CONFIG: ResolvedConfigFile = { ...CONFIG_FILE, merge_method: "squash" };
+  const RELEASING = { startedAt: minutesAgo(1) };
+
+  function landedCandidate(id: string, landing: { mainSha: string; headSha?: string }, overrides: Partial<Task> = {}): Task {
+    return approvedCandidate(id, 0, {
+      releaseCandidate: {
+        enteredAt: ENTERED[0],
+        state: "pending" as const,
+        verified: null,
+        landing: { headSha: `head-${id}`, refusedHeadSha: null, ...landing },
+        releasing: RELEASING,
+      },
+      ...overrides,
+    });
+  }
+
+  it("keeps the landing after a first refused merge, remembering the refused head, and rebases where it cannot restack", async () => {
+    const task = landedCandidate("13", { mainSha: "main-tip" });
+    const harness = makeHarness({
+      tasks: [task],
+      snapshot: [pullRequest("13", { needsRebase: true })],
+      forgeApprovedIds: ["13"],
+      mergeError: new Error("branch is not up to date"),
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.error, "branch is not up to date");
+    assert.deepEqual(task.releaseCandidate?.landing, { mainSha: "main-tip", headSha: "head-13", refusedHeadSha: "head-13" });
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.rebased, ["13"]);
+    assert.deepEqual(harness.restacked, []);
+  });
+
+  it("retries the merge of an up-to-date squash member at the same head after a failed merge call, without restacking it", async () => {
+    const task = landedCandidate("13", { mainSha: "main-tip" });
+    const harness = makeHarness({
+      tasks: [task],
+      snapshot: [pullRequest("13")],
+      forgeApprovedIds: ["13"],
+      configFile: SQUASH_CONFIG,
+      mergeError: new Error("502 Bad Gateway"),
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.error, "502 Bad Gateway");
+    assert.deepEqual(task.releaseCandidate?.landing, { mainSha: "main-tip", headSha: "head-13", refusedHeadSha: "head-13" });
+
+    harness.options.mergeError = undefined;
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["13"]);
+    assert.deepEqual(harness.restacked, []);
+    assert.deepEqual(harness.rebased, []);
+    assert.deepEqual(harness.created, []);
+  });
+
+  it("restacks a squash member once after the forge refused its merge, then merges it without a rebase or a CI wait", async () => {
+    const task = landedCandidate("13", { mainSha: "main-tip" });
+    const snapshot = stackedPullRequests(["13"]);
+    snapshot[0].needsRebase = true;
+    const harness = makeHarness({ tasks: [task], snapshot, configFile: SQUASH_CONFIG });
+    simulateForge(harness, snapshot, { settlesRetargets: true, refusesMerge: (item) => item.needsRebase });
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.error, "branch is not up to date");
+    assert.deepEqual(harness.restacked, []);
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.restacked, [{ id: "13", headSha: "head-13", ontoSha: "main-tip" }]);
+    assert.deepEqual(task.releaseCandidate?.landing, { mainSha: "main-tip", headSha: "restack-1-of-13", refusedHeadSha: "head-13" });
+    assert.equal(task.lastReviewedSha, "restack-1-of-13");
+    assert.equal(task.approval?.carriesTo, "restack-1-of-13");
+    assert.equal(task.phase, "rebasing");
+    assert.equal(task.error, null);
+    assert.equal(snapshot[0].ciState, "running");
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(task.approval, { ...approvalAt("13"), headSha: "restack-1-of-13" });
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["13"]);
+    assert.deepEqual(harness.restacked.length, 1);
+    assert.deepEqual(harness.rebased, []);
+    assert.deepEqual(harness.created, []);
+    assert.deepEqual(harness.diffHashFetches, []);
+  });
+
+  it("drops the landing when the forge also refuses the restacked head, then waits for CI as before", async () => {
+    const task = landedCandidate("13", { mainSha: "main-tip" });
+    const snapshot = stackedPullRequests(["13"]);
+    snapshot[0].needsRebase = true;
+    const harness = makeHarness({ tasks: [task], snapshot, configFile: SQUASH_CONFIG });
+    const forge = simulateForge(harness, snapshot, {
+      settlesRetargets: true,
+      refusesMerge: (item) => item.needsRebase || item.ciState !== "success",
+    });
+
+    for (let tick = 0; tick < 4; tick++) await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.restacked, [{ id: "13", headSha: "head-13", ontoSha: "main-tip" }]);
+    assert.equal(task.error, "branch is not up to date");
+    assert.equal(task.releaseCandidate?.landing, null);
+    assert.deepEqual(harness.merged, []);
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(task.phase, "waiting_ci");
+    assert.equal(task.error, null);
+    assert.deepEqual(harness.merged, []);
+    assert.equal(harness.restacked.length, 1);
+    assert.deepEqual(task.releaseCandidate?.releasing, RELEASING);
+
+    forge.settle("13", { ciState: "success" });
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["13"]);
+    assert.deepEqual(harness.rebased, []);
+    assert.deepEqual(harness.created, []);
+  });
+
+  it("releases a GitHub squash chain whose members all conflict after each merge in one tick, with no agents, forge rebases or CI wait", async () => {
+    const tasks = ["12", "13", "14"].map((id, index) => approvedCandidate(id, index));
+    const snapshot = stackedPullRequests(["12", "13", "14"]);
+    const [, middle, top] = snapshot;
+    const harness = makeHarness({ tasks, snapshot, configFile: SQUASH_CONFIG });
+    simulateForge(harness, snapshot, { settlesRetargets: true, conflictsAfterMerge: true });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12", "13", "14"]);
+    assert.deepEqual(harness.restacked, [
+      { id: "13", headSha: "head-13", ontoSha: "merge-of-12" },
+      { id: "14", headSha: "head-14", ontoSha: "merge-of-13" },
+    ]);
+    assert.deepEqual([middle.headSha, top.headSha], ["restack-1-of-13", "restack-2-of-14"]);
+    assert.deepEqual([middle.ciState, top.ciState], ["running", "running"]);
+    assert.deepEqual(harness.rebased, []);
+    assert.deepEqual(harness.created, []);
+    assert.deepEqual(harness.approved, []);
+    assert.deepEqual(harness.diffHashFetches, []);
+    assert.deepEqual(tasks.map((task) => task.phase), ["checking_closure", "checking_closure", "checking_closure"]);
+    assert.deepEqual(tasks.map((task) => task.error), [null, null, null]);
+  });
+
+  it("re-approves a restacked head on the forge when the push dismissed the approval, still within the tick", async () => {
+    const tasks = ["12", "13"].map((id, index) => approvedCandidate(id, index));
+    const snapshot = stackedPullRequests(["12", "13"]);
+    const harness = makeHarness({ tasks, snapshot, configFile: SQUASH_CONFIG });
+    simulateForge(harness, snapshot, { settlesRetargets: true, conflictsAfterMerge: true, restackDismissesApproval: true });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.approved, [{ id: "13", headSha: "restack-1-of-13" }]);
+    assert.deepEqual(harness.merged, ["12", "13"]);
+    assert.deepEqual(harness.unapproved, []);
+    assert.deepEqual(harness.created, []);
+  });
+
+  it("continues a restacked release on the following ticks while the forge has not recomputed mergeability, restacking only once", async () => {
+    const tasks = ["12", "13", "14"].map((id, index) => approvedCandidate(id, index));
+    const [, middle] = tasks;
+    const snapshot = stackedPullRequests(["12", "13", "14"]);
+    const harness = makeHarness({ tasks, snapshot, configFile: SQUASH_CONFIG });
+    const forge = simulateForge(harness, snapshot, { settlesRetargets: true, conflictsAfterMerge: true, settlesRestacks: false });
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.deepEqual(harness.restacked, [{ id: "13", headSha: "head-13", ontoSha: "merge-of-12" }]);
+    assert.equal(middle.phase, "waiting_ci");
+    assert.equal(middle.restack, null);
+
+    forge.settle("13");
+    for (let tick = 0; tick < 2; tick++) await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12", "13"]);
+    assert.deepEqual(harness.restacked.map(({ id }) => id), ["13", "14"]);
+
+    forge.settle("14");
+    for (let tick = 0; tick < 2; tick++) await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12", "13", "14"]);
+    assert.deepEqual(harness.restacked.map(({ id }) => id), ["13", "14"]);
+    assert.deepEqual(harness.rebased, []);
+    assert.deepEqual(harness.created, []);
+  });
+
+  it("records a failed restack on the member and leaves its landing and branch alone", async () => {
+    const tasks = ["12", "13"].map((id, index) => approvedCandidate(id, index));
+    const [, upper] = tasks;
+    const snapshot = stackedPullRequests(["12", "13"]);
+    const harness = makeHarness({
+      tasks,
+      snapshot,
+      configFile: SQUASH_CONFIG,
+      restackError: new Error("#13 moved while it was being restacked"),
+    });
+    simulateForge(harness, snapshot, { settlesRetargets: true, conflictsAfterMerge: true });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.equal(upper.error, "#13 moved while it was being restacked");
+    assert.deepEqual(upper.releaseCandidate?.landing, { mainSha: "merge-of-12", headSha: "head-13", refusedHeadSha: null });
+    assert.equal(upper.lastReviewedSha, "head-13");
+    assert.equal(snapshot[0].headSha, "head-13");
+  });
+
+  for (const merge_method of ["merge", "rebase", undefined] as const) {
+    it(`hands a conflicting member to a rebase agent instead of restacking it when merge_method is ${merge_method}`, async () => {
+      const tasks = ["12", "13"].map((id, index) => approvedCandidate(id, index));
+      const snapshot = stackedPullRequests(["12", "13"]);
+      const harness = makeHarness({ tasks, snapshot, configFile: { ...CONFIG_FILE, merge_method } });
+      simulateForge(harness, snapshot, { settlesRetargets: true, conflictsAfterMerge: true });
+
+      await runTaskSchedulerTick(harness.deps);
+      await runTaskSchedulerTick(harness.deps);
+
+      assert.deepEqual(harness.merged, ["12"]);
+      assert.deepEqual(harness.restacked, []);
+      assert.equal(tasks[1].restack, null);
+      assert.deepEqual(harness.created.map(({ spawn }) => [spawn.taskId, spawn.step]), [["task-13", "rebase"]]);
+      assert.match(harness.created[0].prompt, /^Rebase pull request #13/);
+    });
+  }
+
+  it("hands a conflicting GitLab squash member to the restack agent, never restacking it server-side", async () => {
+    const tasks = ["12", "13"].map((id, index) => approvedCandidate(id, index, { repoSource: "gitlab" }));
+    const snapshot = stackedPullRequests(["12", "13"]);
+    const harness = makeHarness({ tasks, snapshot, configFile: SQUASH_CONFIG });
+    simulateForge(harness, snapshot, { settlesRetargets: true, conflictsAfterMerge: true });
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.deepEqual(harness.restacked, []);
+    assert.deepEqual(harness.created.map(({ spawn }) => [spawn.taskId, spawn.step]), [["task-13", "rebase"]]);
+    assert.match(harness.created[0].prompt, /has been restacked/);
+    assert.match(harness.created[0].prompt, /their branches: `feature-12`/);
+  });
+
+  it("merges a GitLab squash member the restack agent rebuilt with an identical tree without waiting for its CI", async () => {
+    const task = landedCandidate("13", { mainSha: "merge-of-12" }, { repoSource: "gitlab" });
+    const snapshot = stackedPullRequests(["13"]);
+    Object.assign(snapshot[0], { headSha: "agent-restacked-13", ciState: "running" });
+    const harness = makeHarness({ tasks: [task], snapshot, configFile: SQUASH_CONFIG, mainTipSha: "merge-of-12" });
+    harness.trees.set("agent-restacked-13", "head-13");
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(task.lastReviewedSha, "agent-restacked-13");
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(task.approval, { ...approvalAt("13"), headSha: "agent-restacked-13" });
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["13"]);
+    assert.deepEqual(harness.created, []);
+    assert.deepEqual(harness.rebased, []);
+    assert.deepEqual(harness.restacked, []);
+  });
+
+  it("waits for CI on a member whose head moved to a different tree after it was verified", async () => {
+    const task = landedCandidate("13", { mainSha: "merge-of-12" }, { repoSource: "gitlab" });
+    const snapshot = stackedPullRequests(["13"]);
+    Object.assign(snapshot[0], { headSha: "agent-changed-13", ciState: "running" });
+    const harness = makeHarness({ tasks: [task], snapshot, configFile: SQUASH_CONFIG, mainTipSha: "merge-of-12" });
+
+    for (let tick = 0; tick < 3; tick++) await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.equal(task.phase, "waiting_ci");
+    assert.deepEqual(harness.treeComparisons[0], ["head-13", "agent-changed-13"]);
+  });
+
+  it("sends a conflicting GitHub squash member whose landing was lost to someone else's commit to the restack agent", async () => {
+    const task = landedCandidate("13", { mainSha: "merge-of-12" }, {
+      restack: { excludeBranches: ["feature-12"], requestedAt: minutesAgo(1), agentRequired: false },
+    });
+    const snapshot = stackedPullRequests(["13"]);
+    Object.assign(snapshot[0], { hasConflicts: true, needsRebase: true });
+    const harness = makeHarness({ tasks: [task], snapshot, configFile: SQUASH_CONFIG, mainTipSha: "someone-elses-commit" });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.restacked, []);
+    assert.deepEqual(harness.merged, []);
+    assert.deepEqual(harness.created.map(({ spawn }) => [spawn.taskId, spawn.step]), [["task-13", "rebase"]]);
+    assert.match(harness.created[0].prompt, /has been restacked/);
+    assert.match(harness.created[0].prompt, /their branches: `feature-12`/);
+    assert.deepEqual(task.releaseCandidate?.releasing, RELEASING);
+  });
+
+  it("hands a landing to a member verified on an older head of the one below it that had the same tree", async () => {
+    const bottom = approvedCandidate("12", 0, {
+      releaseCandidate: { enteredAt: ENTERED[0], state: "pending" as const, verified: null, landing: null, releasing: RELEASING },
+    });
+    const upper = approvedCandidate("13", 1, {
+      releaseCandidate: { enteredAt: ENTERED[1], state: "pending" as const, verified: { headSha: "head-13", parentHeadSha: "older-head" }, landing: null, releasing: RELEASING },
+    });
+    const snapshot = stackedPullRequests(["12", "13"]);
+    snapshot[1].mergeStateKnown = false;
+    const harness = makeHarness({ tasks: [bottom, upper], snapshot });
+    harness.trees.set("older-head", "head-12");
+    simulateForge(harness, snapshot);
+    const landings: Array<Task["releaseCandidate"]> = [];
+    const { retarget } = harness.deps.getForge("github");
+    harness.deps.getForge("github").retarget = async (repo, id, branch) => {
+      landings.push(structuredClone(upper.releaseCandidate));
+      await retarget(repo, id, branch);
+    };
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(landings.map((candidate) => candidate?.landing), [
+      { mainSha: "merge-of-12", headSha: "head-13", refusedHeadSha: null },
+    ]);
+    assert.deepEqual(harness.treeComparisons, [["older-head", "head-12"], ["merge-of-12", "head-12"]]);
+    assert.deepEqual(harness.merged, ["12", "13"]);
+    assert.deepEqual(harness.rebased, []);
+    assert.deepEqual(harness.created, []);
+  });
+
+  it("does not hand a landing over when the merge left the main branch with other content than the merged head", async () => {
+    const tasks = ["12", "13"].map((id, index) => approvedCandidate(id, index));
+    const [, upper] = tasks;
+    const snapshot = stackedPullRequests(["12", "13"]);
+    const harness = makeHarness({ tasks, snapshot, mergeChangesTree: true });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.deepEqual(harness.treeComparisons, [["merge-of-12", "head-12"]]);
+    assert.equal(upper.releaseCandidate?.landing, null);
+    assert.deepEqual(upper.releaseCandidate?.releasing, { startedAt: NOW.toISOString() });
+  });
+
+  it("does not hand a landing to a member still sitting on an older head of the one below it", async () => {
+    const releasing = { startedAt: minutesAgo(1) };
+    const bottom = approvedCandidate("12", 0, {
+      releaseCandidate: { enteredAt: ENTERED[0], state: "pending" as const, verified: null, landing: null, releasing },
+    });
+    const upper = approvedCandidate("13", 1, {
+      releaseCandidate: { enteredAt: ENTERED[1], state: "pending" as const, verified: { headSha: "head-13", parentHeadSha: "older-head" }, landing: null, releasing },
+    });
+    const snapshot = stackedPullRequests(["12", "13"]);
+    snapshot[1].needsRebase = true;
+    const harness = makeHarness({ tasks: [bottom, upper], snapshot });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.deepEqual(harness.rebased, ["13"]);
+    assert.equal(upper.releaseCandidate?.landing, null);
+    assert.deepEqual(upper.releaseCandidate?.releasing, releasing);
+  });
+
+  it("keeps a task whose approval was withdrawn in the stack, blocking the tasks above it", async () => {
+    const bottom = candidateTask("12", 0, { approvalCancelledAt: "2026-08-20T12:00:00.000Z" });
+    const upper = candidateTask("13", 1, { approval: approvalAt("13") });
+    const harness = makeHarness({
+      tasks: [bottom, upper],
+      snapshot: [pullRequest("12"), pullRequest("13", { targetBranch: "feature-12" })],
+      forgeApprovedIds: ["12", "13"],
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.ok(bottom.releaseCandidate);
+    assert.equal(bottom.phase, "waiting_approval");
+  });
+
+  it("blocks the stack behind a failed task", async () => {
+    const bottom = candidateTask("12", 0, { phase: "failed" });
+    const upper = candidateTask("13", 1, { approval: approvalAt("13") });
+    const harness = makeHarness({
+      tasks: [bottom, upper],
+      snapshot: [pullRequest("13", { targetBranch: "feature-12" })],
+      forgeApprovedIds: ["13"],
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, []);
+    assert.equal(upper.phase, "waiting_release");
+    assert.equal(releaseStateOf(upper), "blocked");
+    assert.equal(isPoolTerminal([bottom, upper]), true);
+  });
+
+  it("sends a restack agent after a task below was removed, naming the branch whose commits must go", async () => {
+    const task = candidateTask("13", 0, { restack: { excludeBranches: ["feature-12"], requestedAt: "2026-08-20T09:00:00.000Z", agentRequired: true } });
+    const snapshot = [pullRequest("13", { targetBranch: "feature-12" })];
+    const harness = makeHarness({ tasks: [task], snapshot });
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.retargeted, [{ id: "13", branch: "main" }]);
+
+    snapshot[0] = pullRequest("13");
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(harness.created.length, 1);
+    assert.equal(harness.created[0].spawn.step, "rebase");
+    assert.match(harness.created[0].prompt, /^Pull request #13 at .* has been restacked/);
+    assert.match(harness.created[0].prompt, /their branches: `feature-12`/);
+    assert.match(harness.created[0].prompt, /onto `origin\/main`/);
+  });
+
+  it("moves a task removed from the stack back onto main before restacking it", async () => {
+    const task = reviewedTask("13", { restack: { excludeBranches: ["feature-12"], requestedAt: "2026-08-20T09:00:00.000Z", agentRequired: true } });
+    const harness = makeHarness({ tasks: [task], snapshot: [pullRequest("13", { targetBranch: "feature-12" })] });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.retargeted, [{ id: "13", branch: "main" }]);
+  });
+
+  it("restacks bottom-up: a task above one still awaiting its own restack waits its turn", async () => {
+    const lower = candidateTask("13", 0, { restack: { excludeBranches: ["feature-12"], requestedAt: "2026-08-20T09:00:00.000Z", agentRequired: true } });
+    const upper = candidateTask("14", 1, { restack: { excludeBranches: ["feature-12"], requestedAt: "2026-08-20T09:00:00.000Z", agentRequired: true } });
+    const harness = makeHarness({
+      tasks: [lower, upper],
+      snapshot: [pullRequest("13"), pullRequest("14", { targetBranch: "feature-13" })],
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.created.map((spawned) => spawned.prompt.match(/#\d+/)?.[0]), ["#13"]);
+    assert.equal(upper.phase, "waiting_release");
+  });
+
+  it("does not treat a releasing task that lands while still owing a restack as settled for the task above it", async () => {
+    const releasing = { startedAt: minutesAgo(1) };
+    const restack = { excludeBranches: ["feature-12"], requestedAt: "2026-08-20T09:00:00.000Z", agentRequired: true };
+    const lower = approvedCandidate("13", 0, {
+      restack,
+      releaseCandidate: { enteredAt: ENTERED[0], state: "pending" as const, verified: null, landing: { mainSha: "main-tip", headSha: "head-13", refusedHeadSha: null }, releasing },
+    });
+    const upper = approvedCandidate("14", 1, {
+      restack,
+      releaseCandidate: { enteredAt: ENTERED[1], state: "pending" as const, verified: null, landing: null, releasing },
+    });
+    const snapshot = stackedPullRequests(["13", "14"]);
+    const harness = makeHarness({ tasks: [lower, upper], snapshot });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(harness.created.length, 0);
+    assert.equal(upper.phase, "waiting_release");
+    assert.deepEqual(harness.merged, ["13"]);
+    assert.deepEqual(upper.releaseCandidate?.releasing, releasing);
+  });
+
+  it("clears the pending restack once the rebase agent finishes", async () => {
+    const task = candidateTask("13", 0, {
+      restack: { excludeBranches: ["feature-12"], requestedAt: "2026-08-20T09:00:00.000Z", agentRequired: true },
+      phase: "agent_running",
+      activeContainerId: CONTAINER_ID,
+      activeStep: "rebase",
+      attempts: [
+        makeAttempt({
+          step: "rebase",
+          containerId: CONTAINER_ID,
+          startedAt: RECENT_START,
+          headShaBefore: "head-13",
+          finishedObservation: { headSha: "abc123", observedAt: RECENT_START },
+        }),
+      ],
+      attemptsByStep: { create_issue: 0, implement: 1, fix_ci: 0, rebase: 1, review: 0, address_comments: 0 },
+    });
+    const harness = makeHarness({
+      tasks: [task],
+      containers: [makeContainer(CONTAINER_ID, CONTAINER_NAME)],
+      instanceStatus: { [CONTAINER_NAME]: instanceStatus("finished", NOW.toISOString()) },
+      codeStatus: {
+        [CONTAINER_NAME]: makeCodeStatus({
+          id: "13",
+          url: "https://github.com/acme/widgets/pull/13",
+          sourceBranch: "feature-13",
+        }),
+      },
+      snapshot: [pullRequest("13", { ciState: "pending" })],
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(task.restack, null);
+    assert.equal(task.activeContainerId, null);
+  });
+
+  it("keeps a restack requested after the finishing rebase agent had already started", async () => {
+    const task = candidateTask("13", 0, {
+      restack: { excludeBranches: ["feature-12"], requestedAt: NOW.toISOString(), agentRequired: true },
+      phase: "agent_running",
+      activeContainerId: CONTAINER_ID,
+      activeStep: "rebase",
+      attempts: [
+        makeAttempt({
+          step: "rebase",
+          containerId: CONTAINER_ID,
+          startedAt: RECENT_START,
+          headShaBefore: "head-13",
+          finishedObservation: { headSha: "abc123", observedAt: RECENT_START },
+        }),
+      ],
+      attemptsByStep: { create_issue: 0, implement: 1, fix_ci: 0, rebase: 1, review: 0, address_comments: 0 },
+    });
+    const harness = makeHarness({
+      tasks: [task],
+      containers: [makeContainer(CONTAINER_ID, CONTAINER_NAME)],
+      instanceStatus: { [CONTAINER_NAME]: instanceStatus("finished", NOW.toISOString()) },
+      codeStatus: {
+        [CONTAINER_NAME]: makeCodeStatus({
+          id: "13",
+          url: "https://github.com/acme/widgets/pull/13",
+          sourceBranch: "feature-13",
+        }),
+      },
+      snapshot: [pullRequest("13", { ciState: "pending" })],
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(task.restack?.excludeBranches, ["feature-12"]);
+    assert.equal(task.activeContainerId, null);
+  });
+
+  for (const repoSource of ["gitlab", "github"] as const) {
+    it(`requires a restack of the remaining stack after a ${repoSource} squash merge rewrites the parent's commits`, async () => {
+      const bottom = candidateTask("12", 0, { repoSource, approval: approvalAt("12") });
+      const upper = candidateTask("13", 1, { repoSource, approval: approvalAt("13") });
+      const harness = makeHarness({
+        tasks: [bottom, upper],
+        snapshot: [pullRequest("12"), pullRequest("13", { targetBranch: "feature-12" })],
+        forgeApprovedIds: ["12", "13"],
+        configFile: { ...CONFIG_FILE, merge_method: "squash" },
+      });
+
+      await runTaskSchedulerTick(harness.deps);
+
+      assert.deepEqual(harness.merged, ["12"]);
+      assert.deepEqual(upper.restack, { excludeBranches: ["feature-12"], requestedAt: NOW.toISOString(), agentRequired: repoSource === "gitlab" });
+    });
+  }
+
+  it("lets the forge rebase a non-conflicting GitHub squash member left above the slice, without an agent", async () => {
+    const bottom = candidateTask("12", 0, { approval: approvalAt("12") });
+    const upper = candidateTask("13", 1);
+    const snapshot = [pullRequest("12"), pullRequest("13", { targetBranch: "feature-12" })];
+    const harness = makeHarness({ tasks: [bottom, upper], snapshot, forgeApprovedIds: ["12"], configFile: SQUASH_CONFIG });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.equal(upper.restack?.agentRequired, false);
+
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.retargeted, [{ id: "13", branch: "main" }]);
+
+    Object.assign(snapshot[0], { needsRebase: true });
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.rebased, ["13"]);
+    assert.equal(upper.phase, "rebasing");
+
+    Object.assign(snapshot[0], { needsRebase: false, headSha: "head-13-rebased", ciState: "running" });
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.equal(upper.restack, null);
+    assert.equal(upper.forgeRebase, null);
+    assert.deepEqual(harness.created, []);
+  });
+
+  it("gives a conflicting GitHub squash member left above the slice the restack prompt naming the merged branch", async () => {
+    const bottom = candidateTask("12", 0, { approval: approvalAt("12") });
+    const upper = candidateTask("13", 1);
+    const snapshot = [pullRequest("12"), pullRequest("13", { targetBranch: "feature-12" })];
+    const harness = makeHarness({ tasks: [bottom, upper], snapshot, forgeApprovedIds: ["12"], configFile: SQUASH_CONFIG });
+    simulateForge(harness, snapshot, { settlesRetargets: true, conflictsAfterMerge: true });
+
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.deepEqual(harness.rebased, []);
+    assert.deepEqual(harness.created.map(({ spawn }) => [spawn.taskId, spawn.step]), [["task-13", "rebase"]]);
+    assert.match(harness.created[0].prompt, /has been restacked/);
+    assert.match(harness.created[0].prompt, /their branches: `feature-12`/);
+  });
+
+  it("records a failed content comparison after a merge on the member that got no landing, not on the merged task", async () => {
+    const tasks = ["12", "13"].map((id, index) => approvedCandidate(id, index));
+    const [bottom, upper] = tasks;
+    const snapshot = stackedPullRequests(["12", "13"]);
+    const harness = makeHarness({ tasks, snapshot, treeComparisonError: new Error("compare failed with 502") });
+    simulateForge(harness, snapshot);
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["12"]);
+    assert.equal(bottom.phase, "checking_closure");
+    assert.equal(bottom.error, null);
+    assert.equal(bottom.consecutiveErrors, 0);
+    assert.equal(upper.error, "compare failed with 502");
+    assert.equal(upper.releaseCandidate?.landing, null);
+    assert.deepEqual(upper.releaseCandidate?.releasing, { startedAt: NOW.toISOString() });
+  });
+
+  it("leaves the stack out of the picture for tasks in other repositories", async () => {
+    const blocked = candidateTask("12", 0, { approvalCancelledAt: "2026-08-20T12:00:00.000Z" });
+    const other = reviewedTask("13", { repoFullName: "acme/gadgets", approval: approvalAt("13") });
+    const harness = makeHarness({
+      tasks: [blocked, other],
+      snapshot: [pullRequest("12"), pullRequest("13")],
+      forgeApprovedIds: ["13"],
+    });
+
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.merged, ["13"]);
   });
 });

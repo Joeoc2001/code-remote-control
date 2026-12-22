@@ -1,16 +1,18 @@
-This is a repo for a web app which lets me manage containers for running Claude Code remote instances on my home PC. It is built with Node/Express/React/Tailwind and integrates with both Docker and GitHub.
+This is a repo for a web app which lets me manage containers for running remote coding-agent instances (Claude Code or the Google Antigravity CLI) on my home PC. It is built with Node/Express/React/Tailwind and integrates with both Docker and GitHub.
 
 ## Functionality
 
-This app functions as a wrapper around Docker to spawn containers which each run Claude Code inside a mobile-friendly web terminal (ttyd attached to a tmux session).
+This app functions as a wrapper around Docker to spawn containers which each run a coding agent inside a mobile-friendly web terminal (ttyd attached to a tmux session).
 
 ## Repo setup
 
 The repo is composed of 2 docker container definitions:
-- `env` describes the container which is spun up for each Claude Code instance, providing devtools and a sandbox;
+- `env` describes the container which is spun up for each agent instance, providing devtools and a sandbox;
 - `app` gives the webserver.
 
 These can both be found in `./docker`.
+
+The hook scripts both agent harnesses run inside the `env` container live in `./agent-hooks`; `hooks/harness.js` adapts each harness's hook payloads and replies. The server-side half of each harness (the files and env injected at container creation) is in `packages/server/src/harness`.
 
 The remainder of the TS code is in `./packages`:
 
@@ -59,6 +61,9 @@ Other useful read-only endpoints on the same server:
 - `GET /api/containers/:id/instance-status` — the agent's working/waiting state.
 - `GET /api/containers/:id/code-status` — git branch, commit, PR/MR, pipeline.
 - `GET /api/events` — SSE bus of server-side container events.
+- `GET /api/client-telemetry[?session=<id>]` — the browser's event-stream lifecycle
+  (connect/open/error/retry/resume decisions), as reported by each page load. The
+  `session` id also appears on `/api/events?session=...` requests.
 
 Note: the log endpoint only serves server-managed `crc-*` containers
 (`assertManagedContainer` rejects anything else), so the CRC server's *own*

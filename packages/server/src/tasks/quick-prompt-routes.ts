@@ -8,13 +8,15 @@ import type {
   UpdateQuickPromptRequest,
 } from "../types.js";
 import { parseRepo } from "../validation.js";
-import { findMissingConfig, findUnfinishedInstance, makeNewTask, parseConfigByStep, resolveConfigByStep } from "./new-task.js";
+import type { ConfigTemplateStore } from "./config-template-store.js";
+import { findMissingConfig, findUnfinishedInstance, makeNewTask, parseConfigByStep, resolveTaskConfig } from "./new-task.js";
 import type { QuickPromptStore } from "./quick-prompt-store.js";
 import type { TaskStore } from "./store.js";
 
 export interface QuickPromptRouteDeps {
   quickPrompts: QuickPromptStore;
   tasks: TaskStore;
+  templates: ConfigTemplateStore;
   loadConfigurations(): Promise<ResolvedConfigFile>;
   broadcastQuickPromptUpdated(prompt: QuickPrompt): void;
   broadcastQuickPromptRemoved(id: string): void;
@@ -22,8 +24,8 @@ export interface QuickPromptRouteDeps {
   now(): Date;
 }
 
-async function loadConfigNames(deps: QuickPromptRouteDeps): Promise<Set<string>> {
-  return new Set((await deps.loadConfigurations()).configurations.map((c) => c.name));
+async function loadConfigNames(deps: QuickPromptRouteDeps): Promise<string[]> {
+  return (await deps.loadConfigurations()).configurations.map((c) => c.name);
 }
 
 export function createQuickPromptsRouter(deps: QuickPromptRouteDeps): Router {
@@ -75,9 +77,9 @@ export function createQuickPromptsRouter(deps: QuickPromptRouteDeps): Router {
         return;
       }
 
-      const { perpetual, configName, configByStep } = req.body as UpdateQuickPromptRequest;
-      if (perpetual === undefined && configName === undefined && configByStep === undefined) {
-        res.status(400).json({ error: "Provide perpetual, configName or configByStep" });
+      const { perpetual, templateId, configName, configByStep } = req.body as UpdateQuickPromptRequest;
+      if (perpetual === undefined && templateId === undefined && configName === undefined && configByStep === undefined) {
+        res.status(400).json({ error: "Provide perpetual, templateId, configName or configByStep" });
         return;
       }
       if (perpetual !== undefined && typeof perpetual !== "boolean") {
@@ -85,10 +87,11 @@ export function createQuickPromptsRouter(deps: QuickPromptRouteDeps): Router {
         return;
       }
 
-      const configNames = await loadConfigNames(deps);
+      const configNameList = await loadConfigNames(deps);
+      const configNames = new Set(configNameList);
       let nextConfigByStep = prompt.configByStep;
-      if (configName !== undefined) {
-        const resolved = resolveConfigByStep(configName, configByStep, configNames);
+      if (templateId !== undefined || configName !== undefined) {
+        const resolved = resolveTaskConfig({ templateId, configName, configByStep }, configNameList, deps.templates);
         if ("error" in resolved) {
           res.status(400).json({ error: resolved.error });
           return;
@@ -138,8 +141,12 @@ export function createQuickPromptsRouter(deps: QuickPromptRouteDeps): Router {
         return;
       }
 
-      const { configName, configByStep } = req.body as LaunchQuickPromptRequest;
-      const resolved = resolveConfigByStep(configName, configByStep, await loadConfigNames(deps));
+      const { templateId, configName, configByStep } = req.body as LaunchQuickPromptRequest;
+      const resolved = resolveTaskConfig(
+        { templateId, configName, configByStep },
+        await loadConfigNames(deps),
+        deps.templates,
+      );
       if ("error" in resolved) {
         res.status(400).json({ error: resolved.error });
         return;

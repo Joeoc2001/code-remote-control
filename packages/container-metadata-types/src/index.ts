@@ -21,7 +21,7 @@ export type InstanceState =
   | "awaiting-background"
   | "finished";
 
-export type PendingTaskKind = "shell" | "agent" | "remote";
+export type PendingTaskKind = "shell" | "monitor" | "agent" | "remote";
 
 export interface PendingTask {
   id: string;
@@ -39,11 +39,13 @@ export interface InstanceStatus {
 export interface ContainerCodeStatus {
   branch: string;
   commitSha: string;
+  headSha: string;
   orgName: string | null;
   repoName: string | null;
   provider: ForgeProvider;
   currentTaskDescription: string | null;
   createdIssueUrl: string | null;
+  isMaterialChange: boolean | null;
   reviewRequest: ReviewRequestStatus | null;
   pipeline: PipelineStatus | null;
   warnings: string[];

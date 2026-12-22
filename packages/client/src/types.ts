@@ -1,8 +1,14 @@
 export type {
+  AgentKind,
   ContainerHealth,
   ManagedContainer,
+  ClosureNotice,
   ConfigSummary,
+  ConfigTemplate,
+  SaveConfigTemplateRequest,
   CreateQuickPromptRequest,
+  AttachableReviewRequest,
+  CreateTaskFromReviewRequestRequest,
   CreateTaskFromTextRequest,
   CreateTasksRequest,
   CreateTasksResponse,
@@ -14,7 +20,11 @@ export type {
   RepoWorkItem,
   RepoReviewRequest,
   RepoSource,
+  MemberReleaseState,
+  ReleaseChainStatus,
+  ReleaseNowRequest,
   Task,
+  TaskApproval,
   TaskAttempt,
   TaskPhase,
   TaskStage,
@@ -23,7 +33,7 @@ export type {
   UpdateTaskRequest,
 } from "@crc/shared";
 
-export { currentStageFirstAttemptIndex, TASK_STEPS } from "@crc/shared";
+export { AGENT_DISPLAY_NAMES, currentStageFirstAttemptIndex, releaseCandidateStack, releaseChainStatus, releaseCooldownEndsAt, releaseSlice, releaseStateOf, RELEASE_COOLDOWN_MS, TASK_STEPS } from "@crc/shared";
 
 export type {
   ContainerCodeStatus,

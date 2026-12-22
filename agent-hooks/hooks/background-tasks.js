@@ -2,6 +2,7 @@ const { readdirSync, readFileSync, readlinkSync, realpathSync } = require("node:
 
 const TASK_NOTIFICATION_PATTERN = /<task-notification>([\s\S]*?)<\/task-notification>/g;
 const TASK_ID_PATTERN = /<task-id>([^<]+)<\/task-id>/;
+const TASK_STATUS_PATTERN = /<status>[^<]+<\/status>/;
 const OUTPUT_FILE_PATTERN = /Output is being written to: (\S+?\.output)\b/;
 const PROC_DIR = "/proc";
 
@@ -77,6 +78,7 @@ function launchedTasks(entry, toolInputs) {
       label: firstString(input.description, command, result.backgroundTaskId),
       command,
       outputFile: launchedOutputFile(entry),
+      expiresAt: null,
     });
   }
   if (result.status === "async_launched" && typeof result.agentId === "string") {
@@ -86,6 +88,7 @@ function launchedTasks(entry, toolInputs) {
       label: firstString(input.description, result.description, result.agentId),
       command: null,
       outputFile: null,
+      expiresAt: null,
     });
   }
   if (result.status === "remote_launched" && typeof result.taskId === "string") {
@@ -95,9 +98,28 @@ function launchedTasks(entry, toolInputs) {
       label: firstString(input.description, result.description, result.taskId),
       command: null,
       outputFile: null,
+      expiresAt: null,
+    });
+  }
+  if (typeof result.taskId === "string" && typeof result.timeoutMs === "number" && result.status === undefined) {
+    const command = firstString(input.command);
+    tasks.push({
+      id: result.taskId,
+      kind: "monitor",
+      label: firstString(input.description, command, result.taskId),
+      command,
+      outputFile: null,
+      expiresAt: monitorExpiresAt(entry, result),
     });
   }
   return tasks;
+}
+
+function monitorExpiresAt(entry, result) {
+  if (result.persistent === true || typeof entry.timestamp !== "string") return null;
+  const launchedAt = Date.parse(entry.timestamp);
+  if (Number.isNaN(launchedAt)) throw new Error(`background-tasks.js: invalid monitor launch timestamp '${entry.timestamp}'`);
+  return launchedAt + result.timeoutMs;
 }
 
 function stoppedTaskIds(entry) {
@@ -146,16 +168,20 @@ function notificationTexts(entry) {
   return texts;
 }
 
-function notifiedTaskIds(entry) {
-  const ids = [];
+function taskNotifications(entry) {
+  const notifications = [];
   for (const text of notificationTexts(entry)) {
     if (!text.includes("<task-notification>")) continue;
     for (const [, body] of text.matchAll(TASK_NOTIFICATION_PATTERN)) {
       const match = body.match(TASK_ID_PATTERN);
-      if (match) ids.push(match[1].trim());
+      if (match) notifications.push({ id: match[1].trim(), terminal: TASK_STATUS_PATTERN.test(body.split("<event>")[0]) });
     }
   }
-  return ids;
+  return notifications;
+}
+
+function endsTask(task, notification) {
+  return task.kind !== "monitor" || notification.terminal;
 }
 
 function predatesSession(entry, sinceMs) {
@@ -185,7 +211,10 @@ function pendingBackgroundTasks(transcript, { since = null } = {}) {
     for (const task of launchedTasks(entry, toolInputs)) pending.set(task.id, task);
     for (const id of stoppedTaskIds(entry)) pending.delete(id);
     if (entry.type === "assistant" || !line.includes("<task-notification>")) continue;
-    for (const id of notifiedTaskIds(entry)) pending.delete(id);
+    for (const notification of taskNotifications(entry)) {
+      const task = pending.get(notification.id);
+      if (task && endsTask(task, notification)) pending.delete(notification.id);
+    }
   }
   return [...pending.values()];
 }
@@ -237,6 +266,7 @@ function isHeldOpenByAnyProcess(file) {
 }
 
 function isStillRunning(task) {
+  if (task.expiresAt !== null && Date.now() >= task.expiresAt) return false;
   return task.outputFile === null || isHeldOpenByAnyProcess(task.outputFile);
 }
 

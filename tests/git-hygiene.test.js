@@ -4,7 +4,7 @@ const { spawn } = require("node:child_process");
 const { closeSync, openSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const path = require("node:path");
 const { git, makeRoot, makeWorkspace, runHook, statusPathFor, writeStub, writeTranscript } = require("./helpers/git-hygiene-harness.js");
-const { isHeldOpenByAnyProcess } = require("../claude/hooks/background-tasks.js");
+const { isHeldOpenByAnyProcess } = require("../agent-hooks/hooks/background-tasks.js");
 
 function backgroundBashLaunch(taskId, outputFile) {
   return {
@@ -79,6 +79,36 @@ function backgroundAgentLaunch(agentId) {
     type: "user",
     message: { role: "user", content: [{ tool_use_id: `toolu_${agentId}`, type: "tool_result", content: "launched" }] },
     toolUseResult: { status: "async_launched", agentId, description: "Implement the fix", prompt: "..." },
+  };
+}
+
+function monitorToolUse(taskId, description) {
+  return {
+    type: "assistant",
+    message: {
+      role: "assistant",
+      content: [{ type: "tool_use", id: `toolu_${taskId}`, name: "Monitor", input: { command: "tail -f build.log", description, timeout_ms: 600000 } }],
+    },
+  };
+}
+
+function monitorLaunch(taskId, { launchedAt = new Date(), timeoutMs = 600_000 } = {}) {
+  return {
+    type: "user",
+    timestamp: launchedAt.toISOString(),
+    message: {
+      role: "user",
+      content: [{ tool_use_id: `toolu_${taskId}`, type: "tool_result", content: `Monitor started (task ${taskId}, expires in 10m unless the source ends first)` }],
+    },
+    toolUseResult: { taskId, timeoutMs, persistent: false },
+  };
+}
+
+function monitorEvent(taskId) {
+  return {
+    type: "queue-operation",
+    operation: "enqueue",
+    content: `<task-notification>\n<task-id>${taskId}</task-id>\n<summary>Monitor event: "Watch the build log"</summary>\n<event>line</event>\n</task-notification>`,
   };
 }
 
@@ -231,6 +261,50 @@ describe("git-hygiene stop hook", () => {
     ]);
   });
 
+  describe("Monitors", () => {
+    test("reports awaiting-background on a Monitor still running at the end of a turn, without challenging it", () => {
+      const workspace = makeWorkspace(root, { repo: "pushed" });
+      const transcriptPath = writeTranscript(root, [
+        monitorToolUse("bmd7gpnov", "Watch the build log"),
+        monitorLaunch("bmd7gpnov"),
+        monitorEvent("bmd7gpnov"),
+      ]);
+
+      const result = runHook({ root, bin, workspace, payload: { session_id: "s1", transcript_path: transcriptPath } });
+
+      assert.equal(result.decision, null);
+      assert.equal(result.instanceStatus.state, "awaiting-background");
+      assert.deepEqual(result.instanceStatus.pendingTasks, [{ id: "bmd7gpnov", kind: "monitor", label: "Watch the build log" }]);
+    });
+
+    test("reports finished once a Monitor's source has ended", () => {
+      const workspace = makeWorkspace(root, { repo: "pushed" });
+      const transcriptPath = writeTranscript(root, [
+        monitorToolUse("bmd7gpnov", "Watch the build log"),
+        monitorLaunch("bmd7gpnov"),
+        monitorEvent("bmd7gpnov"),
+        completionNotification("bmd7gpnov"),
+      ]);
+
+      const result = runHook({ root, bin, workspace, payload: { session_id: "s1", transcript_path: transcriptPath } });
+
+      assert.equal(result.instanceStatus.state, "finished");
+    });
+
+    test("reports finished once a Monitor has expired", () => {
+      const workspace = makeWorkspace(root, { repo: "pushed" });
+      const transcriptPath = writeTranscript(root, [
+        monitorToolUse("bmd7gpnov", "Watch the build log"),
+        monitorLaunch("bmd7gpnov", { launchedAt: new Date(Date.now() - 61_000), timeoutMs: 60_000 }),
+        monitorEvent("bmd7gpnov"),
+      ]);
+
+      const result = runHook({ root, bin, workspace, payload: { session_id: "s1", transcript_path: transcriptPath } });
+
+      assert.equal(result.instanceStatus.state, "finished");
+    });
+  });
+
   describe("background bash commands", () => {
     let child = null;
 
@@ -258,7 +332,8 @@ describe("git-hygiene stop hook", () => {
       assert.equal(result.decision.decision, "block");
       assert.match(result.decision.reason, /background shells are still running/);
       assert.ok(result.decision.reason.includes("- bq17zaptz: until test -f /tmp/done; do sleep 5; done (Wait for the CI run)"));
-      assert.match(result.decision.reason, /TaskStop/);
+      assert.match(result.decision.reason, /Stop each shell you are no longer waiting on/);
+      assert.doesNotMatch(result.decision.reason, /TaskStop/);
       assert.match(result.decision.reason, /end your turn again/);
     });
 
