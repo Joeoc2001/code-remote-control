@@ -7,6 +7,9 @@ const path = require("node:path");
 const repoRoot = path.join(__dirname, "..");
 const dockerfile = readFileSync(path.join(repoRoot, "docker", "Dockerfile.env"), "utf-8");
 const entrypoint = readFileSync(path.join(repoRoot, "docker", "entrypoint.sh"), "utf-8");
+const workflow = readFileSync(path.join(repoRoot, ".github", "workflows", "build.yml"), "utf-8");
+const imageInputs = [...new Set([...dockerfile.matchAll(/^ARG ([A-Z0-9_]+)/gm)].map((match) => match[1]))];
+const recordedInputs = imageInputs.filter((arg) => arg !== "ANTIGRAVITY_CLI_SHA512");
 
 function copyDestination(source) {
   const line = dockerfile
@@ -17,8 +20,23 @@ function copyDestination(source) {
 }
 
 describe("env container wiring", () => {
-  test("the base image is pinned by digest, so an upstream push cannot silently change it", () => {
-    assert.match(dockerfile.split("\n")[0], /^FROM ghcr\.io\/joeoc2001\/build-box:[0-9a-f]{40}@sha256:[0-9a-f]{64}$/);
+  test("the base image follows the latest build-box", () => {
+    assert.match(dockerfile, /^ARG BUILD_BOX_DIGEST\nFROM ghcr\.io\/joeoc2001\/build-box@\$\{BUILD_BOX_DIGEST:\?\}\n/);
+    assert.match(workflow, /BUILD_BOX_DIGEST=\$\(docker buildx imagetools inspect ghcr\.io\/joeoc2001\/build-box:latest /);
+  });
+
+  test("the Dockerfile pins no input and refuses to build without one", () => {
+    assert.deepEqual(dockerfile.match(/^ARG [A-Z0-9_]+=.*$/gm), null);
+    for (const arg of imageInputs) {
+      assert.ok(dockerfile.includes(`\${${arg}:?}`), `Dockerfile.env builds without ${arg}`);
+    }
+  });
+
+  test("the build workflow resolves every input and passes it to the env image build", () => {
+    for (const arg of imageInputs) {
+      assert.ok(workflow.includes(`echo "${arg}=`), `build.yml does not resolve ${arg}`);
+      assert.ok(workflow.includes(`${arg}=\${{ env.${arg} }}`), `build.yml does not pass ${arg} as a build arg`);
+    }
   });
 
   test("entrypoint.sh is valid bash", () => {
@@ -67,13 +85,9 @@ describe("env container wiring", () => {
     assert.match(dockerfile, /^ENV AGY_CLI_DISABLE_AUTO_UPDATE=1$/m);
   });
 
-  test("the build workflow resolves the Antigravity release and passes it to the env image build", () => {
-    const workflow = readFileSync(path.join(repoRoot, ".github", "workflows", "build.yml"), "utf-8");
-
+  test("the build workflow takes the Antigravity release from its manifest", () => {
     for (const arg of ["ANTIGRAVITY_CLI_URL", "ANTIGRAVITY_CLI_SHA512"]) {
-      assert.ok(dockerfile.includes(`ARG ${arg}`), `Dockerfile.env does not declare ${arg}`);
       assert.ok(workflow.includes(`echo "${arg}=$(jq -er `), `build.yml does not resolve ${arg}`);
-      assert.ok(workflow.includes(`${arg}=\${{ env.${arg} }}`), `build.yml does not pass ${arg} as a build arg`);
     }
   });
 
@@ -81,20 +95,15 @@ describe("env container wiring", () => {
     const labelBlock = dockerfile.match(/^LABEL (?:.*\\\n)*.*$/m);
     assert.ok(labelBlock, "Dockerfile.env has no LABEL instruction");
     const labelledArgs = [...labelBlock[0].matchAll(/="\$\{([A-Z0-9_]+)\}"/g)].map((match) => match[1]).sort();
-    const declaredArgs = [...dockerfile.matchAll(/^ARG ([A-Z0-9_]+)/gm)]
-      .map((match) => match[1])
-      .filter((arg) => arg !== "ANTIGRAVITY_CLI_SHA512")
-      .sort();
 
-    assert.deepEqual(labelledArgs, declaredArgs);
+    assert.deepEqual(labelledArgs, [...recordedInputs].sort());
   });
 
   test("the build workflow writes every resolved env tool version to the job summary", () => {
-    const workflow = readFileSync(path.join(repoRoot, ".github", "workflows", "build.yml"), "utf-8");
     const summaryStep = workflow.match(/- name: Record resolved env tool versions\n[\s\S]*?GITHUB_STEP_SUMMARY/);
     assert.ok(summaryStep, "build.yml does not record the resolved versions");
 
-    for (const arg of ["CLAUDE_CODE_VERSION", "TSX_VERSION", "WITHONE_CLI_VERSION", "ANTIGRAVITY_CLI_URL"]) {
+    for (const arg of recordedInputs) {
       assert.ok(summaryStep[0].includes(`\${${arg}}`), `the job summary omits ${arg}`);
       assert.ok(workflow.indexOf(`echo "${arg}=`) < summaryStep.index, `${arg} is resolved after the summary is written`);
     }
