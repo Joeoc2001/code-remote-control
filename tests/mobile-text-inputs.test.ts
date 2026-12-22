@@ -36,7 +36,7 @@ function stoppedContainer(updatedName: string): ManagedContainer {
     agent: "claude",
     repoName: "example/repo",
     status: "exited",
-    health: { container: "stopped", agent: "unknown" },
+    health: { container: "stopped", agent: "unknown", gpu: "none" },
     subdomain: "container-1",
     createdAt: "2026-01-01T00:00:00.000Z",
   };

@@ -288,6 +288,14 @@ NixOS, `hardware.nvidia-container-toolkit.enable = true`). The legacy
 `--gpus`/`nvidia` driver form is not supported. Prefer a dedicated GPU configuration
 over the top-level defaults so only agents that need the GPU get device access.
 
+A container that is given an NVIDIA GPU (`nvidia.com/gpu=...`) also gets a Docker
+healthcheck, `/opt/crc/check-gpu.sh`. It runs every minute and passes only if
+`nvidia-smi` lists a GPU and Vulkan offers an NVIDIA device, not just the llvmpipe
+software renderer. A failing check does not stop the container: its card reads
+"Running · GPU unavailable", and running the script in the container's terminal
+prints the reason. The card needs Docker 29 or newer on the host, the first version
+whose container list reports healthcheck results.
+
 The optional top-level `merge_method` (`"merge"`, `"squash"`, or `"rebase"`)
 controls how Tasks merge PRs. On GitLab only `"squash"` changes behaviour (the
 project's own merge method setting governs the rest).

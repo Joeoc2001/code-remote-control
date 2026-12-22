@@ -266,6 +266,7 @@ export function resolveConfigFile(file: ConfigFile): ResolvedConfigFile {
 export interface ContainerHealth {
   container: "running" | "stopped" | "error";
   agent: "healthy" | "unhealthy" | "unknown";
+  gpu: "healthy" | "unhealthy" | "unknown" | "none";
 }
 
 export interface ManagedContainer {

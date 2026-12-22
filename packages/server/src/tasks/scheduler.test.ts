@@ -59,7 +59,7 @@ function makeContainer(id: string, name: string, status = "running"): ManagedCon
     agent: "claude",
     repoName: "acme/widgets",
     status,
-    health: { container: "running", agent: "healthy" },
+    health: { container: "running", agent: "healthy", gpu: "none" },
     subdomain: name,
     createdAt: RECENT_START,
   };

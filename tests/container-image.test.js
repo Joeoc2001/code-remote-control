@@ -58,6 +58,18 @@ describe("env container wiring", () => {
     assert.match(dockerfile, new RegExp(`RUN chmod \\+x [^\\n]*${installedPath}`));
   });
 
+  test("the GPU check is installed, executable, at the path the server's healthcheck runs", () => {
+    const installedPath = copyDestination("docker/check-gpu.sh");
+    const serverSource = readFileSync(path.join(repoRoot, "packages", "server", "src", "gpu-health.ts"), "utf-8");
+
+    assert.ok(serverSource.includes(`GPU_CHECK_PATH = "${installedPath}"`), `the server does not run ${installedPath}`);
+    assert.match(dockerfile, new RegExp(`RUN chmod \\+x [^\\n]*${installedPath}`));
+  });
+
+  test("the image provides vulkaninfo for the GPU check", () => {
+    assert.match(dockerfile, /apt-get install -y --no-install-recommends [^\n]*\bvulkan-tools\b/);
+  });
+
   test("the agent memory is installed as both Claude Code's and Antigravity's user memory", () => {
     const destinations = dockerfile
       .split("\n")
