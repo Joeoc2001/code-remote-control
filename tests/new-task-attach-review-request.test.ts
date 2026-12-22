@@ -58,7 +58,8 @@ async function installAttachBackend(page: Page, items: AttachableReviewRequest[]
   await page.route("**/api/attachable-review-requests**", async (route) => {
     const url = new URL(route.request().url());
     backend.listings.push(url.search);
-    await json(route, 200, { items });
+    const attachedIds = new Set(backend.creates.map((create) => create.reviewRequestId));
+    await json(route, 200, { items: items.filter((entry) => !attachedIds.has(entry.reviewRequest.id)) });
   });
 
   await page.route("**/api/tasks/from-review-request", async (route) => {
@@ -142,7 +143,20 @@ describe("New Task modal attaching to an open PR/MR", () => {
       assert.equal(await page.getByRole("combobox", { name: "Create issue" }).count(), 0);
 
       await attachButton(page).click();
-      await page.getByRole("heading", { name: "New Task" }).waitFor({ state: "detached" });
+      const notice = page.getByRole("status");
+      await notice.waitFor();
+      assert.equal(await notice.textContent(), "Attached task to #13");
+      await page.getByRole("radio", { name: /#13 Fix gadgets/ }).waitFor({ state: "detached" });
+      await page.getByRole("radio", { name: /#12 Add widgets/ }).waitFor();
+      assert.equal(await page.getByRole("heading", { name: "New Task" }).isVisible(), true);
+      assert.equal(await page.getByRole("radio", { name: /#12 Add widgets/ }).isChecked(), false);
+      assert.equal(await page.getByLabel("Issue this task tracks").count(), 0);
+      assert.equal(await page.getByRole("combobox", { name: "Implement" }).isVisible(), true);
+      assert.equal(await attachButton(page).isDisabled(), true);
+      assert.deepEqual(backend.listings, [
+        "?repoFullName=example%2Frepo&repoSource=github",
+        "?repoFullName=example%2Frepo&repoSource=github",
+      ]);
 
       assert.deepEqual(backend.creates, [
         {
