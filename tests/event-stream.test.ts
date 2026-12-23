@@ -370,6 +370,86 @@ describe("event stream reconnects", () => {
     assert.equal(stream.sources.length, 1);
   });
 
+  test("ignores an error a replaced source delivers after its replacement opened", () => {
+    const stream = setup();
+    stream.latest().open();
+    stream.document.hidden = true;
+    stream.document.dispatchEvent(new Event("visibilitychange"));
+    mock.timers.setTime(Date.now() + RESUME_RECONNECT_MS + 9_000);
+    stream.document.hidden = false;
+    stream.document.dispatchEvent(new Event("visibilitychange"));
+    const [replaced, replacement] = stream.sources;
+    replacement.open();
+    replaced.readyState = 0;
+    replaced.onerror?.(new Event("error"));
+    replaced.readyState = 2;
+    replaced.onerror?.(new Event("error"));
+    mock.timers.tick(RETRY_CAP_MS + LIVENESS_CHECK_MS);
+
+    assert.deepEqual(stream.statuses, ["opened", "reopened"]);
+    assert.equal(stream.sources.length, 2);
+    assert.equal(replacement.closed, false);
+    assert.deepEqual(
+      stream.logs.filter((log) => log.type === "event-stream-error").map((log) => log.detail.current),
+      [false, false],
+    );
+  });
+
+  test("ignores the open and events of a replaced source", () => {
+    const stream = setup();
+    stream.latest().fail(0);
+    mock.timers.tick(CONNECT_TIMEOUT_MS + LIVENESS_CHECK_MS);
+    const [replaced, replacement] = stream.sources;
+    replaced.onopen?.(new Event("open"));
+    replaced.emit("task-updated", '{"id":"stale"}');
+    replaced.emit("heartbeat", "{}");
+
+    assert.deepEqual(stream.statuses, ["error"]);
+    assert.deepEqual(stream.received, []);
+    replacement.open();
+    replacement.emit("task-updated", '{"id":"live"}');
+    assert.deepEqual(stream.statuses, ["error", "opened"]);
+    assert.deepEqual(stream.received, ['{"id":"live"}']);
+  });
+
+  test("recovers the resume order an iPhone reported: visible first, then the frozen source's error", () => {
+    const stream = setup();
+    stream.latest().open();
+    stream.document.hidden = true;
+    stream.document.dispatchEvent(new Event("visibilitychange"));
+    mock.timers.setTime(Date.now() + 38_900);
+    stream.document.hidden = false;
+    stream.document.dispatchEvent(new Event("visibilitychange"));
+    stream.sources[0].fail(0);
+
+    assert.equal(stream.sources.length, 2);
+    assert.equal(stream.sources[0].closed, true);
+    stream.latest().open();
+    assert.equal(stream.statuses.at(-1), "reopened");
+    mock.timers.tick(CONNECT_TIMEOUT_MS + LIVENESS_CHECK_MS);
+    assert.equal(stream.sources.length, 2);
+  });
+
+  test("recovers the resume order an iPhone reported: suspended liveness tick, then error, then visible", () => {
+    const stream = setup();
+    stream.latest().open();
+    stream.document.hidden = true;
+    stream.document.dispatchEvent(new Event("visibilitychange"));
+    mock.timers.setTime(Date.now() + 44_000);
+    mock.timers.tick(LIVENESS_CHECK_MS);
+    assert.equal(stream.sources.length, 1);
+
+    stream.document.hidden = false;
+    stream.latest().fail(0);
+    stream.document.dispatchEvent(new Event("visibilitychange"));
+
+    assert.equal(stream.sources.length, 2);
+    stream.latest().open();
+    assert.deepEqual(stream.statuses, ["opened", "error", "reopened"]);
+    mock.timers.tick(CONNECT_TIMEOUT_MS + LIVENESS_CHECK_MS);
+    assert.equal(stream.sources.length, 2);
+  });
+
   test("stops reconnecting and closes the source after unsubscribe", () => {
     const stream = setup();
     stream.latest().open();
@@ -399,7 +479,7 @@ describe("event stream telemetry", () => {
 
     assert.deepEqual(stream.logs, [
       { type: "event-stream-connect", detail: { source: 1, reason: "initial", attempt: 0 } },
-      { type: "event-stream-open", detail: { source: 1, reopened: false, connectingMs: 250 } },
+      { type: "event-stream-open", detail: { source: 1, current: true, reopened: false, connectingMs: 250 } },
       { type: "event-stream-error", detail: { source: 1, current: true, readyState: 2, silentMs: 0 } },
       { type: "event-stream-retry-scheduled", detail: { source: 1, attempt: 0, delayMs: 1000 } },
       { type: "event-stream-replace", detail: { source: 1, readyState: 2, silentMs: 1000, reason: "retry" } },
