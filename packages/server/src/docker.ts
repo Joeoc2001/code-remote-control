@@ -24,6 +24,7 @@ import {
 
 import type { RepoSource } from "./types.js";
 import { buildPokeCommands, AGENT_TMUX_SESSION } from "./agent-poke.js";
+import { buildGpuHealthcheck, gpuHealth } from "./gpu-health.js";
 import { buildHarnessSetup, type HarnessFile } from "./harness/index.js";
 
 const docker = new Dockerode({ socketPath: "/var/run/docker.sock" });
@@ -40,9 +41,9 @@ const HEALTH_CHECK_TIMEOUT_MS = 1_000;
 
 type DockerHostConfig = NonNullable<Dockerode.ContainerCreateOptions["HostConfig"]>;
 type DockerDevice = NonNullable<DockerConfig["devices"]>[number];
-type DockerDeviceRequest = NonNullable<DockerConfig["device_requests"]>[number];
 type DockerUlimit = NonNullable<DockerConfig["ulimits"]>[number];
 type DockerMount = NonNullable<DockerConfig["mounts"]>[number];
+type ListedContainer = Dockerode.ContainerInfo & { Health?: { Status: string } };
 
 interface CreateContainerOptions {
   initialPrompt?: string;
@@ -110,13 +111,7 @@ export function buildHostConfig(dockerConfig: DockerConfig | undefined): DockerH
       CgroupPermissions: device.cgroup_permissions,
     })),
     DeviceCgroupRules: dockerConfig?.device_cgroup_rules,
-    DeviceRequests: dockerConfig?.device_requests?.map((request: DockerDeviceRequest) => ({
-      Driver: request.driver,
-      Count: request.count,
-      DeviceIDs: request.device_ids,
-      Capabilities: request.capabilities,
-      Options: request.options,
-    })),
+    DeviceRequests: dockerConfig?.cdi_devices && [{ Driver: "cdi", DeviceIDs: dockerConfig.cdi_devices }],
     Runtime: dockerConfig?.runtime,
     RestartPolicy: buildRestartPolicy(dockerConfig),
     Ulimits: dockerConfig?.ulimits?.map((ulimit: DockerUlimit) => ({
@@ -209,7 +204,7 @@ export async function findManagedContainer(id: string): Promise<ManagedContainer
   if (!name.startsWith(CONTAINER_PREFIX)) return null;
 
   const status = info.State.Running ? "running" : info.State.Status;
-  return buildManagedContainer(info.Id, name, info.Config.Labels, status, info.Created);
+  return buildManagedContainer(info.Id, name, info.Config.Labels, status, info.Created, info.State.Health?.Status);
 }
 
 export async function removeContainerIfPresent(id: string): Promise<void> {
@@ -239,15 +234,18 @@ function buildManagedContainer(
   labels: Record<string, string>,
   status: string,
   createdAt: string | number,
+  dockerHealth: string | undefined,
 ): ManagedContainer {
   const configName = labels[LABEL_CONFIG_NAME] || "unknown";
   const repoName = labels[LABEL_REPO_NAME] || "unknown";
   const subdomain = labels[LABEL_SUBDOMAIN] || "";
   const agent = agentFromLabels(labels);
 
-  const health = healthCache.get(id) || {
-    container: status === "running" ? "running" as const : "stopped" as const,
-    agent: "unknown" as const,
+  const health: ContainerHealth = {
+    container: status === "running" ? "running" : "stopped",
+    agent: "unknown",
+    ...healthCache.get(id),
+    gpu: gpuHealth(status, dockerHealth),
   };
 
   const createdAtStr = typeof createdAt === "number"
@@ -267,7 +265,7 @@ function buildManagedContainer(
   };
 }
 
-function parseContainerInfo(container: Dockerode.ContainerInfo): ManagedContainer {
+function parseContainerInfo(container: ListedContainer): ManagedContainer {
   const name = (container.Names[0] || "").replace(/^\//, "");
   const status = container.State || "unknown";
 
@@ -277,6 +275,7 @@ function parseContainerInfo(container: Dockerode.ContainerInfo): ManagedContaine
     container.Labels,
     status,
     container.Created,
+    container.Health?.Status,
   );
 }
 
@@ -330,6 +329,7 @@ export async function getContainer(id: string): Promise<ManagedContainer | null>
       info.Config.Labels,
       status,
       info.Created,
+      info.State.Health?.Status,
     );
   } catch {
     return null;
@@ -437,6 +437,7 @@ export async function createContainer(
       [LABEL_SUBDOMAIN]: subdomain,
       ...(options.task ? { [LABEL_TASK_SPAWN]: JSON.stringify(options.task) } : {}),
     },
+    Healthcheck: buildGpuHealthcheck(config.docker),
     HostConfig: hostConfig,
   });
 
@@ -462,6 +463,7 @@ export async function createContainer(
       info.Config.Labels,
       "running",
       info.Created,
+      info.State.Health?.Status,
     );
   } catch (err) {
     await container.remove({ force: true, v: true }).catch((removeErr) => {
@@ -651,13 +653,15 @@ export async function runHealthChecks(): Promise<void> {
       const health: ContainerHealth = {
         container: containerState,
         agent: agentState,
+        gpu: managed.health.gpu,
       };
 
       const prev = healthCache.get(managed.id);
       const changed =
         !prev ||
         prev.container !== health.container ||
-        prev.agent !== health.agent;
+        prev.agent !== health.agent ||
+        prev.gpu !== health.gpu;
 
       healthCache.set(managed.id, health);
       return { id: managed.id, changed };

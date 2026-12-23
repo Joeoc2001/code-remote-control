@@ -47,13 +47,7 @@ Create your environment configuration file to specify the modes a container can 
                 "mounts": [
                     { "type": "volume", "source": "claude-npm-cache", "target": "/root/.npm" }
                 ],
-                "device_requests": [
-                    {
-                        "driver": "nvidia",
-                        "count": -1,
-                        "capabilities": [["gpu"]]
-                    }
-                ]
+                "cdi_devices": ["nvidia.com/gpu=all"]
             },
             "claude": {
                 "model": "claude-opus-4-8"
@@ -281,13 +275,26 @@ When a task's agent stalls, the server pokes it by typing a one-line prompt into
 the container's tmux session (named by `CRC_TMUX_SESSION`, which the server passes
 to the container) with `docker exec tmux send-keys`, followed by Enter.
 
-The `docker` block is optional per configuration. It maps directly to Docker host config fields in snake_case (for example `network_mode`, `cap_add`, `device_requests`, `runtime`, `restart_policy`, `ulimits`, and `devices`). Configure per-runner network attachment with `docker.networks`.
+The `docker` block is optional per configuration. It maps directly to Docker host config fields in snake_case (for example `network_mode`, `cap_add`, `runtime`, `restart_policy`, `ulimits`, and `devices`). Configure per-runner network attachment with `docker.networks`. Unknown keys in the `docker` block are rejected at load time.
 
 `docker.auto_remove` may only be `false`: a container that deletes itself on exit
 takes the workspace and the Claude Code transcripts with it, so the session could
 never be resumed. Configs that enable it are rejected at load time.
 
-For GPU passthrough, set `device_requests` with NVIDIA capabilities as shown above.
+For GPU passthrough, list fully qualified CDI device names in `cdi_devices`, as
+shown above. This is the equivalent of `docker run --device nvidia.com/gpu=all`: the
+host daemon needs CDI enabled (`features.cdi`) and a generated NVIDIA CDI spec (on
+NixOS, `hardware.nvidia-container-toolkit.enable = true`). The legacy
+`--gpus`/`nvidia` driver form is not supported. Prefer a dedicated GPU configuration
+over the top-level defaults so only agents that need the GPU get device access.
+
+A container that is given an NVIDIA GPU (`nvidia.com/gpu=...`) also gets a Docker
+healthcheck, `/opt/crc/check-gpu.sh`. It runs every minute and passes only if
+`nvidia-smi` lists a GPU and Vulkan offers an NVIDIA device, not just the llvmpipe
+software renderer. A failing check does not stop the container: its card reads
+"Running · GPU unavailable", and running the script in the container's terminal
+prints the reason. The card needs Docker 29 or newer on the host, the first version
+whose container list reports healthcheck results.
 
 The optional top-level `merge_method` (`"merge"`, `"squash"`, or `"rebase"`)
 controls how Tasks merge PRs. On GitLab only `"squash"` changes behaviour (the
