@@ -1,29 +1,10 @@
 import { Router } from "express";
-
-export const CLIENT_TELEMETRY_RETAINED = 5000;
-
-type DetailValue = string | number | boolean | null;
-
-export interface ClientTelemetryRecord {
-  receivedAt: number;
-  sessionId: string;
-  userAgent: string;
-  seq: number;
-  at: number;
-  type: string;
-  detail: Record<string, DetailValue>;
-}
+import { isDetail, type ClientTelemetryRecord, type ClientTelemetryStore } from "./client-telemetry-store.js";
 
 export interface ClientTelemetryDeps {
+  store: ClientTelemetryStore;
   now(): number;
   log(line: string): void;
-}
-
-function isDetail(value: unknown): value is Record<string, DetailValue> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  return Object.values(value).every(
-    (v) => v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean",
-  );
 }
 
 function parseBatch(body: unknown): { sessionId: string; userAgent: string; dropped: number; entries: Omit<ClientTelemetryRecord, "receivedAt" | "sessionId" | "userAgent">[] } | string {
@@ -45,7 +26,6 @@ function parseBatch(body: unknown): { sessionId: string; userAgent: string; drop
 
 export function createClientTelemetryRouter(deps: ClientTelemetryDeps): Router {
   const router = Router();
-  const records: ClientTelemetryRecord[] = [];
   const seenSessions = new Set<string>();
 
   router.post("/api/client-telemetry", (req, res) => {
@@ -62,12 +42,13 @@ export function createClientTelemetryRouter(deps: ClientTelemetryDeps): Router {
     if (batch.dropped > 0) {
       deps.log(`[client-telemetry] ${JSON.stringify({ sessionId: batch.sessionId, dropped: batch.dropped })}`);
     }
-    for (const entry of batch.entries) {
-      const record = { receivedAt, sessionId: batch.sessionId, userAgent: batch.userAgent, ...entry };
-      records.push(record);
-      deps.log(`[client-telemetry] ${JSON.stringify({ sessionId: batch.sessionId, ...entry, lagMs: receivedAt - entry.at })}`);
+    const { sessionId, userAgent } = batch;
+    const added = deps.store.add(
+      batch.entries.map(({ seq, at, type, detail }) => ({ receivedAt, sessionId, userAgent, seq, at, type, detail })),
+    );
+    for (const { seq, at, type, detail } of added) {
+      deps.log(`[client-telemetry] ${JSON.stringify({ sessionId, seq, at, type, detail, lagMs: receivedAt - at })}`);
     }
-    records.splice(0, Math.max(0, records.length - CLIENT_TELEMETRY_RETAINED));
     res.status(204).end();
   });
 
@@ -77,7 +58,7 @@ export function createClientTelemetryRouter(deps: ClientTelemetryDeps): Router {
       res.status(400).json({ error: "session must be a string" });
       return;
     }
-    res.json(session === undefined ? records : records.filter((record) => record.sessionId === session));
+    res.json(deps.store.list(session));
   });
 
   return router;

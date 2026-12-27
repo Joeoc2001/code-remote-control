@@ -336,4 +336,35 @@ describe("ttyd reconnect watchdog in a browser", () => {
     await setHidden(page, false);
     await waitFor(() => ttyd.loads === 2 && ttyd.openSockets.size === 1, 5000, "a reload once visible");
   });
+
+  test("reports the socket's life and the recovery to an embedding page", async () => {
+    type Report = { event: string; detail: Record<string, unknown> };
+    await page.goto(`${ttyd.origin}/token`);
+    await page.evaluate(
+      `window.reports = [];` +
+        `window.addEventListener("message", (event) => window.reports.push(event.data));` +
+        `document.body.innerHTML = '<iframe src="/"></iframe>';`,
+    );
+    await waitFor(() => ttyd.openSockets.size === 1, 5000, "the framed terminal socket");
+    const reports = () => page.evaluate<Report[]>("window.reports");
+
+    ttyd.upgradeMode = "refuse";
+    ttyd.tokenMode = "unavailable";
+    killOpenSockets(ttyd);
+    await page.frameLocator("iframe").getByText("Reconnecting (attempt 2)...").waitFor({ timeout: 10000 });
+    ttyd.upgradeMode = "accept";
+    ttyd.tokenMode = "ok";
+    await waitFor(() => ttyd.loads === 2 && ttyd.openSockets.size === 1, 15000, "a reload into an open socket");
+    await page.waitForFunction('window.reports.filter((r) => r.event === "socket-open").length === 2');
+
+    const seen = await reports();
+    assert.ok(seen.every((report) => (report as unknown as { type: string }).type === "crc-terminal-telemetry"));
+    const events = seen.map((report) => report.event);
+    for (const event of ["socket-open", "socket-close", "socket-error", "recover", "probe", "reload"]) {
+      assert.ok(events.includes(event), `missing ${event} in ${events.join()}`);
+    }
+    assert.equal(seen.find((report) => report.event === "socket-close")?.detail.code, 1006);
+    assert.deepEqual([...new Set(seen.filter((r) => r.event === "probe").map((r) => r.detail.reachable))], [false, true]);
+    assert.ok(seen.every((r) => Object.values(r.detail).every((v) => v === null || typeof v !== "object")));
+  });
 });

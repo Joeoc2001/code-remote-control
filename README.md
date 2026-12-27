@@ -354,7 +354,8 @@ The `/data` volume holds Task state (`tasks.json` plus captured per-attempt log
 tails), the quick-prompts (`quick-prompts.json`, including each prompt's
 perpetual flag, stored configuration and the PRs/MRs it has opened) and the
 configuration templates you have saved (`config-templates.json`) so all three
-survive server restarts. Override the location with `CRC_STATE_DIR`. Without
+survive server restarts. It also keeps the latest browser connection telemetry
+(`client-telemetry.jsonl`). Override the location with `CRC_STATE_DIR`. Without
 the volume, tasks, quick-prompts and templates are lost whenever the container
 is recreated.
 

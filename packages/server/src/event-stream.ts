@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 
 export const EVENT_STREAM_HEARTBEAT_MS = 15000;
 export const EVENT_STREAM_RETRY_MS = 1000;
+export const EVENT_STREAM_RECORDS_RETAINED = 1000;
 
 const HEARTBEAT = "event: heartbeat\ndata: {}\n\n";
 
@@ -13,8 +14,50 @@ export interface EventStreamDeps {
   heartbeatMs: number;
 }
 
+export interface EventStreamRecord {
+  clientId: string;
+  session: string | null;
+  source: string | null;
+  remote: string | null;
+  userAgent: string | null;
+  openedAt: number;
+  closedAt: number | null;
+  durationMs: number;
+  heartbeats: number;
+  backedUpHeartbeats: number;
+}
+
+type StoredEventStream = Omit<EventStreamRecord, "durationMs">;
+
+function evictOldestClosed(records: StoredEventStream[]): void {
+  while (records.length > EVENT_STREAM_RECORDS_RETAINED) {
+    const oldestClosed = records.findIndex((record) => record.closedAt !== null);
+    if (oldestClosed === -1) return;
+    records.splice(oldestClosed, 1);
+  }
+}
+
 export function createEventStreamRouter(deps: EventStreamDeps): Router {
   const router = Router();
+  const records: StoredEventStream[] = [];
+
+  router.get("/api/ping", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.status(204).end();
+  });
+
+  router.get("/api/event-streams", (req, res) => {
+    const session = req.query.session;
+    if (session !== undefined && typeof session !== "string") {
+      res.status(400).json({ error: "session must be a string" });
+      return;
+    }
+    const now = Date.now();
+    const streams: EventStreamRecord[] = records
+      .filter((record) => session === undefined || record.session === session)
+      .map((record) => ({ ...record, durationMs: (record.closedAt ?? now) - record.openedAt }));
+    res.json(streams);
+  });
 
   router.get("/api/events", (req, res) => {
     res.setHeader("Content-Type", "text/event-stream");
@@ -25,26 +68,36 @@ export function createEventStreamRouter(deps: EventStreamDeps): Router {
     res.write(`retry: ${EVENT_STREAM_RETRY_MS}\n${HEARTBEAT}`);
 
     const clientId = crypto.randomUUID();
-    const openedAt = Date.now();
     const stream = {
       clientId,
       session: typeof req.query.session === "string" ? req.query.session : null,
       source: typeof req.query.source === "string" ? req.query.source : null,
     };
-    deps.log(`[event-stream] open ${JSON.stringify({ ...stream, remote: req.socket.remoteAddress ?? null, userAgent: req.get("user-agent") ?? null })}`);
+    const origin = { remote: req.socket.remoteAddress ?? null, userAgent: req.get("user-agent") ?? null };
+    const record: StoredEventStream = {
+      ...stream,
+      ...origin,
+      openedAt: Date.now(),
+      closedAt: null,
+      heartbeats: 0,
+      backedUpHeartbeats: 0,
+    };
+    records.push(record);
+    evictOldestClosed(records);
+    deps.log(`[event-stream] open ${JSON.stringify({ ...stream, ...origin })}`);
     deps.addClient({ id: clientId, res });
 
-    let heartbeats = 0;
-    let backedUpHeartbeats = 0;
     const heartbeat = setInterval(() => {
-      heartbeats += 1;
-      if (!res.write(HEARTBEAT)) backedUpHeartbeats += 1;
+      record.heartbeats += 1;
+      if (!res.write(HEARTBEAT)) record.backedUpHeartbeats += 1;
     }, deps.heartbeatMs);
 
     req.on("close", () => {
       clearInterval(heartbeat);
       deps.removeClient(clientId);
-      deps.log(`[event-stream] close ${JSON.stringify({ ...stream, durationMs: Date.now() - openedAt, heartbeats, backedUpHeartbeats })}`);
+      record.closedAt = Date.now();
+      const { heartbeats, backedUpHeartbeats } = record;
+      deps.log(`[event-stream] close ${JSON.stringify({ ...stream, durationMs: record.closedAt - record.openedAt, heartbeats, backedUpHeartbeats })}`);
     });
   });
 

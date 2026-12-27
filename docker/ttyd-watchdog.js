@@ -75,6 +75,11 @@
     var overlay = null;
     var attempts = attemptStore(win);
 
+    function report(event, detail) {
+      if (win.parent === win) return;
+      win.parent.postMessage({ type: "crc-terminal-telemetry", event: event, detail: detail }, "*");
+    }
+
     function TrackedWebSocket(url, protocols) {
       var socket = protocols === undefined ? new NativeWebSocket(url) : new NativeWebSocket(url, protocols);
       latest = socket;
@@ -82,12 +87,18 @@
       stateSince = Date.now();
       socket.addEventListener("open", function () {
         if (latest !== socket) return;
+        report("socket-open", { connectingMs: Date.now() - stateSince });
         stateSince = Date.now();
         attempts.write(0);
+      });
+      socket.addEventListener("error", function () {
+        if (latest !== socket) return;
+        report("socket-error", { readyState: socket.readyState, stateAgeMs: Date.now() - stateSince });
       });
       socket.addEventListener("close", function (event) {
         if (latest !== socket) return;
         closeCode = event.code;
+        report("socket-close", { code: event.code, wasClean: event.wasClean, stateAgeMs: Date.now() - stateSince });
         stateSince = Date.now();
       });
       return socket;
@@ -129,6 +140,7 @@
     }
 
     function probe() {
+      var startedAt = Date.now();
       var controller = new win.AbortController();
       var timer = win.setTimeout(function () {
         controller.abort();
@@ -146,6 +158,10 @@
         })
         .finally(function () {
           win.clearTimeout(timer);
+        })
+        .then(function (reachable) {
+          report("probe", { reachable: reachable, durationMs: Date.now() - startedAt });
+          return reachable;
         });
     }
 
@@ -165,6 +181,7 @@
           .then(probe)
           .then(function (reachable) {
             if (reachable) {
+              report("reload", { attempt: attempt });
               win.location.reload();
               return;
             }
@@ -175,15 +192,17 @@
 
     function check() {
       if (recovering) return;
-      var verdict = assess({
+      var state = {
         hidden: doc.hidden,
         readyState: latest ? latest.readyState : null,
         closeCode: closeCode,
         stateAgeMs: Date.now() - stateSince,
         resumedAfterHiddenMs: resumedAfterHiddenMs,
-      });
+      };
       resumedAfterHiddenMs = 0;
-      if (verdict === "recover") recover();
+      if (assess(state) !== "recover") return;
+      report("recover", state);
+      recover();
     }
 
     function resumed() {

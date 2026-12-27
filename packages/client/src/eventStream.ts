@@ -4,6 +4,7 @@ export const STALE_STREAM_MS = 40000;
 export const LIVENESS_CHECK_MS = 5000;
 export const CONNECT_TIMEOUT_MS = 10000;
 export const RESUME_RECONNECT_MS = 30000;
+export const ESCALATE_AFTER_TIMEOUTS = 3;
 
 const CONNECTING = 0;
 const OPEN = 1;
@@ -17,12 +18,21 @@ export interface EventSourceLike {
   close(): void;
 }
 
+export interface ProbeResult {
+  ok: boolean;
+  status: number | null;
+  durationMs: number;
+  error: string | null;
+}
+
 export interface EventStreamEnvironment {
   createSource: (sourceId: number) => EventSourceLike;
   window: EventTarget;
   document: EventTarget & { readonly hidden: boolean };
   now: () => number;
   log: (type: string, detail: Record<string, string | number | boolean | null>) => void;
+  probe: () => Promise<ProbeResult>;
+  reload: () => boolean;
 }
 
 export type ConnectReason = "initial" | "retry" | "revive" | "liveness" | "connect-timeout" | "suspended";
@@ -50,6 +60,8 @@ export function openEventStream(
   let lastLivenessAt = env.now();
   let hiddenSince: number | null = env.document.hidden ? env.now() : null;
   let offlineSeen = false;
+  let consecutiveTimeouts = 0;
+  let stopped = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
   function clearRetry(): void {
@@ -57,13 +69,13 @@ export function openEventStream(
     retryTimer = null;
   }
 
-  function scheduleRetry(): void {
+  function scheduleRetry(reason: ConnectReason): void {
     if (retryTimer !== null) return;
     const delayMs = retryDelayMs(attempt);
     env.log("event-stream-retry-scheduled", { source: sourceId, attempt, delayMs });
     retryTimer = setTimeout(() => {
       retryTimer = null;
-      connect("retry");
+      connect(reason);
     }, delayMs);
     attempt += 1;
   }
@@ -101,6 +113,7 @@ export function openEventStream(
     current.onopen = () => {
       env.log("event-stream-open", { source: id, reopened: everOpened, connectingMs: silentMs() });
       attempt = 0;
+      consecutiveTimeouts = 0;
       lastAliveAt = env.now();
       connectingSince = null;
       status.onOpen(everOpened);
@@ -110,8 +123,9 @@ export function openEventStream(
     current.onerror = () => {
       env.log("event-stream-error", { source: id, current: id === sourceId, readyState: current.readyState, silentMs: silentMs() });
       status.onError();
+      if (id === sourceId) consecutiveTimeouts = 0;
       if (id === sourceId && connectingSince === null) connectingSince = env.now();
-      if (current.readyState === CLOSED) scheduleRetry();
+      if (current.readyState === CLOSED) scheduleRetry("retry");
     };
   }
 
@@ -126,6 +140,22 @@ export function openEventStream(
   function isConnectTimedOut(): boolean {
     const elapsed = connectingMs();
     return source.readyState === CONNECTING && elapsed !== null && elapsed > CONNECT_TIMEOUT_MS;
+  }
+
+  async function probeAfterTimeout(timedOutSource: number): Promise<void> {
+    const result = await env.probe();
+    env.log("event-stream-probe", { source: timedOutSource, ...result });
+    if (stopped || env.document.hidden || !result.ok || consecutiveTimeouts < ESCALATE_AFTER_TIMEOUTS) return;
+    env.log("event-stream-escalate", { source: timedOutSource, timeouts: consecutiveTimeouts, reloading: env.reload() });
+  }
+
+  function handleConnectTimeout(): void {
+    source.close();
+    connectingSince = null;
+    consecutiveTimeouts += 1;
+    status.onError();
+    scheduleRetry("connect-timeout");
+    void probeAfterTimeout(sourceId);
   }
 
   function revive(trigger: string): void {
@@ -203,24 +233,26 @@ export function openEventStream(
         reconnect: reason,
       });
     }
-    if (reason !== null) connect(reason);
+    if (reason === "connect-timeout") handleConnectTimeout();
+    else if (reason !== null) connect(reason);
   }, LIVENESS_CHECK_MS);
 
   env.document.addEventListener("visibilitychange", onVisibilityChange);
   env.window.addEventListener("pageshow", onPageShow);
-  env.window.addEventListener("pagehide", onPageHide);
+  env.window.addEventListener("pagehide", onPageHide, { capture: true });
   env.window.addEventListener("online", onOnline);
   env.window.addEventListener("offline", onOffline);
 
   connect("initial");
 
   return () => {
+    stopped = true;
     env.log("event-stream-unsubscribe", { source: sourceId, readyState: source.readyState });
     clearInterval(livenessTimer);
     clearRetry();
     env.document.removeEventListener("visibilitychange", onVisibilityChange);
     env.window.removeEventListener("pageshow", onPageShow);
-    env.window.removeEventListener("pagehide", onPageHide);
+    env.window.removeEventListener("pagehide", onPageHide, { capture: true });
     env.window.removeEventListener("online", onOnline);
     env.window.removeEventListener("offline", onOffline);
     source.close();

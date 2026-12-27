@@ -83,6 +83,7 @@ export interface ClientAppHarness {
   sendEvent: (event: string, data: unknown) => void;
   eventStreamRequests: () => number;
   refuseEventStreams: (refuse: boolean) => void;
+  hangEventStreams: (hang: boolean) => void;
   dropEventStreams: () => void;
   telemetryEntries: () => { sessionId: string; type: string; detail: Record<string, unknown> }[];
   setStub: (path: string, response: unknown) => void;
@@ -103,7 +104,7 @@ function startStubServer(
   unstubbedRequests: string[],
   eventStreams: Set<ServerResponse>,
   stubs: Record<string, unknown>,
-  eventStreamState: { requests: number; refuse: boolean },
+  eventStreamState: { requests: number; refuse: boolean; hang: boolean },
   telemetry: { sessionId: string; type: string; detail: Record<string, unknown> }[],
 ): Promise<{ server: Server; origin: string }> {
   const server = createServer((req, res) => {
@@ -112,6 +113,7 @@ function startStubServer(
 
     if (path === "/api/events") {
       eventStreamState.requests += 1;
+      if (eventStreamState.hang) return;
       if (eventStreamState.refuse) {
         res.writeHead(502).end("event stream refused");
         return;
@@ -120,6 +122,11 @@ function startStubServer(
       res.write(":ok\n\n");
       eventStreams.add(res);
       res.on("close", () => eventStreams.delete(res));
+      return;
+    }
+
+    if (path === "/api/ping") {
+      res.writeHead(204).end();
       return;
     }
 
@@ -174,7 +181,7 @@ export async function startClientApp(extraStubs: Record<string, unknown> = {}): 
     ...(extraConfigs ? { "/api/config-templates": builtInTemplatesFor(extraConfigs.configurations) } : {}),
     ...extraStubs,
   };
-  const eventStreamState = { requests: 0, refuse: false };
+  const eventStreamState = { requests: 0, refuse: false, hang: false };
   const telemetry: { sessionId: string; type: string; detail: Record<string, unknown> }[] = [];
   const { server, origin } = await startStubServer(distDir, unstubbedRequests, eventStreams, stubs, eventStreamState, telemetry);
   const browser = await chromium.launch();
@@ -190,6 +197,9 @@ export async function startClientApp(extraStubs: Record<string, unknown> = {}): 
     eventStreamRequests: () => eventStreamState.requests,
     refuseEventStreams: (refuse) => {
       eventStreamState.refuse = refuse;
+    },
+    hangEventStreams: (hang) => {
+      eventStreamState.hang = hang;
     },
     dropEventStreams: () => {
       for (const stream of eventStreams) stream.destroy();
