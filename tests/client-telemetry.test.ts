@@ -5,6 +5,7 @@ import {
   TELEMETRY_BUFFER_LIMIT,
   TELEMETRY_FLUSH_MS,
   createTelemetry,
+  flushWhenLeaving,
   type TelemetryBatch,
 } from "../packages/client/src/telemetry.ts";
 
@@ -94,5 +95,57 @@ describe("client telemetry", () => {
     telemetry.stop();
 
     assert.equal(sent.length, 1);
+  });
+
+  test("flushes the unsent remainder on hidden and pagehide while another send is in flight", async () => {
+    const sent: string[][] = [];
+    const pending: { resolve: () => void; reject: (err: Error) => void }[] = [];
+    const telemetry = setup((batch) => {
+      sent.push(batch.entries.map((entry) => entry.type));
+      return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+    });
+    const window = new EventTarget();
+    const document = { hidden: false };
+    flushWhenLeaving(telemetry, window, document);
+
+    telemetry.record("first");
+    const firstSend = telemetry.flush();
+    telemetry.record("second");
+    window.dispatchEvent(new Event("visibilitychange"));
+    assert.deepEqual(sent, [["first"]], "becoming visible does not flush");
+
+    document.hidden = true;
+    window.dispatchEvent(new Event("visibilitychange"));
+    telemetry.record("third");
+    window.dispatchEvent(new Event("pagehide"));
+    window.dispatchEvent(new Event("pagehide"));
+    assert.deepEqual(sent, [["first"], ["second"], ["third"]]);
+
+    pending[1].resolve();
+    pending[2].resolve();
+    pending[0].reject(new Error("aborted"));
+    await firstSend;
+    await new Promise((resolve) => setImmediate(resolve));
+    void telemetry.flush();
+    telemetry.stop();
+    assert.deepEqual(sent[3], ["first", "telemetry-send-failed"], "only the failed batch is resent");
+  });
+
+  test("reports dropped entries once across concurrent sends, and again when that send fails", async () => {
+    const dropped: number[] = [];
+    let fail = true;
+    const telemetry = setup(async (batch) => {
+      dropped.push(batch.dropped);
+      if (fail) throw new Error("offline");
+    });
+    for (let i = 0; i < TELEMETRY_BUFFER_LIMIT + 5; i++) telemetry.record("tick");
+    await telemetry.flushUnsent();
+    assert.deepEqual(dropped, [5, 0, 0, 0, 0]);
+
+    fail = false;
+    dropped.length = 0;
+    await telemetry.flushUnsent();
+    telemetry.stop();
+    assert.equal(dropped.reduce((sum, count) => sum + count, 0), 6, "the failure entry evicted one more");
   });
 });

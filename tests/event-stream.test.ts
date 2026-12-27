@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, mock, test } from "node:test";
 import assert from "node:assert/strict";
 import {
   CONNECT_TIMEOUT_MS,
+  ESCALATE_AFTER_TIMEOUTS,
   LIVENESS_CHECK_MS,
   RESUME_RECONNECT_MS,
   RETRY_CAP_MS,
@@ -9,6 +10,7 @@ import {
   openEventStream,
   retryDelayMs,
   type EventSourceLike,
+  type ProbeResult,
 } from "../packages/client/src/eventStream.ts";
 
 class FakeEventSource implements EventSourceLike {
@@ -52,13 +54,17 @@ function pageShow(persisted: boolean): Event {
   return event;
 }
 
-function setup() {
+const PROBE_OK: ProbeResult = { ok: true, status: 204, durationMs: 20, error: null };
+const PROBE_FAILED: ProbeResult = { ok: false, status: null, durationMs: 5000, error: "TimeoutError: timed out" };
+
+function setup(probeResult: ProbeResult = PROBE_FAILED) {
   const sources: FakeEventSource[] = [];
   const window = new EventTarget();
   const document = new FakeDocument();
   const statuses: string[] = [];
   const received: string[] = [];
   const logs: { type: string; detail: Record<string, unknown> }[] = [];
+  const calls = { probes: 0, reloads: 0 };
   const unsubscribe = openEventStream(
     {
       createSource: () => {
@@ -70,6 +76,14 @@ function setup() {
       document,
       now: () => Date.now(),
       log: (type, detail) => logs.push({ type, detail }),
+      probe: async () => {
+        calls.probes += 1;
+        return probeResult;
+      },
+      reload: () => {
+        calls.reloads += 1;
+        return true;
+      },
     },
     { "task-updated": (data) => received.push(data) },
     {
@@ -78,7 +92,7 @@ function setup() {
     },
   );
   const latest = () => sources[sources.length - 1];
-  return { sources, latest, window, document, statuses, received, logs, unsubscribe };
+  return { sources, latest, window, document, statuses, received, logs, calls, unsubscribe };
 }
 
 describe("event stream reconnects", () => {
@@ -109,10 +123,11 @@ describe("event stream reconnects", () => {
     assert.deepEqual(stream.statuses, ["opened", "error"]);
 
     mock.timers.tick(LIVENESS_CHECK_MS);
-    assert.equal(stream.sources.length, 2);
     assert.equal(stream.sources[0].closed, true);
+    mock.timers.tick(retryDelayMs(0));
+    assert.equal(stream.sources.length, 2);
     stream.latest().open();
-    assert.deepEqual(stream.statuses, ["opened", "error", "reopened"]);
+    assert.deepEqual(stream.statuses, ["opened", "error", "error", "reopened"]);
   });
 
   test("keeps a browser-managed reconnect that opens within the connect timeout", () => {
@@ -127,22 +142,103 @@ describe("event stream reconnects", () => {
     assert.deepEqual(stream.statuses, ["opened", "error", "reopened"]);
   });
 
-  test("replaces a source whose request hangs without ever opening or erroring, every connect timeout", () => {
+  function hangUntilTimeout(stream: ReturnType<typeof setup>): void {
+    const hung = stream.latest();
+    for (let elapsed = 0; !hung.closed; elapsed += LIVENESS_CHECK_MS) {
+      assert.ok(elapsed <= CONNECT_TIMEOUT_MS + LIVENESS_CHECK_MS, "the hung source was not closed");
+      mock.timers.tick(LIVENESS_CHECK_MS);
+    }
+  }
+
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  test("reports a source that hangs without opening or erroring, and backs off between attempts", () => {
     const stream = setup();
     mock.timers.tick(CONNECT_TIMEOUT_MS);
-    assert.equal(stream.sources.length, 1);
-    mock.timers.tick(LIVENESS_CHECK_MS);
-    assert.equal(stream.sources.length, 2);
-
-    mock.timers.tick(CONNECT_TIMEOUT_MS);
-    assert.equal(stream.sources.length, 2);
-    mock.timers.tick(LIVENESS_CHECK_MS);
-    assert.equal(stream.sources.length, 3);
-
+    assert.deepEqual(stream.statuses, []);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      hangUntilTimeout(stream);
+      assert.equal(stream.statuses.length, attempt + 1);
+      const { length } = stream.sources;
+      mock.timers.tick(retryDelayMs(attempt) - 1);
+      assert.equal(stream.sources.length, length, `attempt ${attempt} retried early`);
+      mock.timers.tick(1);
+      assert.equal(stream.sources.length, length + 1);
+    }
     stream.latest().open();
-    mock.timers.tick(CONNECT_TIMEOUT_MS * 3);
-    assert.equal(stream.sources.length, 3);
-    assert.deepEqual(stream.statuses, ["opened"]);
+    assert.deepEqual(stream.statuses, ["error", "error", "error", "error", "error", "opened"]);
+
+    stream.latest().fail(0);
+    hangUntilTimeout(stream);
+    assert.equal(stream.logs.findLast((log) => log.type === "event-stream-retry-scheduled")?.detail.delayMs, 1000, "opening resets the backoff");
+  });
+
+  test("a revive during the backoff reconnects at once and resets it", () => {
+    const stream = setup();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      hangUntilTimeout(stream);
+      mock.timers.tick(retryDelayMs(attempt));
+    }
+    hangUntilTimeout(stream);
+    const { length } = stream.sources;
+    stream.document.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(stream.sources.length, length + 1);
+    hangUntilTimeout(stream);
+    assert.equal(stream.logs.findLast((log) => log.type === "event-stream-retry-scheduled")?.detail.delayMs, 1000);
+  });
+
+  async function timeOut(stream: ReturnType<typeof setup>, times: number): Promise<void> {
+    for (let i = 0; i < times; i++) {
+      hangUntilTimeout(stream);
+      await settle();
+      mock.timers.tick(RETRY_CAP_MS);
+    }
+  }
+
+  test("probes on every timeout and reloads after three when ordinary requests work", async () => {
+    const stream = setup(PROBE_OK);
+    await timeOut(stream, ESCALATE_AFTER_TIMEOUTS - 1);
+    assert.deepEqual(stream.calls, { probes: 2, reloads: 0 });
+    assert.deepEqual(stream.logs.find((log) => log.type === "event-stream-probe")?.detail, { source: 1, ...PROBE_OK });
+
+    await timeOut(stream, 1);
+    assert.deepEqual(stream.calls, { probes: 3, reloads: 1 });
+    assert.deepEqual(stream.logs.find((log) => log.type === "event-stream-escalate")?.detail, { source: 3, timeouts: 3, reloading: true });
+  });
+
+  test("never reloads while the probe fails too", async () => {
+    const stream = setup(PROBE_FAILED);
+    await timeOut(stream, 6);
+    assert.deepEqual(stream.calls, { probes: 6, reloads: 0 });
+  });
+
+  test("an open or an error between timeouts restarts the count towards a reload", async () => {
+    for (const interrupt of [(source: FakeEventSource) => source.open(), () => undefined]) {
+      const stream = setup(PROBE_OK);
+      await timeOut(stream, 2);
+      interrupt(stream.latest());
+      stream.latest().fail(0);
+      await timeOut(stream, 2);
+      assert.equal(stream.calls.reloads, 0);
+      await timeOut(stream, 1);
+      assert.equal(stream.calls.reloads, 1);
+      stream.unsubscribe();
+    }
+  });
+
+  test("does not reload a page that was hidden or unsubscribed before the probe answered", async () => {
+    for (const leave of [
+      (stream: ReturnType<typeof setup>) => void (stream.document.hidden = true),
+      (stream: ReturnType<typeof setup>) => stream.unsubscribe(),
+    ]) {
+      const stream = setup(PROBE_OK);
+      await timeOut(stream, 2);
+      hangUntilTimeout(stream);
+      leave(stream);
+      await settle();
+      assert.deepEqual(stream.calls, { probes: 3, reloads: 0 });
+      stream.unsubscribe();
+    }
   });
 
   test("recovers from WiFi going off on a visible page when the browser's own reconnect and the first revive both hang", () => {
@@ -158,6 +254,7 @@ describe("event stream reconnects", () => {
     stream.window.dispatchEvent(new Event("online"));
     assert.equal(stream.sources.length, whileOffline + 1, "coming online reconnects at once");
     mock.timers.tick(CONNECT_TIMEOUT_MS + LIVENESS_CHECK_MS);
+    mock.timers.tick(retryDelayMs(0));
     assert.equal(stream.sources.length, whileOffline + 2, "the hung revive is replaced");
 
     stream.latest().open();

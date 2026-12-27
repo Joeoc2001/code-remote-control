@@ -1,7 +1,8 @@
 import { useParams, Link, useNavigate } from "react-router-dom";
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { AGENT_DISPLAY_NAMES, type ManagedContainer, type ContainerCodeStatus } from "../types";
-import { fetchIframeDomain, fetchContainerCodeStatus, fetchContainerInstanceStatus, deleteContainer } from "../api";
+import { fetchIframeDomain, fetchContainerCodeStatus, fetchContainerInstanceStatus, deleteContainer, recordTelemetry } from "../api";
+import { parseTerminalTelemetry } from "../terminalTelemetry";
 import usePolledContainerData from "../hooks/usePolledContainerData";
 import InstanceStatusBadge from "../components/InstanceStatusBadge";
 
@@ -21,6 +22,9 @@ export default function ContainerView() {
   const [killing, setKilling] = useState(false);
   const currentTaskTitle = codeStatus?.currentTaskDescription?.trim() || "No current task";
   const activeReviewRequest = codeStatus?.reviewRequest?.url ? codeStatus.reviewRequest : null;
+
+  const terminalFrame = useRef<HTMLIFrameElement>(null);
+  const terminalUrl = container ? `https://${container.subdomain}.${rootDomain}/` : null;
 
   const polledContainers = useMemo(() => (container ? [container] : []), [container]);
   const [instanceStatusByContainerId, refreshInstanceStatus] = usePolledContainerData(
@@ -108,6 +112,19 @@ export default function ContainerView() {
       cancelled = true;
     };
   }, [id]);
+
+  useEffect(() => {
+    if (terminalUrl === null) return;
+    const terminalOrigin = new URL(terminalUrl).origin;
+    const onMessage = (event: MessageEvent) => {
+      const frameWindow = terminalFrame.current?.contentWindow;
+      if (!frameWindow) return;
+      const entry = parseTerminalTelemetry(event, terminalOrigin, frameWindow);
+      if (entry !== null) recordTelemetry(entry.type, entry.detail);
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [terminalUrl]);
 
   useEffect(() => {
     void refreshInstanceStatus(polledContainers);
@@ -221,7 +238,8 @@ export default function ContainerView() {
             )}
           </section>
           <iframe
-            src={`https://${container.subdomain}.${rootDomain}/`}
+            ref={terminalFrame}
+            src={terminalUrl ?? undefined}
             className="flex-1 w-full border-none"
             title="Container Web View"
           />

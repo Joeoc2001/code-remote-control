@@ -24,8 +24,11 @@ import type {
   UpdateQuickPromptRequest,
   UpdateTaskRequest,
 } from "./types";
-import { openEventStream } from "./eventStream";
-import { createTelemetry, type Telemetry } from "./telemetry";
+import { createConnectionIndicator } from "./connectionIndicator";
+import { openEventStream, type ProbeResult } from "./eventStream";
+import { claimReload } from "./reloadGuard";
+import { createSharedEventStream } from "./sharedEventStream";
+import { createTelemetry, flushWhenLeaving, type Telemetry, type TelemetryDetail } from "./telemetry";
 
 const BASE = "/api";
 
@@ -347,13 +350,14 @@ export interface EventHandlers {
 }
 
 const TELEMETRY_REQUEST_TIMEOUT_MS = 10000;
+const PROBE_TIMEOUT_MS = 5000;
 
 const TELEMETRY_SESSION_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
 let telemetry: Telemetry | null = null;
 
-function getTelemetry(): Telemetry {
-  telemetry ??= createTelemetry({
+function startTelemetry(): Telemetry {
+  const started = createTelemetry({
     sessionId: TELEMETRY_SESSION_ID,
     userAgent: navigator.userAgent,
     now: () => Date.now(),
@@ -369,32 +373,85 @@ function getTelemetry(): Telemetry {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
     },
   });
-  return telemetry;
+  flushWhenLeaving(started, window, document);
+  return started;
 }
 
-export function subscribeToEvents(handlers: EventHandlers): () => void {
-  return openEventStream(
+export function recordTelemetry(type: string, detail: TelemetryDetail): void {
+  telemetry ??= startTelemetry();
+  telemetry.record(type, detail);
+}
+
+export function recordPageLoad(): void {
+  const [navigation] = performance.getEntriesByType("navigation") as PerformanceNavigationTiming[];
+  recordTelemetry("page-load", {
+    navigationType: navigation?.type ?? null,
+    hasReferrer: document.referrer !== "",
+    standalone: navigator.standalone ?? null,
+  });
+}
+
+async function probeServer(): Promise<ProbeResult> {
+  const startedAt = Date.now();
+  try {
+    const res = await fetch(`${BASE}/ping`, { cache: "no-store", signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
+    return { ok: res.status === 204, status: res.status, durationMs: Date.now() - startedAt, error: null };
+  } catch (err) {
+    return {
+      ok: false,
+      status: null,
+      durationMs: Date.now() - startedAt,
+      error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+    };
+  }
+}
+
+function reloadPage(): boolean {
+  if (!claimReload(sessionStorage, Date.now())) return false;
+  location.reload();
+  return true;
+}
+
+const EVENT_DISPATCHERS: Record<string, (handlers: EventHandlers, data: string) => void> = {
+  "container-updated": (handlers, data) => handlers.onContainerUpdated?.(JSON.parse(data) as ManagedContainer),
+  "container-removed": (handlers, data) => handlers.onContainerRemoved?.((JSON.parse(data) as { id: string }).id),
+  "task-updated": (handlers, data) => handlers.onTaskUpdated?.(JSON.parse(data) as Task),
+  "task-removed": (handlers, data) => handlers.onTaskRemoved?.((JSON.parse(data) as { id: string }).id),
+  "quick-prompt-updated": (handlers, data) => handlers.onQuickPromptUpdated?.(JSON.parse(data) as QuickPrompt),
+  "quick-prompt-removed": (handlers, data) => handlers.onQuickPromptRemoved?.((JSON.parse(data) as { id: string }).id),
+};
+
+const subscribeToSharedStream = createSharedEventStream((sink) => {
+  const indicator = createConnectionIndicator(document, sink.onConnectionChange);
+  const close = openEventStream(
     {
       createSource: (sourceId) => new EventSource(`${BASE}/events?${new URLSearchParams({ session: TELEMETRY_SESSION_ID, source: String(sourceId) })}`),
       window,
       document,
       now: () => Date.now(),
-      log: (type, detail) => getTelemetry().record(type, detail),
+      log: recordTelemetry,
+      probe: probeServer,
+      reload: reloadPage,
     },
-    {
-      "container-updated": (data) => handlers.onContainerUpdated?.(JSON.parse(data) as ManagedContainer),
-      "container-removed": (data) => handlers.onContainerRemoved?.((JSON.parse(data) as { id: string }).id),
-      "task-updated": (data) => handlers.onTaskUpdated?.(JSON.parse(data) as Task),
-      "task-removed": (data) => handlers.onTaskRemoved?.((JSON.parse(data) as { id: string }).id),
-      "quick-prompt-updated": (data) => handlers.onQuickPromptUpdated?.(JSON.parse(data) as QuickPrompt),
-      "quick-prompt-removed": (data) => handlers.onQuickPromptRemoved?.((JSON.parse(data) as { id: string }).id),
-    },
+    Object.fromEntries(Object.keys(EVENT_DISPATCHERS).map((type) => [type, (data: string) => sink.onEvent(type, data)])),
     {
       onOpen: (reopened) => {
-        handlers.onConnectionError?.(true);
-        if (reopened) handlers.onReconnect?.();
+        indicator.up();
+        if (reopened) sink.onReopen();
       },
-      onError: () => handlers.onConnectionError?.(false),
+      onError: indicator.down,
     },
   );
+  return () => {
+    close();
+    indicator.stop();
+  };
+});
+
+export function subscribeToEvents(handlers: EventHandlers): () => void {
+  return subscribeToSharedStream({
+    onEvent: (type, data) => EVENT_DISPATCHERS[type](handlers, data),
+    onReopen: () => handlers.onReconnect?.(),
+    onConnectionChange: (connected) => handlers.onConnectionError?.(connected),
+  });
 }

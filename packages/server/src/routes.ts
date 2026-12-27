@@ -2,7 +2,7 @@ import { Router } from "express";
 import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfigurations } from "./config.js";
+import { CRC_STATE_DIR, loadConfigurations } from "./config.js";
 import {
   listContainers,
   getContainer,
@@ -19,6 +19,7 @@ import { getForge } from "./forge/index.js";
 import { fetchRepos as fetchGitHubRepos } from "./forge/github.js";
 import { fetchRepos as fetchGitLabRepos, isGitLabConfigured } from "./forge/gitlab.js";
 import { createClientTelemetryRouter } from "./client-telemetry.js";
+import { ClientTelemetryStore } from "./client-telemetry-store.js";
 import { EVENT_STREAM_HEARTBEAT_MS, createEventStreamRouter } from "./event-stream.js";
 import { createConfigTemplatesRouter } from "./tasks/config-template-routes.js";
 import { createQuickPromptsRouter } from "./tasks/quick-prompt-routes.js";
@@ -38,7 +39,13 @@ import type { ContainerCodeStatus, InstanceStatus } from "@crc/container-metadat
 export const router = Router();
 
 router.use(tasksRouter);
-router.use(createClientTelemetryRouter({ now: () => Date.now(), log: (line) => console.log(line) }));
+router.use(
+  createClientTelemetryRouter({
+    store: new ClientTelemetryStore(CRC_STATE_DIR),
+    now: () => Date.now(),
+    log: (line) => console.log(line),
+  }),
+);
 router.use(
   createEventStreamRouter({
     addClient: addSSEClient,
