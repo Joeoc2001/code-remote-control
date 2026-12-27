@@ -10,7 +10,7 @@ const repoRoot = path.join(__dirname, "..");
 const { assess, retryDelayMs, tokenUrl, CLOSED_GRACE_MS, CONNECTING_LIMIT_MS, HIDDEN_LIMIT_MS } = watchdog;
 
 function state(overrides) {
-  return { hidden: false, readyState: 1, closeCode: null, stateAgeMs: 0, resumedAfterHiddenMs: 0, ...overrides };
+  return { hidden: false, readyState: 1, closeCode: null, stateAgeMs: 0, resumedAfterHiddenMs: 0, sinceLastCheckMs: 1000, networkReturned: false, ...overrides };
 }
 
 describe("ttyd watchdog decisions", () => {
@@ -47,7 +47,7 @@ describe("ttyd watchdog decisions", () => {
   test("nothing recovers while the page is hidden", () => {
     for (const readyState of [null, 0, 1, 2, 3]) {
       assert.equal(
-        assess(state({ hidden: true, readyState, stateAgeMs: 60 * 60 * 1000, resumedAfterHiddenMs: HIDDEN_LIMIT_MS * 10 })),
+        assess(state({ hidden: true, readyState, stateAgeMs: 60 * 60 * 1000, resumedAfterHiddenMs: HIDDEN_LIMIT_MS * 10, sinceLastCheckMs: HIDDEN_LIMIT_MS * 10, networkReturned: true })),
         "wait",
       );
     }
@@ -57,6 +57,15 @@ describe("ttyd watchdog decisions", () => {
     assert.equal(assess(state({ resumedAfterHiddenMs: HIDDEN_LIMIT_MS })), "healthy");
     assert.equal(assess(state({ resumedAfterHiddenMs: HIDDEN_LIMIT_MS + 1 })), "recover");
     assert.equal(assess(state({ readyState: 3, closeCode: 1000, resumedAfterHiddenMs: HIDDEN_LIMIT_MS + 1 })), "recover");
+  });
+
+  test("an apparently open socket recovers once the network returns", () => {
+    assert.equal(assess(state({ networkReturned: true })), "recover");
+  });
+
+  test("an apparently open socket recovers when the page's timers were suspended", () => {
+    assert.equal(assess(state({ sinceLastCheckMs: HIDDEN_LIMIT_MS })), "healthy");
+    assert.equal(assess(state({ sinceLastCheckMs: HIDDEN_LIMIT_MS + 1 })), "recover");
   });
 
   test("the first probe is immediate, then the delay doubles from one second to a ten second cap", () => {

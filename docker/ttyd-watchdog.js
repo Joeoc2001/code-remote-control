@@ -12,6 +12,7 @@
   var CONNECTING_LIMIT_MS = 10000;
   var HIDDEN_LIMIT_MS = 30000;
   var PROBE_TIMEOUT_MS = 5000;
+  var RELOAD_TIMEOUT_MS = 10000;
   var RETRY_BASE_MS = 1000;
   var RETRY_CAP_MS = 10000;
   var CHECK_INTERVAL_MS = 1000;
@@ -20,6 +21,8 @@
   function assess(state) {
     if (state.hidden) return "wait";
     if (state.resumedAfterHiddenMs > HIDDEN_LIMIT_MS) return "recover";
+    if (state.sinceLastCheckMs > HIDDEN_LIMIT_MS) return "recover";
+    if (state.networkReturned) return "recover";
     if (state.readyState === OPEN) return "healthy";
     if (state.readyState === null || state.readyState === 0) {
       return state.stateAgeMs > CONNECTING_LIMIT_MS ? "recover" : "wait";
@@ -71,6 +74,8 @@
     var stateSince = Date.now();
     var hiddenSince = doc.hidden ? Date.now() : null;
     var resumedAfterHiddenMs = 0;
+    var lastCheckAt = Date.now();
+    var offlineSeen = false;
     var recovering = false;
     var overlay = null;
     var attempts = attemptStore(win);
@@ -89,6 +94,7 @@
         if (latest !== socket) return;
         report("socket-open", { connectingMs: Date.now() - stateSince });
         stateSince = Date.now();
+        offlineSeen = false;
         attempts.write(0);
       });
       socket.addEventListener("error", function () {
@@ -183,7 +189,10 @@
             if (reachable) {
               report("reload", { attempt: attempt });
               win.location.reload();
-              return;
+              return sleep(RELOAD_TIMEOUT_MS).then(function () {
+                report("reload-timeout", { attempt: attempt });
+                loop();
+              });
             }
             loop();
           });
@@ -198,8 +207,11 @@
         closeCode: closeCode,
         stateAgeMs: Date.now() - stateSince,
         resumedAfterHiddenMs: resumedAfterHiddenMs,
+        sinceLastCheckMs: Date.now() - lastCheckAt,
+        networkReturned: offlineSeen && win.navigator.onLine,
       };
       resumedAfterHiddenMs = 0;
+      lastCheckAt = Date.now();
       if (assess(state) !== "recover") return;
       report("recover", state);
       recover();
@@ -222,6 +234,10 @@
       if (!event.persisted) return;
       resumedAfterHiddenMs = HIDDEN_LIMIT_MS + 1;
       check();
+    });
+    win.addEventListener("offline", function () {
+      offlineSeen = true;
+      report("offline", { readyState: latest ? latest.readyState : null });
     });
     win.addEventListener("online", check);
     win.setInterval(check, CHECK_INTERVAL_MS);

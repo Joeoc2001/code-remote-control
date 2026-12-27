@@ -63,6 +63,7 @@ interface FakeTtyd {
   handshakes: number;
   upgradeMode: UpgradeMode;
   hangNextUpgrades: number;
+  hangNextLoads: number;
   tokenMode: TokenMode;
   disableLeaveAlert: boolean;
   openSockets: Set<Socket>;
@@ -98,6 +99,7 @@ function startFakeTtyd(html: string): Promise<{ server: Server; state: FakeTtyd 
     handshakes: 0,
     upgradeMode: "accept",
     hangNextUpgrades: 0,
+    hangNextLoads: 0,
     tokenMode: "ok",
     disableLeaveAlert: true,
     openSockets: new Set(),
@@ -115,6 +117,10 @@ function startFakeTtyd(html: string): Promise<{ server: Server; state: FakeTtyd 
     }
     if (path === "/") {
       state.loads += 1;
+      if (state.hangNextLoads > 0) {
+        state.hangNextLoads -= 1;
+        return;
+      }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(html);
       return;
     }
@@ -204,7 +210,7 @@ describe("ttyd reconnect watchdog in a browser", () => {
   beforeEach(async () => {
     await page?.close();
     for (const socket of [...ttyd.openSockets, ...ttyd.heldSockets]) socket.destroy();
-    Object.assign(ttyd, { loads: 0, tokenRequests: 0, handshakes: 0, upgradeMode: "accept", hangNextUpgrades: 0, tokenMode: "ok", disableLeaveAlert: true });
+    Object.assign(ttyd, { loads: 0, tokenRequests: 0, handshakes: 0, upgradeMode: "accept", hangNextUpgrades: 0, hangNextLoads: 0, tokenMode: "ok", disableLeaveAlert: true });
     page = await browser.newPage();
   });
 
@@ -241,6 +247,60 @@ describe("ttyd reconnect watchdog in a browser", () => {
 
     await waitFor(() => ttyd.loads === 2 && ttyd.openSockets.size === 1, 10000, "a reload after the stalled handshake");
     await page.getByText("connected").waitFor();
+  });
+
+  test("tries again when the reload itself hangs", async () => {
+    await openTerminal();
+    ttyd.hangNextLoads = 1;
+    ttyd.upgradeMode = "refuse";
+    killOpenSockets(ttyd);
+
+    await waitFor(() => ttyd.loads === 2, 10000, "the reload that hangs");
+    ttyd.upgradeMode = "accept";
+    await waitFor(() => ttyd.loads === 3 && ttyd.openSockets.size === 1, 20000, "a second reload into an open socket");
+    await page.getByText("connected").waitFor();
+    assert.equal(await page.locator("#crc-reconnect-status").count(), 0);
+  });
+
+  test("reloads an apparently open terminal after the network went away and came back", async () => {
+    await openTerminal();
+
+    await page.context().setOffline(true);
+    await page.waitForTimeout(3000);
+    assert.equal(ttyd.tokenRequests, 1, "probed while offline");
+    assert.equal(ttyd.openSockets.size, 1, "the socket did not outlive the offline period");
+    assert.equal(await page.locator("#crc-reconnect-status").count(), 0);
+    await page.context().setOffline(false);
+
+    await waitFor(() => ttyd.loads === 2 && ttyd.openSockets.size === 1, 5000, "a reload after the network returned");
+  });
+
+  test("reloads after a short hide during which the network went away and came back", async () => {
+    await openTerminal();
+    await setHidden(page, true);
+    await page.context().setOffline(true);
+    await page.context().setOffline(false);
+    await page.waitForTimeout(3000);
+    assert.equal(ttyd.loads, 1, "reloaded while hidden");
+
+    await setHidden(page, false);
+    await waitFor(() => ttyd.loads === 2 && ttyd.openSockets.size === 1, 5000, "a reload on return");
+  });
+
+  test("keeps an open terminal after a short hide with no network change", async () => {
+    await openTerminal();
+    await setHidden(page, true);
+    await page.waitForTimeout(3000);
+    await setHidden(page, false);
+    await page.waitForTimeout(3000);
+    assert.equal(ttyd.loads, 1);
+    assert.equal(ttyd.handshakes, 1);
+  });
+
+  test("reloads a visible terminal whose timers were suspended", async () => {
+    await openTerminal();
+    await page.evaluate("{ const now = Date.now; Date.now = () => now() + 31000; }");
+    await waitFor(() => ttyd.loads === 2 && ttyd.openSockets.size === 1, 5000, "a reload after the suspension");
   });
 
   test("leaves a terminal alone after a normal closure", async () => {
