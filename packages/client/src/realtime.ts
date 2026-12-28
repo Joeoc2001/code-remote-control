@@ -164,8 +164,12 @@ export function connectTerminal(containerId: string, handlers: TerminalHandlers)
     streamId = id;
     socket.emit("terminal-open", id, containerId, handlers.size(), (error) => {
       if (id !== streamId) return;
-      if (error === null) handlers.onOpen();
-      else unavailable(error);
+      if (error !== null) {
+        unavailable(error);
+        return;
+      }
+      handlers.onOpen();
+      socket.emit("terminal-resize", id, handlers.size());
     });
   };
 

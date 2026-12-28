@@ -4,6 +4,9 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { setImmediate as tick } from "node:timers/promises";
+import type Dockerode from "dockerode";
 import { attachTmux, execInContainer, type TerminalAttachment } from "./container-exec.js";
 import { startFakeDockerDaemon, type FakeDockerDaemon } from "./testing/fake-docker-daemon.js";
 
@@ -64,6 +67,26 @@ describe("attachTmux", () => {
     await terminal.resize({ cols: 120, rows: 40 });
     await until(() => clientSizes() === "120x40", "the new size");
     await terminal.dispose();
+  });
+
+  it("applies a resize only after the previous one has finished, even if that one failed", async () => {
+    const sent: number[] = [];
+    let failFirst = (_err: Error): void => {};
+    const exec = {
+      start: async () => new PassThrough(),
+      resize: ({ w }: { w: number }) => {
+        sent.push(w);
+        return sent.length === 1 ? new Promise((_resolve, reject) => (failFirst = reject)) : Promise.resolve();
+      },
+    };
+    const terminal = await attachTmux({ exec: async () => exec } as unknown as Dockerode.Container, SESSION, { cols: 90, rows: 30 });
+    const resized = terminal.resize({ cols: 120, rows: 40 });
+    await tick();
+    assert.deepEqual(sent, [90]);
+
+    failFirst(new Error("the first resize fails"));
+    await resized;
+    assert.deepEqual(sent, [90, 120]);
   });
 
   it("ends only its own tmux client when disposed", async () => {

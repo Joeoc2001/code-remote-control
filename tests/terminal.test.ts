@@ -18,6 +18,8 @@ describe("the terminal page, attached to a real tmux session", () => {
   let daemon: FakeDockerDaemon;
   let directory: string;
   let env: NodeJS.ProcessEnv;
+  let attachable: Promise<void> = Promise.resolve();
+  let attachRequests = 0;
 
   function tmux(...args: string[]): string {
     return execFileSync("tmux", args, { env: { ...env, LC_ALL: "C.UTF-8" }, encoding: "utf-8" }).trim();
@@ -57,7 +59,13 @@ describe("the terminal page, attached to a real tmux session", () => {
         [`/api/containers/${CONTAINER_ID}/code-status`]: { currentTaskDescription: "A task", warnings: [] },
         [`/api/containers/${CONTAINER_ID}/instance-status`]: { state: "working", updatedAt: null, lastActivityAt: null },
       },
-      { attachTerminal: (_id, size) => attachTmux(daemon.docker.getContainer("container"), SESSION, size) },
+      {
+        attachTerminal: async (_id, size) => {
+          attachRequests += 1;
+          await attachable;
+          return attachTmux(daemon.docker.getContainer("container"), SESSION, size);
+        },
+      },
     );
   });
 
@@ -87,6 +95,26 @@ describe("the terminal page, attached to a real tmux session", () => {
     await page.getByText("← Back").click();
     await until(() => clients().length === 0, "tmux to be detached");
     await page.close();
+  });
+
+  test("uses the page's latest size when it changes while the terminal is opening", async () => {
+    let allowAttach = (): void => {};
+    attachable = new Promise((resolve) => (allowAttach = resolve));
+    const requestsBefore = attachRequests;
+    const page = await openTerminal();
+    await until(() => attachRequests > requestsBefore, "the terminal to start opening");
+    const rowElements = page.locator(".xterm-rows > div");
+    const initialRows = await rowElements.count();
+
+    await page.setViewportSize({ width: 600, height: 500 });
+    await page.waitForFunction((rows) => document.querySelectorAll(".xterm-rows > div").length < rows, initialRows);
+    const resizedRows = await rowElements.count();
+    allowAttach();
+
+    await screen(page).getByText("agent ready ✻").waitFor();
+    await until(() => clients()[0]?.endsWith(`x${resizedRows}`), "tmux to take the latest size");
+    await page.close();
+    await until(() => clients().length === 0, "tmux to be detached");
   });
 
   test("keeps the terminal inside a phone's screen without zooming on focus", async () => {

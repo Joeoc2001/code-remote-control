@@ -73,8 +73,11 @@ export async function attachTmux(
   });
   const stream = await exec.start({ hijack: true, stdin: true, Tty: true });
 
+  let lastResize: Promise<unknown> = Promise.resolve();
   const resize = async ({ cols, rows }: TerminalSize): Promise<void> => {
-    await exec.resize({ w: cols, h: rows });
+    const resized = lastResize.then(() => exec.resize({ w: cols, h: rows }));
+    lastResize = resized.catch(() => {});
+    await resized;
   };
   const dispose = async (): Promise<void> => {
     stream.destroy();

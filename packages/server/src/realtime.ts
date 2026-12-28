@@ -51,8 +51,9 @@ function assertContainerId(id: string): void {
 function isSameOrigin(req: IncomingMessage): boolean {
   const { origin, host } = req.headers;
   if (origin === undefined) return true;
-  if (host === undefined || !URL.canParse(origin)) return false;
-  return new URL(origin).hostname === new URL(`http://${host}`).hostname;
+  const target = `http://${host}`;
+  if (host === undefined || !URL.canParse(origin) || !URL.canParse(target)) return false;
+  return new URL(origin).hostname === new URL(target).hostname;
 }
 
 function validateClientEvents(socket: RealtimeSocket): void {

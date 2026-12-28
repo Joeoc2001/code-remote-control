@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { createServer, type IncomingMessage, type Server } from "node:http";
+import { createServer, request, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Duplex, PassThrough } from "node:stream";
 import { io, type ManagerOptions, type Socket, type SocketOptions } from "socket.io-client";
@@ -137,6 +137,15 @@ describe("handshake", () => {
   it("is refused from another site's page", async () => {
     await start();
     await once(client({ extraHeaders: { origin: "https://evil.example" } }) as never, "connect_error");
+    await connected({ extraHeaders: { origin: url } });
+  });
+
+  it("is refused when the Host header is malformed, leaving the server running", async () => {
+    await start();
+    const handshake = request(`${url}/socket.io/?EIO=4&transport=polling`, { headers: { host: "a b", origin: url } }).end();
+    const [response] = (await once(handshake, "response")) as [IncomingMessage];
+    response.resume();
+    assert.equal(response.statusCode, 403);
     await connected({ extraHeaders: { origin: url } });
   });
 });
