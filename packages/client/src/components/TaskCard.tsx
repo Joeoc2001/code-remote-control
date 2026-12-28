@@ -5,6 +5,7 @@ import { deleteTask, updateTask } from "../api";
 import ApprovedCheck from "./ApprovedCheck";
 import TaskPhaseBadge from "./TaskPhaseBadge";
 import QuickPromptBadge from "./QuickPromptBadge";
+import WatchedRepoBadge from "./WatchedRepoBadge";
 import ReleaseCandidateBadge from "./ReleaseCandidateBadge";
 import ReleaseStateBadge from "./ReleaseStateBadge";
 import ReviewRequestBadge from "./ReviewRequestBadge";
@@ -104,6 +105,7 @@ export default function TaskCard({ task, releasePosition, onChanged, onRemoved }
         {task.releaseCandidate && <ReleaseCandidateBadge position={releasePosition} />}
         <ReleaseStateBadge task={task} />
         {task.quickPromptId && <QuickPromptBadge quickPromptId={task.quickPromptId} />}
+        {task.watchedRepoId && <WatchedRepoBadge watchedRepoId={task.watchedRepoId} />}
         {task.completedStages.length > 0 && (
           <span className="inline-flex items-center rounded-full border border-slate-700/80 bg-slate-800/60 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-slate-300">
             Stage {task.completedStages.length + 1}

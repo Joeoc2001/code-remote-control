@@ -178,12 +178,15 @@ function ciAndRebaseDecision(task: Task, reviewRequest: RepoReviewRequest, stack
   return rebaseDecision(task, reviewRequest, stack);
 }
 
-export function unusableBodyReason(reviewRequest: RepoReviewRequest): string | null {
+export function unusableBodyReason(
+  reviewRequest: RepoReviewRequest,
+  { mayBeEmpty }: { mayBeEmpty: boolean } = { mayBeEmpty: false },
+): string | null {
   const description = reviewRequest.body?.trim() ?? "";
   if (isStdinPlaceholderBody(description)) {
     return `${reviewRequest.reference}'s description is the stdin placeholder '${description}': an agent passed it to a command that does not read the body from stdin, so the real description was never posted`;
   }
-  if (description === "") {
+  if (description === "" && !mayBeEmpty) {
     return `${reviewRequest.reference} has an empty description: the agent that opened it never posted the body it wrote`;
   }
   if (reviewRequest.hasPlaceholderComment) {
@@ -242,7 +245,7 @@ export async function decide(
     throw new Error(`decide() called for task ${task.id} while it is checking whether its work item closed`);
   }
 
-  if (!task.workItem) {
+  if (!task.workItem && !task.reviewRequest) {
     if (reviewRequest) {
       throw new Error(`decide() received forge state for task ${task.id}, which has no work item yet`);
     }
@@ -286,7 +289,7 @@ export async function decide(
     return { kind: "fail", reason: `${reviewRequest.reference} was closed without being merged` };
   }
 
-  const unusableBody = unusableBodyReason(reviewRequest);
+  const unusableBody = unusableBodyReason(reviewRequest, { mayBeEmpty: task.watchedRepoId !== null });
   if (unusableBody) {
     return { kind: "fail", reason: `${unusableBody}. Fix it by hand, then resume the task.` };
   }

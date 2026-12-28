@@ -1,4 +1,4 @@
-import type { Task, TaskStep } from "../types.js";
+import type { Task, TaskPhase, TaskStep } from "../types.js";
 
 export interface ResumeDeps {
   removeContainer(id: string): Promise<void>;
@@ -6,6 +6,10 @@ export interface ResumeDeps {
 }
 
 export const DISCARDED_CONTAINER_ERROR = "Agent container discarded on resume";
+
+export function phaseAfterMerge(task: Pick<Task, "workItem">): TaskPhase {
+  return task.workItem === null ? "merged" : "checking_closure";
+}
 
 export async function resumeTask(deps: ResumeDeps, task: Task, discardContainer: boolean): Promise<void> {
   if (task.phase !== "failed" && task.phase !== "paused") {
@@ -41,6 +45,6 @@ export async function resumeTask(deps: ResumeDeps, task: Task, discardContainer:
   if (task.activeContainerId) {
     task.phase = "agent_running";
   } else {
-    task.phase = task.mergedAt !== null ? "checking_closure" : "spawning";
+    task.phase = task.mergedAt !== null ? phaseAfterMerge(task) : "spawning";
   }
 }

@@ -17,8 +17,8 @@ type StoredReleaseCandidate = Omit<ReleaseCandidate, "releasing" | "state" | "la
 
 type StoredRestack = Omit<TaskRestack, "agentRequired"> & Partial<Pick<TaskRestack, "agentRequired">>;
 
-type StoredTask = Omit<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "releaseCandidate" | "restack" | "forgeRebase" | "attempts"> &
-  Partial<Pick<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "approval" | "approvalCancelledAt" | "forgeRebase">> & {
+type StoredTask = Omit<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "watchedRepoId" | "approval" | "approvalCancelledAt" | "releaseCandidate" | "restack" | "forgeRebase" | "attempts"> &
+  Partial<Pick<Task, "completedStages" | "stageStartedAt" | "mergedAt" | "quickPromptId" | "watchedRepoId" | "approval" | "approvalCancelledAt" | "forgeRebase">> & {
     attempts: StoredAttempt[];
     restack?: StoredRestack | null;
     releaseCandidate?: StoredReleaseCandidate | null;
@@ -131,6 +131,7 @@ function migrateTask(stored: StoredTask, tasksPath: string): Task {
     stageStartedAt: stored.stageStartedAt ?? stored.createdAt,
     mergedAt: stored.mergedAt ?? null,
     quickPromptId: stored.quickPromptId ?? null,
+    watchedRepoId: stored.watchedRepoId ?? null,
     approval: stored.approval ?? null,
     approvalCancelledAt: stored.approvalCancelledAt ?? null,
     releaseCandidate: migrateReleaseCandidate(stored.releaseCandidate),
@@ -170,6 +171,9 @@ function migrateTask(stored: StoredTask, tasksPath: string): Task {
   }
   if (task.quickPromptId !== null && typeof task.quickPromptId !== "string") {
     throw new Error(`Task store file ${tasksPath} is malformed: task ${task.id} has an invalid quickPromptId`);
+  }
+  if (!isNullableString(task.watchedRepoId)) {
+    throw new Error(`Task store file ${tasksPath} is malformed: task ${task.id} has an invalid watchedRepoId`);
   }
   return task;
 }

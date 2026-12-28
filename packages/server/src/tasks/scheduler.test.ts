@@ -14,6 +14,7 @@ import type {
   TaskAttempt,
   TaskContainer,
   TaskSpawn,
+  WatchedRepo,
 } from "../types.js";
 import { startRelease } from "./release-candidates.js";
 import { isPoolTerminal, RELEASE_COOLDOWN_MS, releaseCandidateStack, releaseSlice, releaseStateOf } from "../types.js";
@@ -21,6 +22,7 @@ import type { MemberReleaseState } from "../types.js";
 import type { Forge } from "../forge/index.js";
 import { TaskStore } from "./store.js";
 import { QuickPromptStore } from "./quick-prompt-store.js";
+import { WatchedRepoStore } from "./watched-repo-store.js";
 import { FORGE_REBASE_TIMEOUT_MS, NIT_THREAD_REVIEW_LIMIT, PER_STEP_SPAWN_CAP, REVIEW_CYCLE_CAP } from "./decide.js";
 import {
   ATTEMPT_MAX_LIFETIME_MS,
@@ -35,7 +37,8 @@ import { DISCARDED_CONTAINER_ERROR, resumeTask } from "./resume.js";
 import { withdrawApproval } from "./approval.js";
 import { runApprovalPoll } from "./approval-poll.js";
 import { makeNewTask } from "./new-task.js";
-import { makeAttempt, makeLinkedTask, makeReviewRequest, makeTask, makeTextTask } from "../testing/fixtures.js";
+import { WATCH_SETTLE_MS } from "./watched-repos.js";
+import { makeAttempt, makeLinkedTask, makeReviewRequest, makeTask, makeTextTask, makeWatchedTask } from "../testing/fixtures.js";
 
 const NOW = new Date("2026-08-20T12:00:00.000Z");
 const RECENT_START = "2026-08-20T11:30:00.000Z";
@@ -138,7 +141,9 @@ function makeHarness(options: HarnessOptions) {
   const store = new TaskStore(stateDir);
   for (const task of options.tasks) store.save(task);
   const quickPrompts = new QuickPromptStore(mkdtempSync(join(tmpdir(), "crc-scheduler-prompts-")));
+  const watchedRepos = new WatchedRepoStore(mkdtempSync(join(tmpdir(), "crc-scheduler-watches-")));
   const promptBroadcasts: QuickPrompt[] = [];
+  const watchBroadcasts: WatchedRepo[] = [];
   const reviewRequestListings: string[] = [];
 
   const created: Array<{ configName: string; repoFullName: string; prompt: string; spawn: TaskSpawn }> = [];
@@ -235,6 +240,7 @@ function makeHarness(options: HarnessOptions) {
   const deps: SchedulerDeps = {
     store,
     quickPrompts,
+    watchedRepos,
     getForge: () => forge,
     loadConfigurations: async () => options.configFile ?? CONFIG_FILE,
     getContainer: async (id) => {
@@ -272,6 +278,7 @@ function makeHarness(options: HarnessOptions) {
     },
     broadcastTaskUpdated: (task) => broadcasts.push(structuredClone(task)),
     broadcastQuickPromptUpdated: (prompt) => promptBroadcasts.push(structuredClone(prompt)),
+    broadcastWatchedRepoUpdated: (watch) => watchBroadcasts.push(structuredClone(watch)),
     now: () => options.now ?? NOW,
   };
 
@@ -281,6 +288,7 @@ function makeHarness(options: HarnessOptions) {
     stateDir,
     store,
     quickPrompts,
+    watchedRepos,
     created,
     removed,
     rebased,
@@ -294,6 +302,7 @@ function makeHarness(options: HarnessOptions) {
     pokes,
     broadcasts,
     promptBroadcasts,
+    watchBroadcasts,
     reviewRequestListings,
     diffHashFetches,
     closingReferenceFetches,
@@ -5918,5 +5927,475 @@ describe("scheduler: release-candidate stack", () => {
     await runTaskSchedulerTick(harness.deps);
 
     assert.deepEqual(harness.merged, ["13"]);
+  });
+});
+
+const PR_12 = { id: "12", url: "https://github.com/acme/widgets/pull/12", sourceBranch: "feature" };
+const NO_ATTEMPTS = makeTask().attemptsByStep;
+
+function makeImplementingTask(overrides: Partial<Task> = {}): Task {
+  return makeTask({
+    phase: "agent_running",
+    activeContainerId: CONTAINER_ID,
+    activeStep: "implement",
+    attemptsByStep: { ...NO_ATTEMPTS, implement: 1 },
+    attempts: [makeAttempt({ containerId: CONTAINER_ID, startedAt: RECENT_START })],
+    ...overrides,
+  });
+}
+
+describe("scheduler: linking the PR/MR while the implement agent is still running", () => {
+  const working = { [CONTAINER_NAME]: instanceStatus("working", NOW.toISOString()) };
+
+  function implementing(overrides: Partial<HarnessOptions> = {}, task = makeImplementingTask()) {
+    return makeHarness({
+      tasks: [task],
+      containers: [makeContainer(CONTAINER_ID, CONTAINER_NAME)],
+      instanceStatus: working,
+      codeStatus: { [CONTAINER_NAME]: makeCodeStatus(PR_12) },
+      ...overrides,
+    });
+  }
+
+  it("captures the link and leaves the agent running", async () => {
+    const harness = implementing();
+    await runTaskSchedulerTick(harness.deps);
+
+    const task = harness.store.get("task-1")!;
+    assert.deepEqual(task.reviewRequest, PR_12);
+    assert.equal(task.phase, "agent_running");
+    assert.equal(task.activeContainerId, CONTAINER_ID);
+    assert.equal(task.attempts[0].isMaterial, null);
+    assert.deepEqual(harness.broadcasts.at(-1)?.reviewRequest, PR_12);
+    assert.deepEqual(harness.removed, []);
+  });
+
+  it("does not treat an unreachable metadata server as a task error", async () => {
+    const harness = implementing({ codeStatus: {} });
+    await runTaskSchedulerTick(harness.deps);
+    const task = harness.store.get("task-1")!;
+    assert.equal(task.reviewRequest, null);
+    assert.equal(task.consecutiveErrors, 0);
+  });
+
+  it("ignores a PR/MR that is no longer open", async () => {
+    const codeStatus = makeCodeStatus(PR_12);
+    codeStatus.reviewRequest!.state = "MERGED";
+    const harness = implementing({ codeStatus: { [CONTAINER_NAME]: codeStatus } });
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(harness.store.get("task-1")?.reviewRequest, null);
+  });
+
+  it("ignores a PR/MR another task already holds", async () => {
+    const harness = implementing();
+    harness.store.save(makeLinkedTask({ id: "holder", phase: "paused" }));
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(harness.store.get("task-1")?.reviewRequest, null);
+  });
+
+  it("does not resurrect a task deleted while its container was being asked", async () => {
+    const harness = implementing();
+    const { fetchCodeStatus } = harness.deps;
+    harness.deps.fetchCodeStatus = async (name) => {
+      harness.store.remove("task-1");
+      return fetchCodeStatus(name);
+    };
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.store.list(), []);
+  });
+
+  it("replaces a link captured mid-attempt with the one the agent finished on", async () => {
+    const harness = implementing();
+    const prompt = harness.quickPrompts.add("github", "acme/widgets", "Prompt");
+    harness.store.save({ ...harness.store.get("task-1")!, quickPromptId: prompt.id });
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.quickPrompts.get(prompt.id)?.reviewRequestIds, ["12"]);
+
+    const own = { id: "13", url: "https://github.com/acme/widgets/pull/13", sourceBranch: "own" };
+    harness.options.instanceStatus = { [CONTAINER_NAME]: instanceStatus("finished", NOW.toISOString()) };
+    harness.options.codeStatus = { [CONTAINER_NAME]: makeCodeStatus(own) };
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+
+    assert.deepEqual(harness.store.get("task-1")?.reviewRequest, own);
+    assert.deepEqual(harness.quickPrompts.get(prompt.id)?.reviewRequestIds, ["13"]);
+  });
+
+  it("continues with the PR/MR when the container disappears after the link was captured", async () => {
+    const harness = implementing({ snapshot: [makeReviewRequest({ ciState: "running" })] });
+    await runTaskSchedulerTick(harness.deps);
+    harness.deps.getContainer = async () => null;
+    await runTaskSchedulerTick(harness.deps);
+
+    const task = harness.store.get("task-1")!;
+    assert.equal(task.phase, "waiting_ci");
+    assert.equal(task.attempts[0].error, "Agent container disappeared unexpectedly");
+  });
+
+  it("lets the approval poll cover the PR/MR while the implement agent is still running", async () => {
+    const harness = implementing();
+    await runTaskSchedulerTick(harness.deps);
+    const forge = harness.deps.getForge("github");
+    forge.listApprovals = async () => [
+      { id: "12", reference: "#12", headSha: "abc123", fromFork: false, humanApprovedAt: NOW.toISOString() },
+    ];
+    await runApprovalPoll(harness.deps);
+
+    const task = harness.store.get("task-1")!;
+    assert.equal(task.approval?.headSha, "abc123");
+    assert.notEqual(task.releaseCandidate, null);
+    assert.equal(task.phase, "agent_running");
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.merged, []);
+    assert.equal(harness.store.get("task-1")?.activeContainerId, CONTAINER_ID);
+  });
+});
+
+describe("scheduler: watched repos", () => {
+  const CONFIG_BY_STEP = makeTask().configByStep;
+  type Harness = ReturnType<typeof makeHarness>;
+
+  function watch(harness: Harness, overrides: Partial<WatchedRepo> = {}): WatchedRepo {
+    const added = harness.watchedRepos.add({
+      repoSource: "github",
+      repoFullName: overrides.repoFullName ?? "acme/widgets",
+      configByStep: overrides.configByStep ?? CONFIG_BY_STEP,
+      seenReviewRequestIds: overrides.seenReviewRequestIds ?? [],
+      createdAt: NOW.toISOString(),
+    });
+    return overrides.paused ? harness.watchedRepos.update(added.id, { paused: true })! : added;
+  }
+
+  const watchedTasks = (harness: Harness) => harness.store.list().filter((task) => task.watchedRepoId !== null);
+
+  async function tickAt(harness: Harness, msAfterStart: number): Promise<void> {
+    harness.options.now = new Date(NOW.getTime() + msAfterStart);
+    await runTaskSchedulerTick(harness.deps);
+  }
+
+  async function tickUntilSettled(harness: Harness): Promise<void> {
+    await tickAt(harness, 0);
+    await tickAt(harness, WATCH_SETTLE_MS);
+  }
+
+  const CANDIDATE = makeReviewRequest({ body: null });
+
+  it("spawns exactly one task once a new PR/MR has settled, then walks it to merged", async () => {
+    const harness = makeHarness({ tasks: [], snapshot: [CANDIDATE] });
+    const watched = watch(harness);
+
+    for (const elapsed of [0, 30_000, 60_000, WATCH_SETTLE_MS - 1]) {
+      await tickAt(harness, elapsed);
+      assert.deepEqual(harness.store.list(), []);
+      assert.deepEqual(harness.watchedRepos.get(watched.id)?.pendingSince, { "12": NOW.toISOString() });
+    }
+
+    await tickAt(harness, WATCH_SETTLE_MS);
+    const [task] = harness.store.list();
+    assert.deepEqual(task.reviewRequest, PR_12);
+    assert.equal(task.workItem, null);
+    assert.equal(task.sourceText, null);
+    assert.equal(task.watchedRepoId, watched.id);
+    assert.deepEqual(task.configByStep, CONFIG_BY_STEP);
+    assert.ok(harness.broadcasts.some((broadcast) => broadcast.id === task.id));
+    const stored = harness.watchedRepos.get(watched.id)!;
+    assert.deepEqual(stored.seenReviewRequestIds, ["12"]);
+    assert.deepEqual(stored.pendingSince, {});
+    assert.equal(stored.lastCheckedAt, harness.options.now!.toISOString());
+    assert.deepEqual(harness.watchBroadcasts.at(-1), stored);
+
+    await tickAt(harness, WATCH_SETTLE_MS + 30_000);
+    assert.equal(harness.store.list().length, 1);
+    assert.deepEqual(harness.created.map((creation) => creation.spawn.step), ["review"]);
+
+    harness.store.save({
+      ...harness.store.get(task.id)!,
+      phase: "waiting_approval",
+      activeContainerId: null,
+      activeStep: null,
+    });
+    harness.options.snapshot = [];
+    harness.deps.getForge("github").getReviewRequest = async () => makeReviewRequest({ body: null, state: "merged" });
+    await tickAt(harness, WATCH_SETTLE_MS + 60_000);
+    assert.equal(harness.store.get(task.id)?.phase, "merged");
+    assert.deepEqual(harness.watchedRepos.get(watched.id)?.seenReviewRequestIds, []);
+    assert.deepEqual(harness.closingReferenceFetches, []);
+  });
+
+  it("does not respawn after its task is deleted", async () => {
+    const harness = makeHarness({ tasks: [], snapshot: [CANDIDATE] });
+    watch(harness);
+    await tickUntilSettled(harness);
+    harness.store.remove(watchedTasks(harness)[0].id);
+    await tickAt(harness, 10 * WATCH_SETTLE_MS);
+    await tickAt(harness, 20 * WATCH_SETTLE_MS);
+    assert.deepEqual(harness.store.list(), []);
+  });
+
+  it("ignores PRs/MRs that were open when the watch was created and forks", async () => {
+    const harness = makeHarness({
+      tasks: [],
+      snapshot: [CANDIDATE, makeReviewRequest({ id: "13", fromFork: true, sourceBranch: "theirs" })],
+    });
+    const watched = watch(harness, { seenReviewRequestIds: ["12", "closed-long-ago"] });
+    await tickUntilSettled(harness);
+    assert.deepEqual(harness.store.list(), []);
+    assert.deepEqual(harness.watchedRepos.get(watched.id)?.seenReviewRequestIds, ["12", "13"]);
+  });
+
+  it("forgets a pending PR/MR that closes before it settles", async () => {
+    const harness = makeHarness({ tasks: [], snapshot: [CANDIDATE] });
+    const watched = watch(harness);
+    await tickAt(harness, 0);
+    harness.options.snapshot = [];
+    await tickAt(harness, WATCH_SETTLE_MS);
+    assert.deepEqual(harness.watchedRepos.get(watched.id)?.pendingSince, {});
+    assert.deepEqual(harness.store.list(), []);
+  });
+
+  it("skips a paused watch and picks up what opened meanwhile once unpaused", async () => {
+    const harness = makeHarness({ tasks: [], snapshot: [CANDIDATE] });
+    const watched = watch(harness, { paused: true });
+    await tickUntilSettled(harness);
+    assert.deepEqual(harness.reviewRequestListings, []);
+
+    harness.watchedRepos.update(watched.id, { paused: false });
+    await tickAt(harness, 2 * WATCH_SETTLE_MS);
+    await tickAt(harness, 3 * WATCH_SETTLE_MS);
+    assert.equal(watchedTasks(harness).length, 1);
+  });
+
+  for (const { label, task } of [
+    { label: "a live task", task: makeLinkedTask({ phase: "paused" }) },
+    { label: "a failed task", task: makeLinkedTask({ phase: "failed" }) },
+    { label: "a merged task", task: makeLinkedTask({ phase: "merged", mergedAt: NOW.toISOString() }) },
+    {
+      label: "a completed stage",
+      task: makeTask({
+        phase: "paused",
+        completedStages: [
+          { reviewRequest: PR_12, startedAt: RECENT_START, mergedAt: RECENT_START, firstAttemptIndex: 0, attemptCount: 0 },
+        ],
+      }),
+    },
+  ]) {
+    it(`treats a PR/MR held by ${label} as handled, even after that task is deleted`, async () => {
+      const harness = makeHarness({ tasks: [task], snapshot: [CANDIDATE] });
+      const watched = watch(harness);
+      await tickAt(harness, 0);
+      assert.deepEqual(harness.watchedRepos.get(watched.id)?.seenReviewRequestIds, ["12"]);
+      harness.store.remove(task.id);
+      await tickAt(harness, WATCH_SETTLE_MS);
+      await tickAt(harness, 2 * WATCH_SETTLE_MS);
+      assert.deepEqual(harness.store.list(), []);
+    });
+  }
+
+  it("does not confuse PR/MR ids across repositories", async () => {
+    const harness = makeHarness({
+      tasks: [makeLinkedTask({ phase: "paused", repoFullName: "acme/gadgets" })],
+      snapshot: [CANDIDATE],
+    });
+    watch(harness);
+    await tickUntilSettled(harness);
+    assert.equal(watchedTasks(harness).length, 1);
+  });
+
+  describe("a PR/MR an implement task has just opened", () => {
+    const unlinked = makeCodeStatus(null);
+    unlinked.branch = "main";
+
+    function withAgent(overrides: Partial<HarnessOptions> = {}, task = makeImplementingTask()): Harness {
+      return makeHarness({
+        tasks: [task],
+        containers: [makeContainer(CONTAINER_ID, CONTAINER_NAME)],
+        instanceStatus: { [CONTAINER_NAME]: instanceStatus("working", NOW.toISOString()) },
+        codeStatus: { [CONTAINER_NAME]: unlinked },
+        snapshot: [CANDIDATE],
+        ...overrides,
+      });
+    }
+
+    it("is recognised as that task's own from the agent's PR/MR link", async () => {
+      const harness = withAgent({
+        codeStatus: { [CONTAINER_NAME]: makeCodeStatus(PR_12) },
+        snapshot: [makeReviewRequest({ body: "Closes #7" })],
+      });
+      const watched = watch(harness);
+      await tickUntilSettled(harness);
+      await tickAt(harness, 2 * WATCH_SETTLE_MS);
+      assert.deepEqual(harness.store.list().map(({ id }) => id), ["task-1"]);
+      assert.deepEqual(harness.store.get("task-1")?.reviewRequest, PR_12);
+      assert.deepEqual(harness.watchedRepos.get(watched.id)?.seenReviewRequestIds, ["12"]);
+    });
+
+    for (const phase of ["paused", "failed"] as const) {
+      it(`is linked by the watcher when the task is ${phase} and its agent is not evaluated`, async () => {
+        const harness = withAgent(
+          { codeStatus: { [CONTAINER_NAME]: makeCodeStatus(PR_12) } },
+          makeImplementingTask({ phase }),
+        );
+        watch(harness);
+        await tickUntilSettled(harness);
+        assert.deepEqual(harness.store.list().map(({ id }) => id), ["task-1"]);
+        assert.deepEqual(harness.store.get("task-1")?.reviewRequest, PR_12);
+      });
+    }
+
+    it("is deferred while the agent has the source branch checked out but no PR/MR link", async () => {
+      const harness = withAgent({ codeStatus: { [CONTAINER_NAME]: makeCodeStatus(null) } });
+      const watched = watch(harness);
+      await tickUntilSettled(harness);
+      assert.deepEqual(watchedTasks(harness), []);
+      assert.deepEqual(Object.keys(harness.watchedRepos.get(watched.id)!.pendingSince), ["12"]);
+
+      harness.options.codeStatus = { [CONTAINER_NAME]: unlinked };
+      await tickAt(harness, 2 * WATCH_SETTLE_MS);
+      assert.equal(watchedTasks(harness).length, 1);
+    });
+
+    it("is deferred when the agent moved on to it after another PR/MR was linked", async () => {
+      const codeStatus = makeCodeStatus(PR_12);
+      codeStatus.branch = "renamed-locally";
+      const earlier = { id: "11", url: "https://github.com/acme/widgets/pull/11", sourceBranch: "earlier" };
+      const harness = withAgent(
+        { codeStatus: { [CONTAINER_NAME]: codeStatus } },
+        makeImplementingTask({ reviewRequest: earlier }),
+      );
+      watch(harness);
+      await tickUntilSettled(harness);
+      assert.deepEqual(watchedTasks(harness), []);
+    });
+
+    it("is deferred while the agent's metadata server is unreachable", async () => {
+      const harness = withAgent({ codeStatus: {} });
+      const watched = watch(harness);
+      await tickUntilSettled(harness);
+      assert.deepEqual(watchedTasks(harness), []);
+      assert.equal(harness.watchedRepos.get(watched.id)?.error, null);
+
+      harness.options.codeStatus = { [CONTAINER_NAME]: unlinked };
+      await tickAt(harness, 2 * WATCH_SETTLE_MS);
+      assert.equal(watchedTasks(harness).length, 1);
+    });
+
+    it("is deferred while the agent's container restarts", async () => {
+      const harness = withAgent({ containers: [makeContainer(CONTAINER_ID, CONTAINER_NAME, "restarting")] });
+      watch(harness);
+      await tickUntilSettled(harness);
+      assert.deepEqual(watchedTasks(harness), []);
+    });
+
+    it("is not deferred by a failed task whose held container is gone", async () => {
+      const harness = withAgent({ containers: [] }, makeImplementingTask({ phase: "failed" }));
+      watch(harness);
+      await tickUntilSettled(harness);
+      assert.equal(watchedTasks(harness).length, 1);
+    });
+
+    it("is deferred when it mentions the work item of a task whose container died unlinked", async () => {
+      const harness = withAgent({ containers: [], snapshot: [makeReviewRequest({ body: "Closes #7" })] });
+      watch(harness);
+      await tickUntilSettled(harness);
+      assert.equal(harness.store.get("task-1")?.phase, "failed");
+      assert.deepEqual(watchedTasks(harness), []);
+
+      harness.store.remove("task-1");
+      await tickAt(harness, 2 * WATCH_SETTLE_MS);
+      assert.equal(watchedTasks(harness).length, 1);
+    });
+
+    it("is deferred while a task in the repository is still spawning its agent", async () => {
+      const harness = withAgent({ containers: [] }, makeTask());
+      harness.deps.createContainer = async () => {
+        throw new Error("docker is down");
+      };
+      watch(harness);
+      await tickUntilSettled(harness);
+      assert.equal(harness.store.get("task-1")?.phase, "spawning");
+      assert.deepEqual(watchedTasks(harness), []);
+    });
+
+    it("gets its own task after all when the agent only had it checked out", async () => {
+      const harness = withAgent({ codeStatus: { [CONTAINER_NAME]: makeCodeStatus(PR_12) } });
+      const watched = watch(harness);
+      await tickUntilSettled(harness);
+      assert.deepEqual(harness.store.get("task-1")?.reviewRequest, PR_12);
+      assert.deepEqual(harness.watchedRepos.get(watched.id)?.seenReviewRequestIds, []);
+
+      const own = { id: "13", url: "https://github.com/acme/widgets/pull/13", sourceBranch: "own" };
+      harness.options.snapshot = [CANDIDATE, makeReviewRequest({ ...own, body: "Closes #7" })];
+      harness.options.instanceStatus = { [CONTAINER_NAME]: instanceStatus("finished", NOW.toISOString()) };
+      const ownStatus = makeCodeStatus(own);
+      ownStatus.branch = own.sourceBranch;
+      harness.options.codeStatus = { [CONTAINER_NAME]: ownStatus };
+      await tickAt(harness, 2 * WATCH_SETTLE_MS);
+      await tickAt(harness, 3 * WATCH_SETTLE_MS);
+      await tickAt(harness, 4 * WATCH_SETTLE_MS);
+
+      assert.equal(harness.store.get("task-1")?.reviewRequest?.id, "13");
+      assert.deepEqual(watchedTasks(harness).map((task) => task.reviewRequest?.id), ["12"]);
+    });
+  });
+
+  it("does not spawn when the watch is removed or paused, or the PR/MR attached, during the checks", async () => {
+    for (const interfere of [
+      (harness: Harness, id: string) => void harness.watchedRepos.remove(id),
+      (harness: Harness, id: string) => void harness.watchedRepos.update(id, { paused: true }),
+      (harness: Harness) => harness.store.save(makeLinkedTask({ phase: "paused" })),
+    ]) {
+      const harness = makeHarness({ tasks: [], snapshot: [CANDIDATE] });
+      const watched = watch(harness);
+      const { loadConfigurations } = harness.deps;
+      harness.deps.loadConfigurations = async () => {
+        interfere(harness, watched.id);
+        return loadConfigurations();
+      };
+      await tickUntilSettled(harness);
+      assert.deepEqual(watchedTasks(harness), []);
+    }
+  });
+
+  it("records a forge error on the watch, keeps checking the others and clears it on recovery", async () => {
+    const harness = makeHarness({ tasks: [], snapshot: [CANDIDATE], listErrorFor: "acme/broken" });
+    const broken = watch(harness, { repoFullName: "acme/broken" });
+    watch(harness);
+    await tickUntilSettled(harness);
+    assert.equal(harness.watchedRepos.get(broken.id)?.error, "listing acme/broken failed");
+    assert.equal(harness.watchedRepos.get(broken.id)?.lastCheckedAt, null);
+    assert.equal(watchedTasks(harness).length, 1);
+
+    harness.options.listErrorFor = undefined;
+    await tickAt(harness, 2 * WATCH_SETTLE_MS);
+    assert.equal(harness.watchedRepos.get(broken.id)?.error, null);
+  });
+
+  it("records a missing configuration and spawns once it is fixed", async () => {
+    const harness = makeHarness({ tasks: [], snapshot: [CANDIDATE] });
+    const watched = watch(harness, { configByStep: { ...CONFIG_BY_STEP, review: "retired" } });
+    await tickUntilSettled(harness);
+    assert.deepEqual(harness.store.list(), []);
+    assert.match(harness.watchedRepos.get(watched.id)?.error ?? "", /Configuration 'retired' for step 'review' not found/);
+
+    harness.watchedRepos.update(watched.id, { configByStep: CONFIG_BY_STEP });
+    await tickAt(harness, 2 * WATCH_SETTLE_MS);
+    assert.equal(watchedTasks(harness).length, 1);
+    assert.equal(harness.watchedRepos.get(watched.id)?.error, null);
+  });
+
+  it("shares the tick's PR/MR listing with the tasks in the repository", async () => {
+    const harness = makeHarness({
+      tasks: [makeWatchedTask({ phase: "waiting_ci" })],
+      snapshot: [makeReviewRequest({ ciState: "running" })],
+    });
+    watch(harness);
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.reviewRequestListings, ["acme/widgets"]);
+  });
+
+  it("resumes a merged watched task straight to merged, never to the closure check", async () => {
+    const task = makeWatchedTask({ phase: "paused", mergedAt: NOW.toISOString() });
+    await resumeTask({ removeContainer: async () => {}, now: () => NOW }, task, false);
+    assert.equal(task.phase, "merged");
   });
 });

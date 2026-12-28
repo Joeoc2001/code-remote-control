@@ -4,6 +4,7 @@ import type {
   ConfigSummary,
   ConfigTemplate,
   CreateQuickPromptRequest,
+  CreateWatchedRepoRequest,
   CreateTaskFromReviewRequestRequest,
   CreateTaskFromTextRequest,
   CreateTasksRequest,
@@ -23,6 +24,8 @@ import type {
   Task,
   UpdateQuickPromptRequest,
   UpdateTaskRequest,
+  UpdateWatchedRepoRequest,
+  WatchedRepo,
 } from "./types";
 
 const BASE = "/api";
@@ -284,6 +287,37 @@ export async function launchQuickPrompt(id: string, request: LaunchQuickPromptRe
 export async function deleteQuickPrompt(id: string): Promise<void> {
   const res = await fetch(`${BASE}/quick-prompts/${encodeURIComponent(id)}`, { method: "DELETE" });
   if (!res.ok) throw new Error("Failed to remove quick-prompt");
+}
+
+export async function fetchWatchedRepos(): Promise<WatchedRepo[]> {
+  const res = await fetch(`${BASE}/watched-repos`);
+  if (!res.ok) throw new Error(await errorMessage(res, "Failed to fetch watched repositories"));
+  return res.json();
+}
+
+export async function createWatchedRepo(request: CreateWatchedRepoRequest): Promise<WatchedRepo> {
+  const res = await fetch(`${BASE}/watched-repos`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+  if (!res.ok) throw new Error(await errorMessage(res, "Failed to watch repository"));
+  return res.json();
+}
+
+export async function updateWatchedRepo(id: string, patch: UpdateWatchedRepoRequest): Promise<WatchedRepo> {
+  const res = await fetch(`${BASE}/watched-repos/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new Error(await errorMessage(res, "Failed to update watched repository"));
+  return res.json();
+}
+
+export async function deleteWatchedRepo(id: string): Promise<void> {
+  const res = await fetch(`${BASE}/watched-repos/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!res.ok) throw new Error(await errorMessage(res, "Failed to stop watching repository"));
 }
 
 export async function updateTask(id: string, patch: UpdateTaskRequest): Promise<Task> {

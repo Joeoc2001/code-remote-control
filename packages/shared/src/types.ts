@@ -479,6 +479,7 @@ export interface Task {
   workItem: RepoWorkItem | null;
   sourceText: string | null;
   quickPromptId: string | null;
+  watchedRepoId: string | null;
   createdIssueUrl: string | null;
   configByStep: Record<TaskStep, string>;
   phase: TaskPhase;
@@ -579,6 +580,34 @@ export interface CreateQuickPromptRequest {
   repoFullName: string;
   repoSource: RepoSource;
   text: string;
+}
+
+export interface WatchedRepo {
+  id: string;
+  repoSource: RepoSource;
+  repoFullName: string;
+  createdAt: string;
+  configByStep: Record<TaskStep, string>;
+  paused: boolean;
+  seenReviewRequestIds: string[];
+  pendingSince: Record<string, string>;
+  lastCheckedAt: string | null;
+  error: string | null;
+}
+
+export interface CreateWatchedRepoRequest {
+  repoFullName: string;
+  repoSource: RepoSource;
+  templateId?: string;
+  configName?: string;
+  configByStep?: Partial<Record<TaskStep, string>>;
+}
+
+export interface UpdateWatchedRepoRequest {
+  paused?: boolean;
+  templateId?: string;
+  configName?: string;
+  configByStep?: Partial<Record<TaskStep, string>>;
 }
 
 export interface CreateTasksResponse {
@@ -688,6 +717,8 @@ export interface AppEvents {
   "task-removed": { id: string };
   "quick-prompt-updated": QuickPrompt;
   "quick-prompt-removed": { id: string };
+  "watched-repo-updated": WatchedRepo;
+  "watched-repo-removed": { id: string };
 }
 
 export interface TerminalSize {

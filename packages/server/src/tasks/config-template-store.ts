@@ -8,7 +8,7 @@ type StoredTemplate = Omit<ConfigTemplate, "builtIn">;
 
 export type ConfigTemplatePatch = Partial<Pick<ConfigTemplate, "name" | "configByStep">>;
 
-function isCompleteConfigByStep(value: unknown): value is Record<TaskStep, string> {
+export function isCompleteConfigByStep(value: unknown): value is Record<TaskStep, string> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
   return (

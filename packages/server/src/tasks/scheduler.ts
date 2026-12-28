@@ -25,6 +25,7 @@ import type {
   TaskContainer,
   TaskSpawn,
   TaskStep,
+  WatchedRepo,
 } from "../types.js";
 import {
   currentStageFirstAttemptIndex,
@@ -38,7 +39,11 @@ import type { Forge } from "../forge/index.js";
 import type { TaskStore } from "./store.js";
 import { approvalCoversHead, withdrawApproval } from "./approval.js";
 import { findMissingConfig, findUnfinishedInstance, makeNewTask } from "./new-task.js";
-import type { QuickPromptPatch, QuickPromptStore } from "./quick-prompt-store.js";
+import type { QuickPromptStore } from "./quick-prompt-store.js";
+import { captureFinishedAttemptLink, captureProvisionalLink, updateQuickPrompt } from "./review-request-link.js";
+import { phaseAfterMerge } from "./resume.js";
+import { checkWatchedRepos } from "./watched-repos.js";
+import type { WatchedRepoStore } from "./watched-repo-store.js";
 import {
   completedReviews,
   decide,
@@ -63,6 +68,7 @@ const MATERIALITY_REPORTING_STEPS: readonly TaskStep[] = ["implement", "rebase",
 export interface SchedulerDeps {
   store: TaskStore;
   quickPrompts: QuickPromptStore;
+  watchedRepos: WatchedRepoStore;
   getForge(source: RepoSource): Forge;
   loadConfigurations(): Promise<ResolvedConfigFile>;
   getContainer(id: string): Promise<ManagedContainer | null>;
@@ -81,7 +87,13 @@ export interface SchedulerDeps {
   pokeAgent(containerId: string, message: string): Promise<void>;
   broadcastTaskUpdated(task: Task): void;
   broadcastQuickPromptUpdated(prompt: QuickPrompt): void;
+  broadcastWatchedRepoUpdated(watch: WatchedRepo): void;
   now(): Date;
+}
+
+export interface TickLookups {
+  openReviewRequests(repo: Pick<Task, "repoSource" | "repoFullName">): Promise<RepoReviewRequest[]>;
+  configNames(): Promise<Set<string>>;
 }
 
 function diffHashFetcher(forge: Forge, task: Task): () => Promise<string | null> {
@@ -163,28 +175,6 @@ function finishAttempt(deps: SchedulerDeps, task: Task, attempt: TaskAttempt, er
   task.activeStep = null;
 }
 
-function updateQuickPrompt(deps: SchedulerDeps, id: string, patch: QuickPromptPatch): void {
-  const updated = deps.quickPrompts.update(id, patch);
-  if (updated) deps.broadcastQuickPromptUpdated(updated);
-}
-
-function recordQuickPromptReviewRequest(deps: SchedulerDeps, task: Task, reviewRequestId: string): void {
-  if (task.quickPromptId === null) return;
-  const prompt = deps.quickPrompts.get(task.quickPromptId);
-  if (!prompt || prompt.reviewRequestIds.includes(reviewRequestId)) return;
-  updateQuickPrompt(deps, prompt.id, { reviewRequestIds: [...prompt.reviewRequestIds, reviewRequestId] });
-}
-
-function captureReviewRequestLink(deps: SchedulerDeps, task: Task, codeStatus: ContainerCodeStatus): void {
-  if (task.reviewRequest || !codeStatus.reviewRequest) return;
-  task.reviewRequest = {
-    id: codeStatus.reviewRequest.id,
-    url: codeStatus.reviewRequest.url,
-    sourceBranch: codeStatus.reviewRequest.sourceBranch,
-  };
-  recordQuickPromptReviewRequest(deps, task, task.reviewRequest.id);
-}
-
 function captureCreatedIssueUrl(task: Task, codeStatus: ContainerCodeStatus): void {
   if (task.createdIssueUrl || !codeStatus.createdIssueUrl) return;
   task.createdIssueUrl = codeStatus.createdIssueUrl;
@@ -200,7 +190,7 @@ function captureContainerLinks(
     captureCreatedIssueUrl(task, codeStatus);
     return;
   }
-  captureReviewRequestLink(deps, task, codeStatus);
+  captureFinishedAttemptLink(deps, task, attempt, codeStatus);
   if (MATERIALITY_REPORTING_STEPS.includes(attempt.step)) {
     attempt.isMaterial = codeStatus.isMaterialChange;
   }
@@ -277,7 +267,7 @@ async function markReviewRequestMerged(deps: SchedulerDeps, task: Task): Promise
       }
     }
   }
-  task.phase = "checking_closure";
+  task.phase = phaseAfterMerge(task);
   task.mergedAt = deps.now().toISOString();
   task.approval = null;
   task.releaseCandidate = null;
@@ -377,6 +367,24 @@ async function sendClosureNotice(deps: SchedulerDeps, task: Task, attempt: TaskA
   saveTask(deps, task);
 }
 
+async function captureLinkWhileRunning(
+  deps: SchedulerDeps,
+  task: Task,
+  attempt: TaskAttempt,
+  containerName: string,
+): Promise<void> {
+  if (attempt.step !== "implement" || task.reviewRequest !== null) return;
+  let codeStatus: ContainerCodeStatus;
+  try {
+    codeStatus = await deps.fetchCodeStatus(containerName);
+  } catch (err) {
+    console.error(`Task ${task.id}: could not look for a PR/MR opened by the running agent:`, err);
+    return;
+  }
+  if (deps.store.get(task.id) !== task) return;
+  if (captureProvisionalLink(deps, task, codeStatus)) saveTask(deps, task);
+}
+
 async function evaluateActiveAgent(deps: SchedulerDeps, task: Task): Promise<"settle" | "evaluate"> {
   const attemptIndex = task.attempts.length - 1;
   const attempt = task.attempts[attemptIndex];
@@ -446,6 +454,7 @@ async function evaluateActiveAgent(deps: SchedulerDeps, task: Task): Promise<"se
       attempt.finishedObservation = null;
       saveTask(deps, task);
     }
+    await captureLinkWhileRunning(deps, task, attempt, container.name);
     return "settle";
   }
 
@@ -453,6 +462,7 @@ async function evaluateActiveAgent(deps: SchedulerDeps, task: Task): Promise<"se
   const previousObservation = attempt.finishedObservation ?? null;
   if (previousObservation === null || previousObservation.headSha !== codeStatus.headSha) {
     attempt.finishedObservation = { headSha: codeStatus.headSha, observedAt: deps.now().toISOString() };
+    if (attempt.step === "implement") captureProvisionalLink(deps, task, codeStatus);
     saveTask(deps, task);
     return "settle";
   }
@@ -1049,8 +1059,7 @@ async function advanceRelease(
 async function relaunchPerpetualPrompt(
   deps: SchedulerDeps,
   prompt: QuickPrompt,
-  openReviewRequests: (prompt: QuickPrompt) => Promise<RepoReviewRequest[]>,
-  configNames: () => Promise<Set<string>>,
+  { openReviewRequests, configNames }: TickLookups,
 ): Promise<void> {
   if (findUnfinishedInstance(deps.store, prompt.id)) return;
 
@@ -1088,27 +1097,28 @@ async function relaunchPerpetualPrompt(
   updateQuickPrompt(deps, prompt.id, { reviewRequestIds: [], lastLaunchedAt: now.toISOString(), error: null });
 }
 
-async function relaunchPerpetualPrompts(
-  deps: SchedulerDeps,
-  snapshots: Map<string, RepoReviewRequest[]>,
-): Promise<void> {
-  const openReviewRequests = async (prompt: QuickPrompt) => {
-    const key = repoKey(prompt);
-    const cached = snapshots.get(key);
-    if (cached) return cached;
-    const snapshot = await deps.getForge(prompt.repoSource).listReviewRequests(prompt.repoFullName);
-    snapshots.set(key, snapshot);
-    return snapshot;
-  };
+function createTickLookups(deps: SchedulerDeps, snapshots: Map<string, RepoReviewRequest[]>): TickLookups {
   let names: Set<string> | null = null;
-  const configNames = async () => {
-    names ??= new Set((await deps.loadConfigurations()).configurations.map((c) => c.name));
-    return names;
+  return {
+    openReviewRequests: async (repo) => {
+      const key = repoKey(repo);
+      const cached = snapshots.get(key);
+      if (cached) return cached;
+      const snapshot = await deps.getForge(repo.repoSource).listReviewRequests(repo.repoFullName);
+      snapshots.set(key, snapshot);
+      return snapshot;
+    },
+    configNames: async () => {
+      names ??= new Set((await deps.loadConfigurations()).configurations.map((c) => c.name));
+      return names;
+    },
   };
+}
 
+async function relaunchPerpetualPrompts(deps: SchedulerDeps, lookups: TickLookups): Promise<void> {
   for (const prompt of deps.quickPrompts.listAll().filter((candidate) => candidate.perpetual)) {
     try {
-      await relaunchPerpetualPrompt(deps, prompt, openReviewRequests, configNames);
+      await relaunchPerpetualPrompt(deps, prompt, lookups);
       if (deps.quickPrompts.get(prompt.id)?.error) updateQuickPrompt(deps, prompt.id, { error: null });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1235,5 +1245,7 @@ export async function runTaskSchedulerTick(deps: SchedulerDeps): Promise<void> {
     await advanceRelease(deps, forge, group[0], pass, defaultBranch);
   }
 
-  await relaunchPerpetualPrompts(deps, snapshots);
+  const lookups = createTickLookups(deps, snapshots);
+  await relaunchPerpetualPrompts(deps, lookups);
+  await checkWatchedRepos(deps, lookups);
 }

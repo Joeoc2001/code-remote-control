@@ -129,6 +129,26 @@ describe("TaskStore", () => {
     assert.throws(() => new TaskStore(stateDir), /task task-1 has an invalid quickPromptId/);
   });
 
+  it("migrates tasks saved before watched repos existed", () => {
+    const stateDir = makeStateDir();
+    const { watchedRepoId: _watchedRepoId, ...legacy } = makeTask();
+    writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([legacy]), "utf-8");
+
+    assert.equal(new TaskStore(stateDir).get(legacy.id)?.watchedRepoId, null);
+  });
+
+  it("persists a task's watched-repo link across instances", () => {
+    const stateDir = makeStateDir();
+    new TaskStore(stateDir).save(makeTask({ watchedRepoId: "watch-1" }));
+    assert.equal(new TaskStore(stateDir).get("task-1")?.watchedRepoId, "watch-1");
+  });
+
+  it("fails loudly on a task with a malformed watched-repo link", () => {
+    const stateDir = makeStateDir();
+    writeFileSync(join(stateDir, "tasks.json"), JSON.stringify([{ ...makeTask(), watchedRepoId: 7 }]), "utf-8");
+    assert.throws(() => new TaskStore(stateDir), /task task-1 has an invalid watchedRepoId/);
+  });
+
   it("migrates attempts saved before closure notices existed", () => {
     const stateDir = makeStateDir();
     const { closureNotice: _closureNotice, ...legacyAttempt } = makeAttempt();

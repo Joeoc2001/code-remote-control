@@ -10,10 +10,11 @@ const NAV_SEGMENTS = [
     label: "Containers",
     to: "/",
     isActive: (pathname: string) =>
-      !pathname.startsWith("/tasks") && !pathname.startsWith("/quick-prompts") && !pathname.startsWith("/config-templates"),
+      !["/tasks", "/quick-prompts", "/watched-repos", "/config-templates"].some((prefix) => pathname.startsWith(prefix)),
   },
   { label: "Tasks", to: "/tasks", isActive: (pathname: string) => pathname.startsWith("/tasks") },
   { label: "Quick-prompts", to: "/quick-prompts", isActive: (pathname: string) => pathname.startsWith("/quick-prompts") },
+  { label: "Watched", to: "/watched-repos", isActive: (pathname: string) => pathname.startsWith("/watched-repos") },
   {
     label: "Templates",
     to: "/config-templates",
@@ -32,7 +33,7 @@ export default function Header({ actions }: HeaderProps) {
             <h1 className="text-xl font-semibold text-slate-100">Code Remote Control</h1>
             <p className="text-xs text-slate-400 mt-0.5">Manage coding agent containers on your host</p>
           </div>
-          <nav className="flex shrink-0 rounded-lg border border-slate-700 overflow-hidden">
+          <nav className="flex max-w-full flex-wrap rounded-lg border border-slate-700 overflow-hidden">
             {NAV_SEGMENTS.map(({ label, to, isActive }) => {
               const active = isActive(pathname);
               return (

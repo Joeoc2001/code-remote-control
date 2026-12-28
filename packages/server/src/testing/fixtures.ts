@@ -15,6 +15,7 @@ export function makeTask(overrides: Partial<Task> = {}): Task {
     },
     sourceText: null,
     quickPromptId: null,
+    watchedRepoId: null,
     createdIssueUrl: null,
     configByStep: {
       create_issue: "default",
@@ -64,6 +65,15 @@ export function makeLinkedTask(overrides: Partial<Task> = {}): Task {
       sourceBranch: "feature",
     },
     attemptsByStep: { create_issue: 0, implement: 1, fix_ci: 0, rebase: 0, review: 0, address_comments: 0 },
+    ...overrides,
+  });
+}
+
+export function makeWatchedTask(overrides: Partial<Task> = {}): Task {
+  return makeLinkedTask({
+    workItem: null,
+    watchedRepoId: "watch-1",
+    attemptsByStep: { create_issue: 0, implement: 0, fix_ci: 0, rebase: 0, review: 0, address_comments: 0 },
     ...overrides,
   });
 }

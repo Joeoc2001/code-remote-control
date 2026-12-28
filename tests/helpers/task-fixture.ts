@@ -15,6 +15,7 @@ export function makeTask(id: string, phase: TaskPhase, createdAt: string): Task 
     },
     sourceText: null,
     quickPromptId: null,
+    watchedRepoId: null,
     createdIssueUrl: null,
     configByStep: {
       implement: "default",

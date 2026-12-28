@@ -9,6 +9,7 @@ import TaskPhaseBadge from "../components/TaskPhaseBadge";
 import ApprovedCheck from "../components/ApprovedCheck";
 import { RELEASE_COOLDOWN_MINUTES, taskCooldownText } from "../components/releaseChainText";
 import QuickPromptBadge from "../components/QuickPromptBadge";
+import WatchedRepoBadge from "../components/WatchedRepoBadge";
 import ReviewRequestBadge from "../components/ReviewRequestBadge";
 import WorkItemBadge from "../components/WorkItemBadge";
 import { TASK_STEP_LABELS } from "../components/taskStepLabels";
@@ -356,6 +357,7 @@ export default function TaskView() {
   const currentStageFirstIndex = task ? currentStageFirstAttemptIndex(task) : 0;
   const currentStageAttemptCount = task ? task.attempts.length - currentStageFirstIndex : 0;
   const workItemBadge = task ? taskWorkItemBadge(task) : null;
+  const titleUrl = task?.workItem?.url ?? (task?.sourceText === null ? task.reviewRequest?.url : undefined);
 
   const actionButtonClass =
     "px-3 py-1.5 text-sm text-slate-300 hover:text-slate-100 border border-slate-700 hover:bg-slate-800 rounded-lg transition-colors disabled:opacity-50";
@@ -382,9 +384,9 @@ export default function TaskView() {
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0">
                   <h1 className="flex items-center gap-2 text-lg font-semibold text-slate-100">
-                    {task.workItem ? (
+                    {titleUrl ? (
                       <a
-                        href={task.workItem.url}
+                        href={titleUrl}
                         target="_blank"
                         rel="noreferrer"
                         className="hover:underline"
@@ -452,6 +454,7 @@ export default function TaskView() {
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 <TaskPhaseBadge phase={task.phase} />
                 {task.quickPromptId && <QuickPromptBadge quickPromptId={task.quickPromptId} />}
+                {task.watchedRepoId && <WatchedRepoBadge watchedRepoId={task.watchedRepoId} />}
                 {task.activeStep && (
                   <span className="inline-flex items-center rounded-full border border-slate-700/80 bg-slate-800/60 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-slate-300">
                     {TASK_STEP_LABELS[task.activeStep]}

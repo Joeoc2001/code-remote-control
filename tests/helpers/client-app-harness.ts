@@ -28,6 +28,7 @@ const stubTask: Task = {
   },
   sourceText: null,
   quickPromptId: null,
+  watchedRepoId: null,
   configByStep: {
     implement: "default",
     fix_ci: "default",
@@ -64,6 +65,7 @@ const apiStubs: Record<string, unknown> = {
   "/api/containers": [],
   "/api/tasks": [],
   "/api/quick-prompts": [],
+  "/api/watched-repos": [],
   "/api/tasks/task-1": stubTask,
   "/api/configs": { configurations: [{ name: "default", agent: "claude" }] },
   "/api/config-templates": builtInTemplatesFor([{ name: "default" }]),

@@ -14,7 +14,7 @@ import {
   type TaskDecision,
   TOTAL_SPAWN_CAP,
 } from "./decide.js";
-import { makeAttempt, makeLinkedTask, makeReviewRequest, makeTask, makeTextTask } from "../testing/fixtures.js";
+import { makeAttempt, makeLinkedTask, makeReviewRequest, makeTask, makeTextTask, makeWatchedTask } from "../testing/fixtures.js";
 import { makeNewTask } from "./new-task.js";
 
 const NOW = new Date("2026-08-20T12:00:00.000Z");
@@ -1597,5 +1597,59 @@ describe("decide: release-candidate stack", () => {
     assert.equal(reachedApprovalStage({ kind: "noop", phase: "waiting_ci" }), false);
     assert.equal(reachedApprovalStage({ kind: "noop", phase: "waiting_release" }), false);
     assert.equal(reachedApprovalStage({ kind: "forge_rebase", headSha: "abc123" }), false);
+  });
+});
+
+describe("decide: watched tasks (a PR/MR and no work item)", () => {
+  const reviewed = makeWatchedTask({ lastReviewedSha: "abc123", lastReviewedDiffHash: REVIEWED_DIFF });
+
+  for (const { label, task, reviewRequest, expected } of [
+    { label: "waits for CI", task: makeWatchedTask(), reviewRequest: { ciState: "running" }, expected: { kind: "noop", phase: "waiting_ci" } },
+    {
+      label: "fixes failed CI",
+      task: makeWatchedTask(),
+      reviewRequest: { ciState: "failed" },
+      expected: { kind: "spawn", step: "fix_ci", headShaBefore: "abc123", diffHashBefore: null },
+    },
+    {
+      label: "rebases a conflicted branch",
+      task: makeWatchedTask(),
+      reviewRequest: { hasConflicts: true },
+      expected: { kind: "spawn", step: "rebase", headShaBefore: "abc123", diffHashBefore: null },
+    },
+    {
+      label: "reviews an unreviewed head",
+      task: makeWatchedTask(),
+      reviewRequest: {},
+      expected: { kind: "spawn", step: "review", headShaBefore: "abc123", diffHashBefore: CHANGED_DIFF },
+    },
+    {
+      label: "addresses unresolved comments",
+      task: reviewed,
+      reviewRequest: { hasUnresolvedComments: true },
+      expected: { kind: "spawn", step: "address_comments", headShaBefore: "abc123", diffHashBefore: null },
+    },
+    { label: "waits for approval", task: reviewed, reviewRequest: {}, expected: { kind: "noop", phase: "waiting_approval" } },
+    { label: "notices the merge", task: reviewed, reviewRequest: { state: "merged" }, expected: { kind: "mark_merged" } },
+  ] satisfies Array<{ label: string; task: Task; reviewRequest: Partial<RepoReviewRequest>; expected: TaskDecision }>) {
+    it(label, async () => {
+      assert.deepEqual(await decide(task, makeReviewRequest(reviewRequest), changedDiff()), expected);
+    });
+  }
+
+  for (const body of [null, "", "  "]) {
+    it(`accepts a description of ${JSON.stringify(body)}, which only an agent-opened PR/MR may not have`, async () => {
+      const reviewRequest = makeReviewRequest({ body });
+      assert.equal((await decide(makeWatchedTask(), reviewRequest, changedDiff())).kind, "spawn");
+      assert.equal((await decide(makeLinkedTask(), reviewRequest, changedDiff())).kind, "fail");
+    });
+  }
+
+  it("still fails on a stdin placeholder in the description or a comment", async () => {
+    assert.equal((await decide(makeWatchedTask(), makeReviewRequest({ body: "@-" }), changedDiff())).kind, "fail");
+    assert.equal(
+      (await decide(makeWatchedTask(), makeReviewRequest({ body: null, hasPlaceholderComment: true }), changedDiff())).kind,
+      "fail",
+    );
   });
 });

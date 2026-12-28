@@ -142,6 +142,7 @@ export function makeNewTask(
   origin:
     | { workItem: RepoWorkItem }
     | { workItem: RepoWorkItem; reviewRequest: TaskReviewRequestRef }
+    | { reviewRequest: TaskReviewRequestRef; watchedRepoId: string }
     | { sourceText: string; quickPromptId: string | null },
   now: Date,
 ): Task {
@@ -153,6 +154,7 @@ export function makeNewTask(
     workItem: "workItem" in origin ? origin.workItem : null,
     sourceText: "sourceText" in origin ? origin.sourceText : null,
     quickPromptId: "quickPromptId" in origin ? origin.quickPromptId : null,
+    watchedRepoId: "watchedRepoId" in origin ? origin.watchedRepoId : null,
     createdIssueUrl: null,
     configByStep,
     phase: "spawning",

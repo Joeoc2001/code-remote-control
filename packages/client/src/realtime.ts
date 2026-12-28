@@ -7,6 +7,7 @@ import type {
   ServerToClientEvents,
   Task,
   TerminalSize,
+  WatchedRepo,
 } from "./types";
 
 const CONNECT_TIMEOUT_MS = 10_000;
@@ -22,6 +23,8 @@ export interface EventHandlers {
   onTaskRemoved?: (id: string) => void;
   onQuickPromptUpdated?: (prompt: QuickPrompt) => void;
   onQuickPromptRemoved?: (id: string) => void;
+  onWatchedRepoUpdated?: (watch: WatchedRepo) => void;
+  onWatchedRepoRemoved?: (id: string) => void;
   onReconnect?: () => void;
 }
 
@@ -107,6 +110,8 @@ export function subscribeToEvents(handlers: EventHandlers): () => void {
     "task-removed": ({ id }) => handlers.onTaskRemoved?.(id),
     "quick-prompt-updated": (prompt) => handlers.onQuickPromptUpdated?.(prompt),
     "quick-prompt-removed": ({ id }) => handlers.onQuickPromptRemoved?.(id),
+    "watched-repo-updated": (watch) => handlers.onWatchedRepoUpdated?.(watch),
+    "watched-repo-removed": ({ id }) => handlers.onWatchedRepoRemoved?.(id),
   };
   socket.on("connect", onConnect);
   const unsubscribes = (Object.keys(listeners) as Array<keyof AppEvents>).map((type) =>

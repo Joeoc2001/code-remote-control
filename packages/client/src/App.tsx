@@ -5,6 +5,7 @@ import ContainerView from "./pages/ContainerView";
 import Tasks from "./pages/Tasks";
 import TaskView from "./pages/TaskView";
 import QuickPrompts from "./pages/QuickPrompts";
+import WatchedRepos from "./pages/WatchedRepos";
 import ConfigTemplates from "./pages/ConfigTemplates";
 
 export default function App() {
@@ -17,6 +18,7 @@ export default function App() {
         <Route path="/tasks" element={<Tasks />} />
         <Route path="/tasks/:id" element={<TaskView />} />
         <Route path="/quick-prompts" element={<QuickPrompts />} />
+        <Route path="/watched-repos" element={<WatchedRepos />} />
         <Route path="/config-templates" element={<ConfigTemplates />} />
       </Routes>
     </BrowserRouter>

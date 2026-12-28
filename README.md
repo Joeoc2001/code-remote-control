@@ -351,11 +351,12 @@ Note that the runners must be accessible from the CRC server, so must share at l
 
 The `/data` volume holds Task state (`tasks.json` plus captured per-attempt log
 tails), the quick-prompts (`quick-prompts.json`, including each prompt's
-perpetual flag, stored configuration and the PRs/MRs it has opened) and the
-configuration templates you have saved (`config-templates.json`) so all three
-survive server restarts. Override the location with `CRC_STATE_DIR`. Without the
-volume, tasks, quick-prompts and templates are lost whenever the container is
-recreated.
+perpetual flag, stored configuration and the PRs/MRs it has opened), the
+watched repositories (`watched-repos.json`, including the PRs/MRs each watch
+has already handled) and the configuration templates you have saved
+(`config-templates.json`) so all of them survive server restarts. Override the
+location with `CRC_STATE_DIR`. Without the volume, tasks, quick-prompts, watched
+repositories and templates are lost whenever the container is recreated.
 
 A quick-prompt marked perpetual on the Quick-prompts page relaunches itself as
 a brand-new task once its last task has merged and its issue is closed (after
@@ -632,6 +633,33 @@ the task tracks. PRs/MRs from forks, or whose description is empty or a stdin
 placeholder, are listed but cannot be attached. Any human approval already on
 the PR/MR counts as usual. A failed task cannot be resumed while another live
 task holds its PR/MR.
+
+### Watched repositories
+
+The Watched page lists repositories to watch, each with its own configuration.
+Every scheduler tick looks for open PRs/MRs in a watched repository that no
+task holds, and starts a task for each one from step 2 of the loop above. Such
+a task has no issue: it goes straight to merged once its PR/MR merges, and an
+empty description does not fail it. PRs/MRs that were already open when the
+watch was added are ignored, as are those from forks. Drafts, and PRs/MRs opened
+from the Containers tab, are treated like any other. Each PR/MR gets at most one
+task while it stays open, so deleting that task does not start another. Pausing
+a watch postpones it: whatever opened in the meantime gets a task once it is
+unpaused.
+
+A PR/MR that a task's own implement agent has just opened must not get a second
+task, so CRC looks up the agent's PR/MR on every tick while it runs, and a watch
+holds a new PR/MR back (listed as **Waiting** on the page) until:
+
+- it has been open for at least 90 seconds;
+- no running agent that could have opened it has it, or its source branch,
+  checked out, and every such agent could be asked;
+- it mentions no issue whose task has yet to open a PR/MR, including a failed
+  task: resume or delete that task to release it;
+- no task in the repository is about to spawn its first agent.
+
+One gap remains: an implement agent whose container dies within a tick of
+opening a PR/MR that does not mention its issue leaves that PR/MR to the watch.
 
 ### Approvals stored in CRC
 

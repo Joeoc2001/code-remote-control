@@ -12,14 +12,16 @@ import {
   CONTAINER_METADATA_INTERNAL_PORT,
 } from "../docker.js";
 import { getForge } from "../forge/index.js";
-import type { QuickPrompt, Task } from "../types.js";
+import type { QuickPrompt, Task, WatchedRepo } from "../types.js";
 import { ConfigTemplateStore } from "./config-template-store.js";
 import { QuickPromptStore } from "./quick-prompt-store.js";
 import { TaskStore } from "./store.js";
 import type { SchedulerDeps } from "./scheduler.js";
+import { WatchedRepoStore } from "./watched-repo-store.js";
 
 export const taskStore = new TaskStore(CRC_STATE_DIR);
 export const quickPromptStore = new QuickPromptStore(CRC_STATE_DIR);
+export const watchedRepoStore = new WatchedRepoStore(CRC_STATE_DIR);
 export const configTemplateStore = new ConfigTemplateStore(CRC_STATE_DIR);
 
 export function broadcastTaskUpdated(task: Task): void {
@@ -38,6 +40,14 @@ export function broadcastQuickPromptRemoved(id: string): void {
   emitEvent("quick-prompt-removed", { id });
 }
 
+export function broadcastWatchedRepoUpdated(watch: WatchedRepo): void {
+  emitEvent("watched-repo-updated", watch);
+}
+
+export function broadcastWatchedRepoRemoved(id: string): void {
+  emitEvent("watched-repo-removed", { id });
+}
+
 async function fetchContainerMetadata<T>(containerName: string, path: string): Promise<T> {
   const response = await fetch(`http://${containerName}:${CONTAINER_METADATA_INTERNAL_PORT}${path}`, {
     signal: AbortSignal.timeout(3000),
@@ -51,6 +61,7 @@ async function fetchContainerMetadata<T>(containerName: string, path: string): P
 export const schedulerDeps: SchedulerDeps = {
   store: taskStore,
   quickPrompts: quickPromptStore,
+  watchedRepos: watchedRepoStore,
   getForge,
   loadConfigurations,
   getContainer: findManagedContainer,
@@ -68,5 +79,6 @@ export const schedulerDeps: SchedulerDeps = {
   pokeAgent,
   broadcastTaskUpdated,
   broadcastQuickPromptUpdated,
+  broadcastWatchedRepoUpdated,
   now: () => new Date(),
 };

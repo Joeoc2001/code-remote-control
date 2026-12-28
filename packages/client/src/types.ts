@@ -7,6 +7,7 @@ export type {
   ConfigTemplate,
   SaveConfigTemplateRequest,
   CreateQuickPromptRequest,
+  CreateWatchedRepoRequest,
   AttachableReviewRequest,
   CreateTaskFromReviewRequestRequest,
   CreateTaskFromTextRequest,
@@ -35,6 +36,8 @@ export type {
   TaskStep,
   UpdateQuickPromptRequest,
   UpdateTaskRequest,
+  UpdateWatchedRepoRequest,
+  WatchedRepo,
 } from "@crc/shared";
 
 export { AGENT_DISPLAY_NAMES, currentStageFirstAttemptIndex, releaseCandidateStack, releaseChainStatus, releaseCooldownEndsAt, releaseSlice, releaseStateOf, RELEASE_COOLDOWN_MS, TASK_STEPS } from "@crc/shared";

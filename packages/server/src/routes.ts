@@ -18,14 +18,18 @@ import { fetchRepos as fetchGitHubRepos } from "./forge/github.js";
 import { fetchRepos as fetchGitLabRepos, isGitLabConfigured } from "./forge/gitlab.js";
 import { createConfigTemplatesRouter } from "./tasks/config-template-routes.js";
 import { createQuickPromptsRouter } from "./tasks/quick-prompt-routes.js";
+import { createWatchedReposRouter } from "./tasks/watched-repo-routes.js";
 import { tasksRouter } from "./tasks/routes.js";
 import {
   broadcastQuickPromptRemoved,
   broadcastQuickPromptUpdated,
   broadcastTaskUpdated,
+  broadcastWatchedRepoRemoved,
+  broadcastWatchedRepoUpdated,
   configTemplateStore,
   quickPromptStore,
   taskStore,
+  watchedRepoStore,
 } from "./tasks/runtime.js";
 import type { ConfigSummaryFile, CreateContainerRequestV2, CreateContainersRequest, ManagedContainer } from "./types.js";
 import { getRepoNameError, isValidContainerId, isValidRepoSource } from "./validation.js";
@@ -43,6 +47,18 @@ router.use(
     broadcastQuickPromptUpdated,
     broadcastQuickPromptRemoved,
     broadcastTaskUpdated,
+    now: () => new Date(),
+  }),
+);
+
+router.use(
+  createWatchedReposRouter({
+    watchedRepos: watchedRepoStore,
+    templates: configTemplateStore,
+    loadConfigurations,
+    getForge,
+    broadcastWatchedRepoUpdated,
+    broadcastWatchedRepoRemoved,
     now: () => new Date(),
   }),
 );

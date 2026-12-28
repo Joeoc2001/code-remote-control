@@ -126,6 +126,7 @@ describe("quick-prompt routes", () => {
       workItem: null,
       sourceText: prompt.text,
       quickPromptId: prompt.id,
+      watchedRepoId: null,
       createdIssueUrl: null,
       configByStep: allSteps("default"),
       phase,
