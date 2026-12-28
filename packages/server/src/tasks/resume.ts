@@ -1,9 +1,8 @@
 import type { Task, TaskPhase, TaskStep } from "../types.js";
+import { hasUncorroboratedLink, unlinkReviewRequest, type LinkDeps } from "./review-request-link.js";
+import type { SchedulerDeps } from "./scheduler.js";
 
-export interface ResumeDeps {
-  removeContainer(id: string): Promise<void>;
-  now(): Date;
-}
+export type ResumeDeps = LinkDeps & Pick<SchedulerDeps, "removeContainer">;
 
 export const DISCARDED_CONTAINER_ERROR = "Agent container discarded on resume";
 
@@ -22,7 +21,13 @@ export async function resumeTask(deps: ResumeDeps, task: Task, discardContainer:
       throw new Error(`Task ${task.id} has an active container but no matching attempt record`);
     }
     if (discardContainer) {
-      await deps.removeContainer(task.activeContainerId);
+      const { activeContainerId, phase } = task;
+      const uncorroborated = await hasUncorroboratedLink(deps, task, attempt);
+      if (deps.store.get(task.id) !== task || task.activeContainerId !== activeContainerId || task.phase !== phase) {
+        throw new Error(`Task ${task.id} changed while its agent container was being discarded`);
+      }
+      await deps.removeContainer(activeContainerId);
+      if (uncorroborated) unlinkReviewRequest(deps, task);
       attempt.finishedAt = deps.now().toISOString();
       attempt.error = attempt.error ?? DISCARDED_CONTAINER_ERROR;
       task.activeContainerId = null;

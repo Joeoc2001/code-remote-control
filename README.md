@@ -660,9 +660,9 @@ holds a new PR/MR back (listed as **Waiting** on the page) until:
 
 A PR/MR found while the agent is still running is only a provisional link, since
 the agent may just have checked it out. The task keeps whichever PR/MR the agent
-finishes on, and none if it finishes on none. If its container is lost first,
-the task keeps the link only if the PR/MR mentions its issue; otherwise it fails
-and leaves the PR/MR to the watch.
+finishes on, and none if it finishes on none. If its container is lost or
+discarded first, the task keeps the link only if the PR/MR mentions its issue;
+otherwise it drops the link and leaves the PR/MR to the watch.
 
 ### Approvals stored in CRC
 

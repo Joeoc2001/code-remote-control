@@ -29,18 +29,18 @@ import {
 } from "./new-task.js";
 import { leaveReleaseCandidates, startRelease } from "./release-candidates.js";
 import { resumeTask, type ResumeDeps } from "./resume.js";
-import { broadcastTaskRemoved, broadcastTaskUpdated, configTemplateStore, taskStore } from "./runtime.js";
+import { broadcastTaskRemoved, broadcastTaskUpdated, configTemplateStore, schedulerDeps, taskStore } from "./runtime.js";
 
 export const tasksRouter = Router();
 
 const MAX_BULK_WORK_ITEMS = 25;
 
 const resumeDeps: ResumeDeps = {
+  ...schedulerDeps,
   removeContainer: async (id) => {
     await removeContainerIfPresent(id);
     broadcastRemoval(id);
   },
-  now: () => new Date(),
 };
 
 function saveAndBroadcast(task: Task): void {

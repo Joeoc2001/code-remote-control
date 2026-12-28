@@ -2757,7 +2757,7 @@ describe("scheduler: multi-stage tasks", () => {
     assert.equal(task.phase, "paused");
     assert.deepEqual(task.completedStages, []);
 
-    await resumeTask({ removeContainer: async () => {}, now: () => AFTER_GRACE }, task, false);
+    await resumeTask(harness.deps, task, false);
     assert.equal(task.phase, "checking_closure");
     assert.equal(task.mergedAt, MERGED_AT);
 
@@ -6185,6 +6185,104 @@ describe("scheduler: linking the PR/MR while the implement agent is still runnin
     assert.equal(harness.store.get("task-1")?.phase, "failed");
   });
 
+  for (const phase of ["paused", "failed"] as const) {
+    async function stoppedWithApprovedLink(overrides: Partial<HarnessOptions>) {
+      const harness = implementing(overrides);
+      const prompt = harness.quickPrompts.add("github", "acme/widgets", "Prompt");
+      harness.store.save({ ...harness.store.get("task-1")!, quickPromptId: prompt.id });
+      await runTaskSchedulerTick(harness.deps);
+      await approveLinked(harness);
+      const task = harness.store.get("task-1")!;
+      task.phase = phase;
+      return { harness, task, linkedIds: () => harness.quickPrompts.get(prompt.id)?.reviewRequestIds };
+    }
+
+    it(`drops an uncorroborated link when a ${phase} task's container is discarded on resume`, async () => {
+      const { harness, task, linkedIds } = await stoppedWithApprovedLink({
+        getReviewRequest: async () => makeReviewRequest(),
+      });
+
+      await resumeTask(harness.deps, task, true);
+      harness.store.save(task);
+
+      assert.deepEqual(harness.removed, [CONTAINER_ID]);
+      assert.equal(task.reviewRequest, null);
+      assert.equal(task.approval, null);
+      assert.equal(task.releaseCandidate, null);
+      assert.deepEqual(linkedIds(), []);
+      assert.equal(task.phase, "spawning");
+
+      await runTaskSchedulerTick(harness.deps);
+      assert.deepEqual(harness.merged, []);
+      if (phase === "failed") {
+        assert.deepEqual(harness.created.map(({ spawn }) => spawn.step), ["implement"]);
+      } else {
+        assert.equal(task.phase, "failed");
+        assert.match(task.error ?? "", /did not open a PR\/MR/);
+      }
+    });
+
+    it(`keeps a link that mentions the work item when a ${phase} task's container is discarded on resume`, async () => {
+      const { harness, task, linkedIds } = await stoppedWithApprovedLink({
+        getReviewRequest: async () => makeReviewRequest({ body: "Closes #7" }),
+      });
+
+      await resumeTask(harness.deps, task, true);
+
+      assert.deepEqual(harness.removed, [CONTAINER_ID]);
+      assert.deepEqual(task.reviewRequest, PR_12);
+      assert.notEqual(task.approval, null);
+      assert.notEqual(task.releaseCandidate, null);
+      assert.deepEqual(linkedIds(), ["12"]);
+      assert.equal(task.phase, "spawning");
+    });
+  }
+
+  it("keeps a confirmed link on discard without asking the forge", async () => {
+    const harness = implementing();
+    await finishOn(harness, PR_12);
+    const task = harness.store.get("task-1")!;
+    assert.notEqual(task.attempts[0].closureNotice, null);
+    task.phase = "paused";
+
+    await resumeTask(harness.deps, task, true);
+
+    assert.deepEqual(harness.removed, [CONTAINER_ID]);
+    assert.deepEqual(task.reviewRequest, PR_12);
+  });
+
+  it("refuses to discard the container while the forge cannot say whether its link is corroborated", async () => {
+    const harness = implementing({
+      getReviewRequest: async () => {
+        throw new Error("forge is down");
+      },
+    });
+    await runTaskSchedulerTick(harness.deps);
+    const task = harness.store.get("task-1")!;
+    task.phase = "paused";
+    const before = structuredClone(task);
+
+    await assert.rejects(resumeTask(harness.deps, task, true), /forge is down/);
+
+    assert.deepEqual(harness.removed, []);
+    assert.deepEqual(task, before);
+  });
+
+  it("does not discard the container of a task that was deleted while the forge was being asked", async () => {
+    const harness = implementing({
+      getReviewRequest: async () => {
+        harness.store.remove("task-1");
+        return makeReviewRequest();
+      },
+    });
+    await runTaskSchedulerTick(harness.deps);
+    const task = harness.store.get("task-1")!;
+    task.phase = "paused";
+
+    await assert.rejects(resumeTask(harness.deps, task, true), /changed while its agent container was being discarded/);
+    assert.deepEqual(harness.removed, []);
+  });
+
   it("lets the approval poll cover the PR/MR while the implement agent is still running", async () => {
     const harness = implementing();
     await runTaskSchedulerTick(harness.deps);
@@ -6580,7 +6678,7 @@ describe("scheduler: watched repos", () => {
 
   it("resumes a merged watched task straight to merged, never to the closure check", async () => {
     const task = makeWatchedTask({ phase: "paused", mergedAt: NOW.toISOString() });
-    await resumeTask({ removeContainer: async () => {}, now: () => NOW }, task, false);
+    await resumeTask(makeHarness({ tasks: [task] }).deps, task, false);
     assert.equal(task.phase, "merged");
   });
 });

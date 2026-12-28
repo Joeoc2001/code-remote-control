@@ -6,6 +6,11 @@ import type { QuickPromptPatch } from "./quick-prompt-store.js";
 import { leaveReleaseCandidates } from "./release-candidates.js";
 import type { SchedulerDeps } from "./scheduler.js";
 
+export type LinkDeps = Pick<
+  SchedulerDeps,
+  "store" | "quickPrompts" | "getForge" | "broadcastTaskUpdated" | "broadcastQuickPromptUpdated" | "now"
+>;
+
 export function isSameRepo(
   a: Pick<Task, "repoSource" | "repoFullName">,
   b: Pick<Task, "repoSource" | "repoFullName">,
@@ -24,12 +29,12 @@ export function mentionsWorkItemOf(reviewRequest: RepoReviewRequest, task: Task)
   return task.workItem !== null && mentionedWorkItems(reviewRequest, [task.workItem]).length > 0;
 }
 
-export function updateQuickPrompt(deps: SchedulerDeps, id: string, patch: QuickPromptPatch): void {
+export function updateQuickPrompt(deps: LinkDeps, id: string, patch: QuickPromptPatch): void {
   const updated = deps.quickPrompts.update(id, patch);
   if (updated) deps.broadcastQuickPromptUpdated(updated);
 }
 
-function patchQuickPromptReviewRequests(deps: SchedulerDeps, task: Task, patch: (ids: string[]) => string[]): void {
+function patchQuickPromptReviewRequests(deps: LinkDeps, task: Task, patch: (ids: string[]) => string[]): void {
   if (task.quickPromptId === null) return;
   const prompt = deps.quickPrompts.get(task.quickPromptId);
   if (!prompt) return;
@@ -38,7 +43,7 @@ function patchQuickPromptReviewRequests(deps: SchedulerDeps, task: Task, patch: 
   updateQuickPrompt(deps, prompt.id, { reviewRequestIds });
 }
 
-function unlinkReviewRequest(deps: SchedulerDeps, task: Task): void {
+export function unlinkReviewRequest(deps: LinkDeps, task: Task): void {
   if (!task.reviewRequest) return;
   const unlinkedId = task.reviewRequest.id;
   if (task.releaseCandidate !== null) {
@@ -53,7 +58,7 @@ function unlinkReviewRequest(deps: SchedulerDeps, task: Task): void {
   patchQuickPromptReviewRequests(deps, task, (ids) => ids.filter((id) => id !== unlinkedId));
 }
 
-function linkReviewRequest(deps: SchedulerDeps, task: Task, { id, url, sourceBranch }: ReviewRequestStatus): void {
+function linkReviewRequest(deps: LinkDeps, task: Task, { id, url, sourceBranch }: ReviewRequestStatus): void {
   unlinkReviewRequest(deps, task);
   task.reviewRequest = { id, url, sourceBranch };
   patchQuickPromptReviewRequests(deps, task, (ids) => (ids.includes(id) ? ids : [...ids, id]));
@@ -66,7 +71,7 @@ function hasUnconfirmedLink(task: Task, attempt: LinkingAttempt): boolean {
 }
 
 export function captureFinishedAttemptLink(
-  deps: SchedulerDeps,
+  deps: LinkDeps,
   task: Task,
   attempt: LinkingAttempt,
   codeStatus: ContainerCodeStatus,
@@ -81,20 +86,29 @@ export function captureFinishedAttemptLink(
   linkReviewRequest(deps, task, found);
 }
 
-export async function dropUncorroboratedLink(
-  deps: SchedulerDeps,
+export async function hasUncorroboratedLink(
+  deps: LinkDeps,
   task: Task,
   attempt: LinkingAttempt,
-): Promise<void> {
-  if (!task.reviewRequest || !hasUnconfirmedLink(task, attempt)) return;
+): Promise<boolean> {
+  if (!task.reviewRequest || !hasUnconfirmedLink(task, attempt)) return false;
   const reviewRequest = await deps
     .getForge(task.repoSource)
     .getReviewRequest(task.repoFullName, task.reviewRequest.id);
-  if (deps.store.get(task.id) !== task || mentionsWorkItemOf(reviewRequest, task)) return;
+  return !mentionsWorkItemOf(reviewRequest, task);
+}
+
+export async function dropUncorroboratedLink(
+  deps: LinkDeps,
+  task: Task,
+  attempt: LinkingAttempt,
+): Promise<void> {
+  const uncorroborated = await hasUncorroboratedLink(deps, task, attempt);
+  if (deps.store.get(task.id) !== task || !uncorroborated) return;
   unlinkReviewRequest(deps, task);
 }
 
-export function captureProvisionalLink(deps: SchedulerDeps, task: Task, codeStatus: ContainerCodeStatus): boolean {
+export function captureProvisionalLink(deps: LinkDeps, task: Task, codeStatus: ContainerCodeStatus): boolean {
   const found = codeStatus.reviewRequest;
   if (task.reviewRequest || !found || !found.state.toLowerCase().startsWith("open")) return false;
   const alreadyReferenced = deps.store
