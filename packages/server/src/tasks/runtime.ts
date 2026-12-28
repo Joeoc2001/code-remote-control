@@ -1,8 +1,8 @@
 import type { ContainerCodeStatus, InstanceStatus } from "@crc/container-metadata-types";
+import { emitEvent } from "../app-events.js";
 import { CRC_STATE_DIR, loadConfigurations } from "../config.js";
 import {
   broadcastRemoval,
-  broadcastSSE,
   createContainer,
   findManagedContainer,
   getContainerLogTail,
@@ -23,19 +23,19 @@ export const quickPromptStore = new QuickPromptStore(CRC_STATE_DIR);
 export const configTemplateStore = new ConfigTemplateStore(CRC_STATE_DIR);
 
 export function broadcastTaskUpdated(task: Task): void {
-  broadcastSSE("task-updated", task);
+  emitEvent("task-updated", task);
 }
 
 export function broadcastTaskRemoved(id: string): void {
-  broadcastSSE("task-removed", { id });
+  emitEvent("task-removed", { id });
 }
 
 export function broadcastQuickPromptUpdated(prompt: QuickPrompt): void {
-  broadcastSSE("quick-prompt-updated", prompt);
+  emitEvent("quick-prompt-updated", prompt);
 }
 
 export function broadcastQuickPromptRemoved(id: string): void {
-  broadcastSSE("quick-prompt-removed", { id });
+  emitEvent("quick-prompt-removed", { id });
 }
 
 async function fetchContainerMetadata<T>(containerName: string, path: string): Promise<T> {

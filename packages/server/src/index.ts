@@ -1,15 +1,17 @@
 import express from "express";
+import { createServer } from "node:http";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { existsSync, readFileSync } from "node:fs";
 import { router } from "./routes.js";
-import { runHealthChecks, cleanupAll } from "./docker.js";
+import { attachTerminal, openContainerLogLines, runHealthChecks } from "./docker.js";
 import { runTaskSchedulerTick, TASK_TICK_INTERVAL_MS } from "./tasks/scheduler.js";
 import { APPROVAL_POLL_INTERVAL_MS, runApprovalPoll } from "./tasks/approval-poll.js";
 import { schedulerDeps } from "./tasks/runtime.js";
 import { PORT, validateEnvironment, loadConfigurations } from "./config.js";
-import { proxyMiddleware, wsUpgradeHandler } from "./proxy.js";
-import { authMiddleware, isAuthEnabled } from "./auth.js";
+import { authMiddleware, isAuthEnabled, isRequestAuthorized } from "./auth.js";
+import { ConnectionLog, createConnectionsRouter } from "./connection-log.js";
+import { createRealtime } from "./realtime.js";
 
 const HEALTH_CHECK_INTERVAL_MS = 1000;
 const SHUTDOWN_DEADLINE_MS = 25_000;
@@ -27,7 +29,6 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
 
 app.use(authMiddleware);
-app.use(proxyMiddleware);
 app.use(express.json({ limit: "100kb" }));
 
 const clientDistPath = resolve(__dirname, "../../client/dist");
@@ -38,6 +39,9 @@ if (existsSync(indexHtmlPath)) {
   indexHtml = readFileSync(indexHtmlPath, "utf-8");
 }
 
+const connectionLog = new ConnectionLog();
+
+app.use(createConnectionsRouter(connectionLog));
 app.use(router);
 app.all(/^\/api\//, (_req, res) => {
   res.status(404).json({ error: "Not found" });
@@ -105,11 +109,17 @@ async function approvalLoop(): Promise<void> {
 
 void approvalLoop();
 
-const server = app.listen(PORT, () => {
-  console.log(`Code Remote Control server listening on port ${PORT}`);
+const server = createServer(app);
+const realtime = createRealtime(server, {
+  isAuthorized: isRequestAuthorized,
+  attachTerminal,
+  openLogLines: openContainerLogLines,
+  connections: connectionLog,
 });
 
-server.on("upgrade", wsUpgradeHandler);
+server.listen(PORT, () => {
+  console.log(`Code Remote Control server listening on port ${PORT}`);
+});
 
 function shutdown() {
   console.log("Shutting down...");
@@ -117,12 +127,7 @@ function shutdown() {
   if (healthTimer) clearTimeout(healthTimer);
   if (taskTimer) clearTimeout(taskTimer);
   if (approvalTimer) clearTimeout(approvalTimer);
-  cleanupAll();
-  void Promise.all([taskTick, approvalPoll]).then(() => {
-    server.close(() => {
-      process.exit(0);
-    });
-  });
+  void Promise.all([taskTick, approvalPoll, realtime.close()]).then(() => process.exit(0));
   setTimeout(() => process.exit(1), SHUTDOWN_DEADLINE_MS);
 }
 

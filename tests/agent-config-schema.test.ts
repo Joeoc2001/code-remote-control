@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { AGENT_DISPLAY_NAMES, agentKindSchema, configFileSchema, resolveConfigFile } from "@crc/shared";
 
 const base = {
-  root_domain: "example.com",
   git: { email: "bot@example.com", username: "bot" },
 };
 

@@ -20,7 +20,6 @@ export type Route = (request: RecordedRequest) => StubResponse | null;
 export function writeTestConfig(config: Record<string, unknown>): string {
   const path = join(mkdtempSync(join(tmpdir(), "crc-config-")), "environments.json");
   writeFileSync(path, JSON.stringify({
-    root_domain: "test.localhost",
     git: { email: "bot@example.com", username: "bot" },
     configurations: [],
     ...config,

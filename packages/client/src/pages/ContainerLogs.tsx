@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useParams, Link } from "react-router-dom";
 import stripAnsi from "strip-ansi";
+import { openLogs } from "../realtime";
 
 export default function ContainerLogs() {
   const { id } = useParams<{ id: string }>();
@@ -8,44 +9,23 @@ export default function ContainerLogs() {
   const [connected, setConnected] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const logsEndRef = useRef<HTMLDivElement>(null);
-  const eventSourceRef = useRef<EventSource | null>(null);
 
   useEffect(() => {
     if (!id) return;
 
-    const eventSource = new EventSource(`/api/containers/${id}/logs`);
-    eventSourceRef.current = eventSource;
-
-    eventSource.onopen = () => {
-      setConnected(true);
-      setError(null);
-      setLogs([]);
-    };
-
-    eventSource.addEventListener("message", (event) => {
-      try {
-        const data = JSON.parse(event.data);
-        if (data.log) {
-          setLogs((prev) => [...prev, data.log]);
-        }
-      } catch (err) {
-        console.error("Failed to parse log message:", err);
-      }
+    return openLogs(id, {
+      onOpen: () => {
+        setConnected(true);
+        setError(null);
+        setLogs([]);
+      },
+      onLines: (lines) => setLogs((prev) => [...prev, ...lines]),
+      onEnd: () => setConnected(false),
+      onUnavailable: (reason) => {
+        setConnected(false);
+        setError(reason);
+      },
     });
-
-    eventSource.addEventListener("end", () => {
-      eventSource.close();
-      setConnected(false);
-    });
-
-    eventSource.onerror = () => {
-      setConnected(false);
-      setError("Failed to connect to log stream");
-    };
-
-    return () => {
-      eventSource.close();
-    };
   }, [id]);
 
   useEffect(() => {

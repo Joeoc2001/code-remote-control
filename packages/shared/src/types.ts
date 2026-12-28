@@ -158,12 +158,11 @@ export const environmentConfigSchema = configDefaultsSchema.extend({
 export const mergeMethodSchema = z.enum(["merge", "squash", "rebase"]);
 
 export const configFileSchema = configDefaultsSchema.extend({
-  root_domain: z.string(),
   git: gitConfigSchema,
   gitlab_url: z.string().optional(),
   merge_method: mergeMethodSchema.optional(),
   configurations: z.array(environmentConfigSchema),
-});
+}).strict();
 
 export type GitConfig = z.infer<typeof gitConfigSchema>;
 export type MergeMethod = z.infer<typeof mergeMethodSchema>;
@@ -277,7 +276,6 @@ export interface ManagedContainer {
   repoName: string;
   status: string;
   health: ContainerHealth;
-  subdomain: string;
   createdAt: string;
 }
 
@@ -292,7 +290,6 @@ export interface ConfigSummary {
 }
 
 export interface ConfigSummaryFile {
-  root_domain: string;
   configurations: ConfigSummary[];
 }
 
@@ -684,10 +681,34 @@ export function releaseChainStatus(stack: ReleaseMember[], now: Date): ReleaseCh
     : { kind: "ready", sliceSize };
 }
 
-export type SSEEvent =
-  | { type: "container-updated"; data: ManagedContainer }
-  | { type: "container-removed"; data: { id: string } }
-  | { type: "task-updated"; data: Task }
-  | { type: "task-removed"; data: { id: string } }
-  | { type: "quick-prompt-updated"; data: QuickPrompt }
-  | { type: "quick-prompt-removed"; data: { id: string } };
+export interface AppEvents {
+  "container-updated": ManagedContainer;
+  "container-removed": { id: string };
+  "task-updated": Task;
+  "task-removed": { id: string };
+  "quick-prompt-updated": QuickPrompt;
+  "quick-prompt-removed": { id: string };
+}
+
+export interface TerminalSize {
+  cols: number;
+  rows: number;
+}
+
+export type ServerToClientEvents = {
+  [Type in keyof AppEvents]: (payload: AppEvents[Type]) => void;
+} & {
+  "terminal-output": (streamId: number, data: ArrayBuffer | Uint8Array<ArrayBuffer>, received: () => void) => void;
+  "terminal-closed": (streamId: number, reason: string) => void;
+  "log-lines": (streamId: number, lines: string[], received: () => void) => void;
+  "log-ended": (streamId: number) => void;
+};
+
+export interface ClientToServerEvents {
+  "terminal-open": (streamId: number, containerId: string, size: TerminalSize, ack: (error: string | null) => void) => void;
+  "terminal-input": (streamId: number, data: string) => void;
+  "terminal-resize": (streamId: number, size: TerminalSize) => void;
+  "terminal-close": (streamId: number) => void;
+  "logs-open": (streamId: number, containerId: string, ack: (error: string | null) => void) => void;
+  "logs-close": (streamId: number) => void;
+}

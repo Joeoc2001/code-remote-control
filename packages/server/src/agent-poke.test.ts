@@ -37,7 +37,7 @@ describe("agent poke commands", () => {
   it("targets the tmux session the env container starts claude in", () => {
     const entrypoint = readFileSync(join(import.meta.dirname, "..", "..", "..", "docker", "entrypoint.sh"), "utf-8");
     assert.match(entrypoint, /AGENT_SESSION="\$\{CRC_TMUX_SESSION:\?/);
-    assert.match(entrypoint, /tmux attach -t "\$AGENT_SESSION"/);
+    assert.match(entrypoint, /start-agent-session\.sh "\$AGENT_SESSION"/);
     assert.equal(AGENT_TMUX_SESSION, "crc");
   });
 

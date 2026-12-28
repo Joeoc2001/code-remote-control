@@ -46,7 +46,6 @@ const CONTAINER_ID = "c0ffee0000000000";
 const CONTAINER_NAME = "crc-test-c0ffee";
 
 const CONFIG_FILE: ResolvedConfigFile = {
-  root_domain: "example.com",
   git: { email: "bot@example.com", username: "bot" },
   configurations: [{ name: "default", agent: "claude", oauth: { accessToken: "token" } }],
 };
@@ -60,7 +59,6 @@ function makeContainer(id: string, name: string, status = "running"): ManagedCon
     repoName: "acme/widgets",
     status,
     health: { container: "running", agent: "healthy", gpu: "none" },
-    subdomain: name,
     createdAt: RECENT_START,
   };
 }

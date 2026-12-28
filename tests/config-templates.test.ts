@@ -363,7 +363,7 @@ describe("configuration templates", () => {
       }
     });
 
-    test("keeps an unsaved configuration choice across an event-stream reconnect with unchanged data", async () => {
+    test("keeps an unsaved configuration choice across a server restart with unchanged data", async () => {
       const page = await harness.browser.newPage();
       const backend = await installTemplateBackend(page, [SPLIT]);
       await page.route("**/api/quick-prompts**", (route) =>
@@ -385,7 +385,7 @@ describe("configuration templates", () => {
 
         const templateFetches = () => backend.requests.filter((r) => r.method === "GET").length;
         const fetchesBeforeDrop = templateFetches();
-        harness.dropEventStreams();
+        await harness.restartServer();
         const deadline = Date.now() + 15000;
         while (templateFetches() === fetchesBeforeDrop) {
           assert.ok(Date.now() < deadline, "reconnecting did not refetch the templates");

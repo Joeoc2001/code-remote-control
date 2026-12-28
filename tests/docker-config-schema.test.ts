@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { configFileSchema, resolveConfigFile } from "@crc/shared";
 
 const baseConfigFile = {
-  root_domain: "example.com",
   git: { email: "bot@example.com", username: "bot" },
   oauth: { accessToken: "token" },
   configurations: [{ name: "default" }],
@@ -171,5 +170,11 @@ describe("docker block keys", () => {
 
   test("rejects unknown keys on the top-level defaults block", () => {
     assert.throws(() => parseWithDocker({ not_a_docker_field: true }, "top-level"), /not_a_docker_field/);
+  });
+});
+
+describe("top-level configuration keys", () => {
+  test("a leftover root_domain fails loudly instead of being ignored", () => {
+    assert.throws(() => configFileSchema.parse({ ...baseConfigFile, root_domain: "example.com" }), /root_domain/);
   });
 });

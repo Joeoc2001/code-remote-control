@@ -1,11 +1,16 @@
 import { execFileSync } from "node:child_process";
-import { createServer, type Server, type ServerResponse } from "node:http";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { once } from "node:events";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo, Socket } from "node:net";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, type Browser } from "playwright";
-import { TASK_STEPS, type ConfigSummary, type ConfigTemplate, type Task, type TaskStep } from "@crc/shared";
+import { TASK_STEPS, type AppEvents, type ConfigSummary, type ConfigTemplate, type Task, type TaskStep } from "@crc/shared";
+import { emitEvent } from "../../packages/server/src/app-events.ts";
+import { ConnectionLog, type ConnectionRecord } from "../../packages/server/src/connection-log.ts";
+import { createRealtime, type Realtime, type RealtimeDeps } from "../../packages/server/src/realtime.ts";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -63,7 +68,6 @@ const apiStubs: Record<string, unknown> = {
   "/api/configs": { configurations: [{ name: "default", agent: "claude" }] },
   "/api/config-templates": builtInTemplatesFor([{ name: "default" }]),
   "/api/build-info": { buildId: "0000000" },
-  "/api/root-domain": { rootDomain: "example.test" },
   "/api/github/repos": { repos: [] },
   "/api/gitlab/repos": { repos: [], configured: false },
 };
@@ -81,11 +85,10 @@ export interface ClientAppHarness {
   browser: Browser;
   unstubbedRequests: string[];
   sendEvent: (event: string, data: unknown) => void;
-  eventStreamRequests: () => number;
-  refuseEventStreams: (refuse: boolean) => void;
-  hangEventStreams: (hang: boolean) => void;
-  dropEventStreams: () => void;
-  telemetryEntries: () => { sessionId: string; type: string; detail: Record<string, unknown> }[];
+  connections: () => ConnectionRecord[];
+  setReachable: (reachable: boolean) => void;
+  setAuthorized: (authorized: boolean) => void;
+  restartServer: () => Promise<void>;
   setStub: (path: string, response: unknown) => void;
   stop: () => Promise<void>;
 }
@@ -99,50 +102,10 @@ function buildClient(): string {
   return distDir;
 }
 
-function startStubServer(
-  distDir: string,
-  unstubbedRequests: string[],
-  eventStreams: Set<ServerResponse>,
-  stubs: Record<string, unknown>,
-  eventStreamState: { requests: number; refuse: boolean; hang: boolean },
-  telemetry: { sessionId: string; type: string; detail: Record<string, unknown> }[],
-): Promise<{ server: Server; origin: string }> {
-  const server = createServer((req, res) => {
+function createStubServer(distDir: string, unstubbedRequests: string[], stubs: Record<string, unknown>): Server {
+  return createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     const path = url.pathname;
-
-    if (path === "/api/events") {
-      eventStreamState.requests += 1;
-      if (eventStreamState.hang) return;
-      if (eventStreamState.refuse) {
-        res.writeHead(502).end("event stream refused");
-        return;
-      }
-      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
-      res.write(":ok\n\n");
-      eventStreams.add(res);
-      res.on("close", () => eventStreams.delete(res));
-      return;
-    }
-
-    if (path === "/api/ping") {
-      res.writeHead(204).end();
-      return;
-    }
-
-    if (path === "/api/client-telemetry" && req.method === "POST") {
-      const chunks: Buffer[] = [];
-      req.on("data", (chunk: Buffer) => chunks.push(chunk));
-      req.on("end", () => {
-        const batch = JSON.parse(Buffer.concat(chunks).toString()) as {
-          sessionId: string;
-          entries: { type: string; detail: Record<string, unknown> }[];
-        };
-        for (const entry of batch.entries) telemetry.push({ sessionId: batch.sessionId, ...entry });
-        res.writeHead(204).end();
-      });
-      return;
-    }
 
     if (path.startsWith("/api/")) {
       const stub = stubs[path];
@@ -157,33 +120,70 @@ function startStubServer(
 
     const extension = extname(path) || ".html";
     const assetPath = extension === ".html" ? "index.html" : path;
+    const assetFile = join(distDir, assetPath);
+    if (!existsSync(assetFile)) {
+      res.writeHead(404).end();
+      return;
+    }
     res
       .writeHead(200, { "Content-Type": contentTypes[extension] ?? "application/octet-stream" })
-      .end(readFileSync(join(distDir, assetPath)));
-  });
-
-  return new Promise((resolve) => {
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      if (address === null || typeof address === "string") throw new Error("stub server has no port");
-      resolve({ server, origin: `http://127.0.0.1:${address.port}` });
-    });
+      .end(readFileSync(assetFile));
   });
 }
 
-export async function startClientApp(extraStubs: Record<string, unknown> = {}): Promise<ClientAppHarness> {
+export async function startClientApp(
+  extraStubs: Record<string, unknown> = {},
+  streams: Partial<Pick<RealtimeDeps, "attachTerminal" | "openLogLines">> = {},
+): Promise<ClientAppHarness> {
   const distDir = buildClient();
   const unstubbedRequests: string[] = [];
-  const eventStreams = new Set<ServerResponse>();
   const extraConfigs = extraStubs["/api/configs"] as { configurations: ConfigSummary[] } | undefined;
   const stubs = {
     ...apiStubs,
     ...(extraConfigs ? { "/api/config-templates": builtInTemplatesFor(extraConfigs.configurations) } : {}),
     ...extraStubs,
   };
-  const eventStreamState = { requests: 0, refuse: false, hang: false };
-  const telemetry: { sessionId: string; type: string; detail: Record<string, unknown> }[] = [];
-  const { server, origin } = await startStubServer(distDir, unstubbedRequests, eventStreams, stubs, eventStreamState, telemetry);
+  const log = new ConnectionLog();
+  const sockets = new Set<Socket>();
+  let reachable = true;
+  let authorized = true;
+  let server: Server;
+  let realtime: Realtime;
+
+  async function listen(port: number): Promise<void> {
+    server = createStubServer(distDir, unstubbedRequests, stubs);
+    server.on("connection", (socket) => {
+      if (!reachable) {
+        socket.destroy();
+        return;
+      }
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+    });
+    realtime = createRealtime(server, {
+      isAuthorized: () => authorized,
+      attachTerminal: async () => {
+        throw new Error("this harness serves no terminals");
+      },
+      openLogLines: async () => {
+        throw new Error("this harness serves no logs");
+      },
+      ...streams,
+      connections: log,
+    });
+    server.listen(port, "127.0.0.1");
+    await once(server, "listening");
+  }
+
+  async function stopServer(): Promise<void> {
+    const closed = realtime.close();
+    server.closeAllConnections();
+    await closed;
+  }
+
+  await listen(0);
+  const { port } = server!.address() as AddressInfo;
+  const origin = `http://127.0.0.1:${port}`;
   const browser = await chromium.launch();
 
   return {
@@ -191,27 +191,28 @@ export async function startClientApp(extraStubs: Record<string, unknown> = {}): 
     browser,
     unstubbedRequests,
     sendEvent: (event, data) => {
-      if (eventStreams.size === 0) throw new Error("no client is subscribed to /api/events");
-      for (const stream of eventStreams) stream.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      const count = (kind: ConnectionRecord["event"]) => log.recent().filter((record) => record.event === kind).length;
+      if (count("connect") === count("disconnect")) throw new Error("no client is connected");
+      emitEvent(event as keyof AppEvents, data as AppEvents[keyof AppEvents]);
     },
-    eventStreamRequests: () => eventStreamState.requests,
-    refuseEventStreams: (refuse) => {
-      eventStreamState.refuse = refuse;
+    connections: () => log.recent(),
+    setReachable: (next) => {
+      reachable = next;
+      if (!reachable) for (const socket of sockets) socket.destroy();
     },
-    hangEventStreams: (hang) => {
-      eventStreamState.hang = hang;
+    setAuthorized: (next) => {
+      authorized = next;
     },
-    dropEventStreams: () => {
-      for (const stream of eventStreams) stream.destroy();
+    restartServer: async () => {
+      await stopServer();
+      await listen(port);
     },
-    telemetryEntries: () => telemetry,
     setStub: (path, response) => {
       stubs[path] = response;
     },
     stop: async () => {
       await browser.close();
-      server.closeAllConnections();
-      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+      await stopServer();
       rmSync(distDir, { recursive: true, force: true });
     },
   };
