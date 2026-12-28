@@ -1,4 +1,4 @@
-import type { IncomingMessage, Server as HttpServer } from "node:http";
+import type { IncomingMessage, Server as HttpServer, ServerResponse } from "node:http";
 import { finished, type Readable } from "node:stream";
 import { Server, type Socket } from "socket.io";
 import { z } from "zod";
@@ -54,6 +54,17 @@ function isSameOrigin(req: IncomingMessage): boolean {
   const target = `http://${host}`;
   if (host === undefined || !URL.canParse(origin) || !URL.canParse(target)) return false;
   return new URL(origin).hostname === new URL(target).hostname;
+}
+
+function isJsonp(req: IncomingMessage): boolean {
+  return new URL(req.url ?? "", "http://localhost").searchParams.has("j");
+}
+
+function refuseOtherSites(req: IncomingMessage, res: ServerResponse, next: (err?: Error) => void): void {
+  if (isSameOrigin(req) && !isJsonp(req)) return next();
+  res.statusCode = 403;
+  res.end();
+  next(new Error("Refused a request from another site"));
 }
 
 function validateClientEvents(socket: RealtimeSocket): void {
@@ -140,13 +151,14 @@ function recordConnection(socket: RealtimeSocket, connections: ConnectionLog): v
 export function createRealtime(httpServer: HttpServer, deps: RealtimeDeps): Realtime {
   const terminals = new Set<SocketStreams<TerminalAttachment>>();
   const io = new Server<ClientToServerEvents, ServerToClientEvents>(httpServer, {
-    allowRequest: (req, decide) => decide(null, isSameOrigin(req) && deps.isAuthorized(req)),
+    allowRequest: (req, decide) => decide(null, deps.isAuthorized(req)),
     pingInterval: PING_INTERVAL_MS,
     pingTimeout: PING_TIMEOUT_MS,
     connectionStateRecovery: { maxDisconnectionDuration: RECOVERY_WINDOW_MS },
     serveClient: false,
   });
 
+  io.engine.use(refuseOtherSites);
   io.engine.on("connection_error", (err: { req: IncomingMessage; message: string }) => {
     deps.connections.add({
       event: "refused",

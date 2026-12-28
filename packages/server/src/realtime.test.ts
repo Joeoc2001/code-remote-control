@@ -150,6 +150,40 @@ describe("handshake", () => {
   });
 });
 
+describe("requests from another site's page", () => {
+  const polling = "/socket.io/?EIO=4&transport=polling";
+  const status = async (path: string, init?: RequestInit) => {
+    const response = await fetch(`${url}${path}`, init);
+    await response.text();
+    return response.status;
+  };
+
+  it("cannot open a session through JSONP, which carries no Origin", async () => {
+    await start();
+    assert.equal(await status(`${polling}&j=0`, { headers: { "sec-fetch-site": "cross-site" } }), 403);
+    await until(() => connections.recent().length === 1, "the refusal");
+    assert.deepEqual(connections.recent().map(({ event, transport }) => [event, transport]), [["refused", "polling"]]);
+  });
+
+  it("cannot use an existing session", async () => {
+    await start();
+    const handshake = await (await fetch(`${url}${polling}`)).text();
+    const session = `${polling}&sid=${JSON.parse(handshake.slice(1)).sid}`;
+    const post = (origin: string) => status(session, { method: "POST", headers: { origin }, body: "40" });
+
+    assert.equal(await post("https://evil.example"), 403);
+    assert.equal(await post("null"), 403);
+    assert.equal(await status(`${session}&j=0`), 403);
+    assert.deepEqual(connections.recent().filter(({ event }) => event === "connect"), []);
+
+    const upgrade = client({ query: { sid: JSON.parse(handshake.slice(1)).sid }, extraHeaders: { origin: "https://evil.example" } });
+    await once(upgrade as never, "connect_error");
+
+    assert.equal(await post(url), 200);
+    await until(() => connections.recent().some(({ event }) => event === "connect"), "the same-origin session");
+  });
+});
+
 describe("app events", () => {
   it("reach every connected client", async () => {
     await start();
