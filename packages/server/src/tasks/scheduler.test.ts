@@ -6021,15 +6021,168 @@ describe("scheduler: linking the PR/MR while the implement agent is still runnin
     assert.deepEqual(harness.quickPrompts.get(prompt.id)?.reviewRequestIds, ["13"]);
   });
 
-  it("continues with the PR/MR when the container disappears after the link was captured", async () => {
-    const harness = implementing({ snapshot: [makeReviewRequest({ ciState: "running" })] });
+  async function finishOn(harness: ReturnType<typeof implementing>, reviewRequest: Task["reviewRequest"]): Promise<void> {
+    harness.options.instanceStatus = { [CONTAINER_NAME]: instanceStatus("finished", NOW.toISOString()) };
+    harness.options.codeStatus = { [CONTAINER_NAME]: makeCodeStatus(reviewRequest) };
+    await runTaskSchedulerTick(harness.deps);
+    await runTaskSchedulerTick(harness.deps);
+  }
+
+  async function approveLinked(harness: ReturnType<typeof implementing>): Promise<void> {
+    harness.deps.getForge("github").listApprovals = async () => [
+      { id: "12", reference: "#12", headSha: "abc123", fromFork: false, humanApprovedAt: NOW.toISOString() },
+    ];
+    await runApprovalPoll(harness.deps);
+    assert.notEqual(harness.store.get("task-1")?.releaseCandidate, null);
+  }
+
+  it("drops a link captured mid-attempt when the agent finishes without a PR/MR", async () => {
+    const harness = implementing();
+    const prompt = harness.quickPrompts.add("github", "acme/widgets", "Prompt");
+    harness.store.save({ ...harness.store.get("task-1")!, quickPromptId: prompt.id });
+    await runTaskSchedulerTick(harness.deps);
+    assert.deepEqual(harness.store.get("task-1")?.reviewRequest, PR_12);
+
+    await finishOn(harness, null);
+
+    const task = harness.store.get("task-1")!;
+    assert.equal(task.reviewRequest, null);
+    assert.equal(task.phase, "failed");
+    assert.match(task.error ?? "", /finished without opening a PR\/MR/);
+    assert.equal(task.activeContainerId, CONTAINER_ID);
+    assert.deepEqual(harness.quickPrompts.get(prompt.id)?.reviewRequestIds, []);
+    assert.deepEqual(harness.pokes, []);
+  });
+
+  it("keeps the link the agent finished on when its container reports none after the closure notice", async () => {
+    const harness = implementing();
+    await finishOn(harness, PR_12);
+    assert.notEqual(harness.store.get("task-1")?.attempts[0].closureNotice, null);
+    await finishOn(harness, null);
+
+    const task = harness.store.get("task-1")!;
+    assert.deepEqual(task.reviewRequest, PR_12);
+    assert.equal(task.activeContainerId, null);
+    assert.equal(task.error, null);
+  });
+
+  it("drops a link captured mid-attempt when the attempt outlives its lifetime without a PR/MR", async () => {
+    const harness = implementing();
+    await runTaskSchedulerTick(harness.deps);
+    harness.options.codeStatus = { [CONTAINER_NAME]: makeCodeStatus(null) };
+    harness.options.now = new Date(Date.parse(RECENT_START) + ATTEMPT_MAX_LIFETIME_MS);
+    await runTaskSchedulerTick(harness.deps);
+
+    const task = harness.store.get("task-1")!;
+    assert.equal(task.phase, "failed");
+    assert.match(task.error ?? "", /still not finished after 24 hours/);
+    assert.equal(task.reviewRequest, null);
+  });
+
+  const OWN = { id: "13", url: "https://github.com/acme/widgets/pull/13", sourceBranch: "own" };
+  for (const { label, finishedOn } of [
+    { label: "cleared", finishedOn: null },
+    { label: "replaced", finishedOn: OWN },
+  ]) {
+    it(`leaves the release candidates when an approved mid-attempt link is ${label}`, async () => {
+      const harness = implementing();
+      const candidate = (enteredAt: string) => ({ enteredAt, state: "pending" as const, verified: null, landing: null, releasing: null });
+      const linked = (id: string, sourceBranch: string) => ({ id, url: `https://github.com/acme/widgets/pull/${id}`, sourceBranch });
+      harness.store.save(
+        makeLinkedTask({
+          id: "below",
+          phase: "paused",
+          reviewRequest: linked("20", "below"),
+          releaseCandidate: candidate("2026-08-20T09:00:00.000Z"),
+        }),
+      );
+      await runTaskSchedulerTick(harness.deps);
+      await approveLinked(harness);
+      harness.store.save(
+        makeLinkedTask({
+          id: "above",
+          phase: "paused",
+          reviewRequest: linked("21", "above"),
+          releaseCandidate: candidate("2026-08-20T13:00:00.000Z"),
+        }),
+      );
+
+      await finishOn(harness, finishedOn);
+
+      const task = harness.store.get("task-1")!;
+      assert.deepEqual(task.reviewRequest, finishedOn);
+      assert.equal(task.approval, null);
+      assert.equal(task.releaseCandidate, null);
+      assert.equal(task.restack, null);
+      assert.deepEqual(harness.store.get("above")?.restack?.excludeBranches, ["feature"]);
+      assert.equal(harness.store.get("below")?.restack, null);
+      assert.ok(harness.broadcasts.some(({ id, restack }) => id === "above" && restack !== null));
+    });
+  }
+
+  for (const { label, lose, error } of [
+    {
+      label: "disappears",
+      lose: (harness: ReturnType<typeof implementing>) => {
+        harness.deps.getContainer = async () => null;
+      },
+      error: /disappeared unexpectedly/,
+    },
+    {
+      label: "stops",
+      lose: (harness: ReturnType<typeof implementing>) => {
+        harness.deps.getContainer = async () => makeContainer(CONTAINER_ID, CONTAINER_NAME, "exited");
+      },
+      error: /stopped unexpectedly/,
+    },
+  ]) {
+    it(`continues with a PR/MR that mentions the work item when the container ${label}`, async () => {
+      const reviewRequest = makeReviewRequest({ body: "Closes #7", ciState: "running" });
+      const harness = implementing({ snapshot: [reviewRequest], getReviewRequest: async () => reviewRequest });
+      await runTaskSchedulerTick(harness.deps);
+      lose(harness);
+      await runTaskSchedulerTick(harness.deps);
+
+      const task = harness.store.get("task-1")!;
+      assert.deepEqual(task.reviewRequest, PR_12);
+      assert.equal(task.phase, "waiting_ci");
+      assert.match(task.attempts[0].error ?? "", error);
+    });
+
+    it(`drops a PR/MR that does not mention the work item and fails when the container ${label}`, async () => {
+      const harness = implementing({ getReviewRequest: async () => makeReviewRequest() });
+      await runTaskSchedulerTick(harness.deps);
+      await approveLinked(harness);
+      lose(harness);
+      await runTaskSchedulerTick(harness.deps);
+
+      const task = harness.store.get("task-1")!;
+      assert.equal(task.reviewRequest, null);
+      assert.equal(task.releaseCandidate, null);
+      assert.equal(task.phase, "failed");
+      assert.match(task.error ?? "", /did not open a PR\/MR/);
+    });
+  }
+
+  it("keeps the attempt open until the forge can say whether a lost container's link is corroborated", async () => {
+    const harness = implementing({
+      getReviewRequest: async () => {
+        throw new Error("forge is down");
+      },
+    });
     await runTaskSchedulerTick(harness.deps);
     harness.deps.getContainer = async () => null;
     await runTaskSchedulerTick(harness.deps);
 
     const task = harness.store.get("task-1")!;
-    assert.equal(task.phase, "waiting_ci");
-    assert.equal(task.attempts[0].error, "Agent container disappeared unexpectedly");
+    assert.deepEqual(task.reviewRequest, PR_12);
+    assert.equal(task.activeContainerId, CONTAINER_ID);
+    assert.equal(task.error, "forge is down");
+
+    harness.deps.getForge("github").getReviewRequest = async () => makeReviewRequest();
+    await runTaskSchedulerTick(harness.deps);
+    assert.equal(harness.store.get("task-1")?.reviewRequest, null);
+    assert.equal(harness.store.get("task-1")?.phase, "failed");
   });
 
   it("lets the approval poll cover the PR/MR while the implement agent is still running", async () => {
@@ -6337,6 +6490,38 @@ describe("scheduler: watched repos", () => {
       assert.deepEqual(watchedTasks(harness).map((task) => task.reviewRequest?.id), ["12"]);
     });
   });
+
+  for (const ending of ["finishes without a PR/MR", "loses its container"] as const) {
+    it(`gives a PR/MR its own task when the implement agent that had it checked out ${ending}`, async () => {
+      const harness = makeHarness({
+        tasks: [makeImplementingTask()],
+        containers: [makeContainer(CONTAINER_ID, CONTAINER_NAME)],
+        instanceStatus: { [CONTAINER_NAME]: instanceStatus("working", NOW.toISOString()) },
+        codeStatus: { [CONTAINER_NAME]: makeCodeStatus(PR_12) },
+        snapshot: [CANDIDATE],
+        getReviewRequest: async () => CANDIDATE,
+      });
+      watch(harness);
+      await tickUntilSettled(harness);
+      assert.deepEqual(harness.store.get("task-1")?.reviewRequest, PR_12);
+      assert.deepEqual(watchedTasks(harness), []);
+
+      if (ending === "loses its container") {
+        harness.deps.getContainer = async () => null;
+      } else {
+        const codeStatus = makeCodeStatus(null);
+        codeStatus.branch = "own";
+        harness.options.instanceStatus = { [CONTAINER_NAME]: instanceStatus("finished", NOW.toISOString()) };
+        harness.options.codeStatus = { [CONTAINER_NAME]: codeStatus };
+      }
+      await tickAt(harness, 2 * WATCH_SETTLE_MS);
+      await tickAt(harness, 3 * WATCH_SETTLE_MS);
+
+      assert.equal(harness.store.get("task-1")?.reviewRequest, null);
+      assert.equal(harness.store.get("task-1")?.phase, "failed");
+      assert.deepEqual(watchedTasks(harness).map((task) => task.reviewRequest?.id), ["12"]);
+    });
+  }
 
   it("does not spawn when the watch is removed or paused, or the PR/MR attached, during the checks", async () => {
     for (const interfere of [

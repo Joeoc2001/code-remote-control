@@ -1,8 +1,7 @@
 import type { ContainerCodeStatus } from "@crc/container-metadata-types";
-import { mentionedWorkItems } from "../forge/mentions.js";
 import type { RepoReviewRequest, Task, WatchedRepo } from "../types.js";
 import { findMissingConfig, makeNewTask } from "./new-task.js";
-import { captureProvisionalLink, isSameRepo, referencesReviewRequest } from "./review-request-link.js";
+import { captureProvisionalLink, isSameRepo, mentionsWorkItemOf, referencesReviewRequest } from "./review-request-link.js";
 import type { SchedulerDeps, TickLookups } from "./scheduler.js";
 import type { WatchedRepoPatch } from "./watched-repo-store.js";
 
@@ -24,10 +23,6 @@ function tasksInRepo(deps: SchedulerDeps, watch: WatchedRepo): Task[] {
 
 function mayStillOpenReviewRequest(task: Task): boolean {
   return task.phase !== "merged" && (task.reviewRequest === null || task.activeStep === "implement");
-}
-
-function mentionsWorkItemOf(candidate: RepoReviewRequest, task: Task): boolean {
-  return task.workItem !== null && mentionedWorkItems(candidate, [task.workItem]).length > 0;
 }
 
 function hasProvisionalLink(task: Task, candidate: RepoReviewRequest): boolean {

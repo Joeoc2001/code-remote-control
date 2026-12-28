@@ -40,7 +40,12 @@ import type { TaskStore } from "./store.js";
 import { approvalCoversHead, withdrawApproval } from "./approval.js";
 import { findMissingConfig, findUnfinishedInstance, makeNewTask } from "./new-task.js";
 import type { QuickPromptStore } from "./quick-prompt-store.js";
-import { captureFinishedAttemptLink, captureProvisionalLink, updateQuickPrompt } from "./review-request-link.js";
+import {
+  captureFinishedAttemptLink,
+  captureProvisionalLink,
+  dropUncorroboratedLink,
+  updateQuickPrompt,
+} from "./review-request-link.js";
 import { phaseAfterMerge } from "./resume.js";
 import { checkWatchedRepos } from "./watched-repos.js";
 import type { WatchedRepoStore } from "./watched-repo-store.js";
@@ -395,6 +400,8 @@ async function evaluateActiveAgent(deps: SchedulerDeps, task: Task): Promise<"se
 
   const container = await deps.getContainer(containerId);
   if (!container) {
+    await dropUncorroboratedLink(deps, task, attempt);
+    if (deps.store.get(task.id) !== task) return "settle";
     finishAttempt(deps, task, attempt, "Agent container disappeared unexpectedly");
     saveTask(deps, task);
     return "evaluate";
@@ -405,6 +412,8 @@ async function evaluateActiveAgent(deps: SchedulerDeps, task: Task): Promise<"se
   }
 
   if (container.status !== "running") {
+    await dropUncorroboratedLink(deps, task, attempt);
+    if (deps.store.get(task.id) !== task) return "settle";
     await captureAttemptLog(deps, task, attemptIndex, containerId);
     await deps.removeContainer(containerId);
     finishAttempt(deps, task, attempt, `Agent container stopped unexpectedly (status: ${container.status})`);
