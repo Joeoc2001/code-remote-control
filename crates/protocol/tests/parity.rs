@@ -117,6 +117,17 @@ fn release_state_functions_match_typescript() {
     }
 }
 
+fn without_nulls(value: Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let set = fields.into_iter().filter(|(_, field)| !field.is_null());
+            set.map(|(key, field)| (key, without_nulls(field))).collect()
+        }
+        Value::Array(items) => items.into_iter().map(without_nulls).collect(),
+        scalar => scalar,
+    }
+}
+
 fn resolved_to_json(config: &ResolvedEnvironmentConfig) -> Value {
     let mut out = json!({ "name": config.name, "agent": config.agent.kind() });
     let mut set = |key: &str, value: Option<Value>| {
@@ -125,7 +136,7 @@ fn resolved_to_json(config: &ResolvedEnvironmentConfig) -> Value {
         }
     };
     set("env", config.env.as_ref().map(|env| json!(env)));
-    set("docker", config.docker.as_ref().map(|docker| json!(docker)));
+    set("docker", config.docker.as_ref().map(|docker| without_nulls(json!(docker))));
     match &config.agent {
         ResolvedAgent::Claude { oauth, claude } => {
             set("oauth", Some(json!(oauth)));

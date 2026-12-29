@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use chrono::Utc;
 use crc_protocol::time::iso;
 use crc_protocol::{AppEvent, RemovedId, RepoRef, Task, release_candidate_stack};
@@ -19,6 +19,26 @@ pub fn read_if_present(path: &Path) -> anyhow::Result<Option<String>> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err).with_context(|| format!("Could not read {}", path.display())),
     }
+}
+
+pub fn load_state<T: Default>(
+    state_dir: &Path,
+    file_name: &str,
+    kind: &str,
+    parse: impl FnOnce(Value) -> Result<T, String>,
+) -> anyhow::Result<(PathBuf, T)> {
+    fs::create_dir_all(state_dir).with_context(|| format!("Could not create {}", state_dir.display()))?;
+    let path = state_dir.join(file_name);
+    let Some(raw) = read_if_present(&path)? else { return Ok((path, T::default())) };
+    let stored =
+        serde_json::from_str(&raw).with_context(|| format!("{kind} store file {} is not JSON", path.display()))?;
+    let state = parse(stored).map_err(|err| anyhow!("{kind} store file {} is malformed: {err}", path.display()))?;
+    Ok((path, state))
+}
+
+pub fn read_items<T>(stored: Value, read: impl Fn(Value) -> Option<T>) -> Option<Vec<T>> {
+    let Value::Array(items) = stored else { return None };
+    items.into_iter().map(read).collect()
 }
 
 pub fn write_state_file(path: &Path, contents: &impl Serialize) {

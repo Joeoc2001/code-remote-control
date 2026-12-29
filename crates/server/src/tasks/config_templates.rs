@@ -1,7 +1,5 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, anyhow};
 use crc_protocol::{ConfigByStep, ConfigTemplate};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -9,7 +7,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::tasks::quick_prompt_store::is_complete_config_by_step;
-use crate::tasks::store::{read_if_present, write_state_file};
+use crate::tasks::store::{load_state, read_items, write_state_file};
 
 pub const BUILT_IN_TEMPLATE_PREFIX: &str = "builtin:";
 
@@ -38,23 +36,11 @@ pub struct ConfigTemplateStore {
 
 impl ConfigTemplateStore {
     pub fn open(state_dir: &Path) -> anyhow::Result<Self> {
-        fs::create_dir_all(state_dir).with_context(|| format!("Could not create {}", state_dir.display()))?;
-        let path = state_dir.join("config-templates.json");
-        let mut templates = Vec::new();
-        if let Some(raw) = read_if_present(&path)? {
-            let parsed: Value = serde_json::from_str(&raw)
-                .with_context(|| format!("Configuration-template store file {} is not JSON", path.display()))?;
-            let read = match parsed {
-                Value::Array(items) => items.into_iter().map(read_template).collect::<Option<Vec<_>>>(),
-                _ => None,
-            };
-            templates = read.ok_or_else(|| {
-                anyhow!(
-                    "Configuration-template store file {} is malformed: expected an array of templates with id, name and a configuration for every step",
-                    path.display()
-                )
-            })?;
-        }
+        let (path, templates) = load_state(state_dir, "config-templates.json", "Configuration-template", |stored| {
+            read_items(stored, read_template).ok_or_else(|| {
+                "expected an array of templates with id, name and a configuration for every step".to_string()
+            })
+        })?;
         Ok(ConfigTemplateStore { templates: Mutex::new(templates), path })
     }
 
@@ -125,6 +111,8 @@ pub fn find_template(store: &ConfigTemplateStore, config_names: &[String], id: &
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use serde_json::json;
     use tempfile::{TempDir, tempdir};
 

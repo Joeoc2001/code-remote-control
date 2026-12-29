@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use super::harness::{Harness, option};
-use super::text::{is_js_whitespace, js_trim, write_file};
+use super::text::write_file;
 use super::{read_stdin, run_dir, write_stdout};
 
 const MAX_UTF16_LENGTH: usize = 500;
@@ -20,11 +20,11 @@ pub fn run_hook(args: &[&str]) -> Result<()> {
 }
 
 fn task_description_for(prompt: Option<&Value>, resume_prompt: Option<&str>) -> Option<String> {
-    let trimmed = js_trim(prompt.and_then(Value::as_str).unwrap_or_default());
+    let trimmed = prompt.and_then(Value::as_str).unwrap_or_default().trim();
     if trimmed.is_empty() || resume_prompt == Some(trimmed) {
         return None;
     }
-    let words: Vec<&str> = trimmed.split(is_js_whitespace).filter(|word| !word.is_empty()).collect();
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
     Some(first_utf16_units(&words.join(" ")))
 }
 

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::background_tasks::{BackgroundTask, read_pending_background_tasks};
 use super::harness::{Harness, HookPayload};
 use super::instance_status::{instance_status_path, write_instance_status};
-use super::text::{js_trim, parse_json, write_file};
+use super::text::{parse_json, write_file};
 use super::{env_non_empty, read_stdin, run_dir, write_stdout};
 use crate::uri::encode_uri_component;
 
@@ -187,7 +187,7 @@ impl GitHygiene {
 
     fn run(&self, command: &str, args: &[&str]) -> String {
         let output = Command::new(command).args(args).current_dir(&self.workspace).stdin(Stdio::null()).output();
-        output.map_or_else(|_| String::new(), |output| js_trim(&String::from_utf8_lossy(&output.stdout)).to_owned())
+        output.map_or_else(|_| String::new(), |output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
 
     fn run_json<T: DeserializeOwned>(&self, command: &str, args: &[&str]) -> Option<T> {

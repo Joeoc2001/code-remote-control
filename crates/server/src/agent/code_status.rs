@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::is_material::read_is_material_change;
 use super::task_description::TASK_DESCRIPTION_FILE;
-use super::text::{js_trim, parse_json, read_optional};
+use super::text::{parse_json, read_optional};
 use super::{DEFAULT_RUN_DIR, env_non_empty};
 
 const WORKSPACE_DIR: &str = "/workspace";
@@ -127,11 +127,11 @@ fn run_command(command: &str, args: &[&str]) -> Result<String> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("Command failed: {command} {}\n{stderr}", args.join(" "));
     }
-    Ok(js_trim(&String::from_utf8_lossy(&output.stdout)).to_owned())
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 fn read_trimmed(path: &Path) -> Result<Option<String>> {
-    Ok(read_optional(path)?.map(|raw| js_trim(&raw).to_owned()).filter(|text| !text.is_empty()))
+    Ok(read_optional(path)?.map(|raw| raw.trim().to_owned()).filter(|text| !text.is_empty()))
 }
 
 fn parse_repo_info(remote_url: &str) -> Option<(String, String)> {

@@ -1,8 +1,8 @@
-use std::fs;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use crc_protocol::time::parse_iso;
 use crc_protocol::{AppEvent, ConfigByStep, RemovedId, RepoRef, WatchedRepo};
 use indexmap::IndexMap;
@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::event_bus::EventBus;
 use crate::tasks::quick_prompt_store::is_complete_config_by_step;
-use crate::tasks::store::{read_if_present, write_state_file};
+use crate::tasks::store::{load_state, read_items, write_state_file};
 use crate::validation::repo_name_error;
 
 pub fn repo_of(watch: &WatchedRepo) -> RepoRef {
@@ -37,30 +37,14 @@ pub struct WatchedRepoStore {
 
 impl WatchedRepoStore {
     pub fn open(state_dir: &Path, events: Arc<EventBus>) -> anyhow::Result<Self> {
-        fs::create_dir_all(state_dir).with_context(|| format!("Could not create {}", state_dir.display()))?;
-        let path = state_dir.join("watched-repos.json");
-        let mut watches: Vec<WatchedRepo> = Vec::new();
-        if let Some(raw) = read_if_present(&path)? {
-            let parsed: Value = serde_json::from_str(&raw)
-                .with_context(|| format!("Watched-repo store file {} is not JSON", path.display()))?;
-            let read = match parsed {
-                Value::Array(items) => items.into_iter().map(read_watch).collect::<Option<Vec<_>>>(),
-                _ => None,
-            };
-            let Some(read) = read else {
-                bail!("Watched-repo store file {} is malformed: expected an array of watched repos", path.display());
-            };
-            for watch in read {
-                if watches.iter().any(|other| repo_of(other) == repo_of(&watch)) {
-                    bail!(
-                        "Watched-repo store file {} is malformed: {} is watched more than once",
-                        path.display(),
-                        watch.repo_full_name
-                    );
-                }
-                watches.push(watch);
+        let (path, watches) = load_state(state_dir, "watched-repos.json", "Watched-repo", |stored| {
+            let watches = read_items(stored, read_watch).ok_or("expected an array of watched repos")?;
+            let mut repos = HashSet::new();
+            match watches.iter().find(|watch| !repos.insert(repo_of(watch))) {
+                Some(repeated) => Err(format!("{} is watched more than once", repeated.repo_full_name)),
+                None => Ok(watches),
             }
-        }
+        })?;
         Ok(WatchedRepoStore { watches: Mutex::new(watches), path, events })
     }
 

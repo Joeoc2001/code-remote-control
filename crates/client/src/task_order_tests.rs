@@ -37,7 +37,7 @@ fn puts_failed_tasks_first_then_tasks_waiting_for_approval_then_everything_else(
         TaskPhase::Failed,
         TaskPhase::Paused,
     ]
-    .map(|phase| make_task(phase.as_str(), phase, CREATED_AT));
+    .map(|phase| make_task(phase.into_str(), phase, CREATED_AT));
     assert_eq!(
         ids(sort_tasks(&tasks)),
         ["failed", "waiting_approval", "spawning", "agent_running", "waiting_ci", "merging", "merged", "paused"]
