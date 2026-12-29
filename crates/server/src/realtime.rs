@@ -129,7 +129,7 @@ impl Realtime {
 
     pub async fn forward(&self, mut events: UnboundedReceiver<AppEvent>) {
         while let Some(event) = events.recv().await {
-            let encoded = encode(&ServerMessage::App(event));
+            let encoded = encode(&ServerMessage::App(Box::new(event)));
             for peer in self.shared.peers.lock().values() {
                 peer.send_encoded(encoded.clone());
             }

@@ -308,7 +308,7 @@ pub fn watch_connection_state(on_state: impl Fn(ConnectionState) + 'static) -> L
 pub fn subscribe_to_events(on_event: impl Fn(AppEvent) + 'static, on_reconnect: impl Fn() + 'static) -> Listener {
     Listener::new(&use_connection(), move |notice| match notice {
         Notice::Connected => on_reconnect(),
-        Notice::Message(ServerMessage::App(event)) => on_event(event.clone()),
+        Notice::Message(ServerMessage::App(event)) => on_event((**event).clone()),
         Notice::NotConnected | Notice::Message(_) => {}
     })
 }

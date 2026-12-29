@@ -74,7 +74,7 @@ pub enum ClientMessage {
 #[serde(tag = "type", rename_all = "kebab-case", rename_all_fields = "camelCase")]
 pub enum ServerMessage {
     Heartbeat,
-    App(AppEvent),
+    App(Box<AppEvent>),
     TerminalOpened {
         stream_id: StreamId,
     },
@@ -178,7 +178,7 @@ mod tests {
         for (message, wire) in [
             (ServerMessage::Heartbeat, json!({ "type": "heartbeat" })),
             (
-                ServerMessage::App(AppEvent::TaskRemoved(RemovedId { id: "t".into() })),
+                ServerMessage::App(Box::new(AppEvent::TaskRemoved(RemovedId { id: "t".into() }))),
                 json!({ "type": "app", "event": "task-removed", "payload": { "id": "t" } }),
             ),
             (ServerMessage::TerminalOpened { stream_id: 1 }, json!({ "type": "terminal-opened", "streamId": 1 })),
