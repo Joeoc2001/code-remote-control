@@ -2,7 +2,9 @@ import { Fragment, useState, useEffect, useCallback, useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
 import { releaseChainStatus } from "../types";
 import type { Task } from "../types";
-import { fetchTasks, subscribeToEvents, deleteMergedTasks, releaseCandidatesNow } from "../api";
+import { fetchTasks, deleteMergedTasks, releaseCandidatesNow } from "../api";
+import { subscribeToEvents } from "../realtime";
+import ConnectionBanner from "../components/ConnectionBanner";
 import Header from "../components/Header";
 import TaskCard from "../components/TaskCard";
 import NewTaskModal from "../components/NewTaskModal";
@@ -24,7 +26,6 @@ export default function Tasks() {
   const [showDeleteMergedModal, setShowDeleteMergedModal] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [connected, setConnected] = useState(true);
   const [searchParams, setSearchParams] = useSearchParams();
   const repos = useMemo(() => taskRepos(tasks), [tasks]);
   const selectedRepoKey = searchParams.get("repo");
@@ -84,7 +85,6 @@ export default function Tasks() {
       onTaskUpdated: upsertTask,
       onTaskRemoved: removeTask,
       onReconnect: loadTasks,
-      onConnectionError: setConnected,
     });
     return unsubscribe;
   }, [loadTasks, upsertTask, removeTask]);
@@ -154,11 +154,7 @@ export default function Tasks() {
           </>
         }
       />
-      {!connected && (
-        <div className="bg-amber-900/40 border-b border-amber-700/60 px-4 py-2 text-center text-amber-200 text-sm">
-          Connection lost — reconnecting...
-        </div>
-      )}
+      <ConnectionBanner />
       <main className="max-w-7xl mx-auto px-4 py-8">
         {loading ? (
           <div className="flex justify-center py-20">

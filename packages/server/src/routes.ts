@@ -2,25 +2,20 @@ import { Router } from "express";
 import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CRC_STATE_DIR, loadConfigurations } from "./config.js";
+import { loadConfigurations } from "./config.js";
 import {
   listContainers,
   getContainer,
   createContainer,
   removeContainer,
-  getContainerLogStream,
+  openContainerLogLines,
   CONTAINER_METADATA_INTERNAL_PORT,
-  addSSEClient,
-  removeSSEClient,
   broadcastRemoval,
   pullLatestImage,
 } from "./docker.js";
 import { getForge } from "./forge/index.js";
 import { fetchRepos as fetchGitHubRepos } from "./forge/github.js";
 import { fetchRepos as fetchGitLabRepos, isGitLabConfigured } from "./forge/gitlab.js";
-import { createClientTelemetryRouter } from "./client-telemetry.js";
-import { ClientTelemetryStore } from "./client-telemetry-store.js";
-import { EVENT_STREAM_HEARTBEAT_MS, createEventStreamRouter } from "./event-stream.js";
 import { createConfigTemplatesRouter } from "./tasks/config-template-routes.js";
 import { createQuickPromptsRouter } from "./tasks/quick-prompt-routes.js";
 import { tasksRouter } from "./tasks/routes.js";
@@ -39,21 +34,6 @@ import type { ContainerCodeStatus, InstanceStatus } from "@crc/container-metadat
 export const router = Router();
 
 router.use(tasksRouter);
-router.use(
-  createClientTelemetryRouter({
-    store: new ClientTelemetryStore(CRC_STATE_DIR),
-    now: () => Date.now(),
-    log: (line) => console.log(line),
-  }),
-);
-router.use(
-  createEventStreamRouter({
-    addClient: addSSEClient,
-    removeClient: removeSSEClient,
-    log: (line) => console.log(line),
-    heartbeatMs: EVENT_STREAM_HEARTBEAT_MS,
-  }),
-);
 router.use(
   createQuickPromptsRouter({
     quickPrompts: quickPromptStore,
@@ -326,19 +306,14 @@ router.get("/api/containers/:id/logs", async (req, res) => {
       res.status(400).json({ error: "Invalid container ID" });
       return;
     }
-    const stream = await getContainerLogStream(id);
+    const stream = await openContainerLogLines(id);
 
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache");
     res.setHeader("Connection", "keep-alive");
     res.flushHeaders();
-    stream.on("data", (chunk: Buffer) => {
-      const lines = chunk.toString("utf-8").split("\n");
-      for (const line of lines) {
-        if (line.trim()) {
-          res.write(`data: ${JSON.stringify({ log: line })}\n\n`);
-        }
-      }
+    stream.on("data", (lines: string[]) => {
+      for (const line of lines) res.write(`data: ${JSON.stringify({ log: line })}\n\n`);
     });
 
     stream.on("end", () => {
@@ -346,16 +321,12 @@ router.get("/api/containers/:id/logs", async (req, res) => {
       res.end();
     });
 
-    stream.on("error", () => {
+    stream.on("error", (err) => {
+      console.error("Container log stream failed:", err);
       res.end();
     });
 
-    req.on("close", () => {
-      stream.removeAllListeners();
-      if ("destroy" in stream && typeof stream.destroy === "function") {
-        stream.destroy();
-      }
-    });
+    req.on("close", () => stream.destroy());
   } catch (err) {
     console.error("Error streaming logs:", err);
     res.status(500).json({ error: "Failed to stream logs" });
@@ -442,23 +413,12 @@ router.get("/api/configs", async (_req, res) => {
   try {
     const configs = await loadConfigurations();
     const summary: ConfigSummaryFile = {
-      root_domain: configs.root_domain,
       configurations: configs.configurations.map((c) => ({ name: c.name, agent: c.agent })),
     };
     res.json(summary);
   } catch (err) {
     console.error("Error loading configs:", err);
     res.status(500).json({ error: "Failed to load configurations" });
-  }
-});
-
-router.get("/api/root-domain", async (_req, res) => {
-  try {
-    const configs = await loadConfigurations();
-    res.json({ rootDomain: configs.root_domain || undefined });
-  } catch (err) {
-    console.error("Error loading root domain:", err);
-    res.status(500).json({ error: "Failed to load root domain" });
   }
 });
 

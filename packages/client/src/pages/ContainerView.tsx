@@ -1,10 +1,10 @@
 import { useParams, Link, useNavigate } from "react-router-dom";
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { AGENT_DISPLAY_NAMES, type ManagedContainer, type ContainerCodeStatus } from "../types";
-import { fetchIframeDomain, fetchContainerCodeStatus, fetchContainerInstanceStatus, deleteContainer, recordTelemetry } from "../api";
-import { parseTerminalTelemetry } from "../terminalTelemetry";
+import { fetchContainerCodeStatus, fetchContainerInstanceStatus, deleteContainer } from "../api";
 import usePolledContainerData from "../hooks/usePolledContainerData";
 import InstanceStatusBadge from "../components/InstanceStatusBadge";
+import Terminal from "../components/Terminal";
 
 const BASE = "/api";
 const INSTANCE_STATUS_REFRESH_INTERVAL_MS = 5000;
@@ -13,7 +13,6 @@ export default function ContainerView() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const [container, setContainer] = useState<ManagedContainer | null>(null);
-  const [rootDomain, setRootDomain] = useState<string | undefined>(undefined);
   const [codeStatus, setCodeStatus] = useState<ContainerCodeStatus | null>(null);
   const [metadataOpen, setMetadataOpen] = useState(false);
   const [metadataError, setMetadataError] = useState<string | null>(null);
@@ -22,9 +21,6 @@ export default function ContainerView() {
   const [killing, setKilling] = useState(false);
   const currentTaskTitle = codeStatus?.currentTaskDescription?.trim() || "No current task";
   const activeReviewRequest = codeStatus?.reviewRequest?.url ? codeStatus.reviewRequest : null;
-
-  const terminalFrame = useRef<HTMLIFrameElement>(null);
-  const terminalUrl = container ? `https://${container.subdomain}.${rootDomain}/` : null;
 
   const polledContainers = useMemo(() => (container ? [container] : []), [container]);
   const [instanceStatusByContainerId, refreshInstanceStatus] = usePolledContainerData(
@@ -70,14 +66,10 @@ export default function ContainerView() {
 
     async function fetchData() {
       try {
-        const [res, domain] = await Promise.all([
-          fetch(`${BASE}/containers/${id}`),
-          fetchIframeDomain(),
-        ]);
+        const res = await fetch(`${BASE}/containers/${id}`);
         if (!res.ok) throw new Error("Failed to fetch container");
         const data = await res.json();
         setContainer(data);
-        setRootDomain(domain);
         setError(null);
         if (id) {
           await refreshCodeStatus(id);
@@ -112,19 +104,6 @@ export default function ContainerView() {
       cancelled = true;
     };
   }, [id]);
-
-  useEffect(() => {
-    if (terminalUrl === null) return;
-    const terminalOrigin = new URL(terminalUrl).origin;
-    const onMessage = (event: MessageEvent) => {
-      const frameWindow = terminalFrame.current?.contentWindow;
-      if (!frameWindow) return;
-      const entry = parseTerminalTelemetry(event, terminalOrigin, frameWindow);
-      if (entry !== null) recordTelemetry(entry.type, entry.detail);
-    };
-    window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, [terminalUrl]);
 
   useEffect(() => {
     void refreshInstanceStatus(polledContainers);
@@ -237,12 +216,7 @@ export default function ContainerView() {
               </>
             )}
           </section>
-          <iframe
-            ref={terminalFrame}
-            src={terminalUrl ?? undefined}
-            className="flex-1 w-full border-none"
-            title="Container Web View"
-          />
+          <Terminal key={container.id} containerId={container.id} />
         </>
       )}
     </div>

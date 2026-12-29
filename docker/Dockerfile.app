@@ -1,3 +1,12 @@
+FROM node:22-alpine AS font
+ARG NERD_FONT_VERSION
+
+RUN apk add --no-cache woff2 \
+  && wget -O /tmp/nerdfont.zip "https://github.com/ryanoasis/nerd-fonts/releases/download/v${NERD_FONT_VERSION:?}/JetBrainsMono.zip" \
+  && unzip -o -j /tmp/nerdfont.zip JetBrainsMonoNerdFontMono-Regular.ttf -d /fonts \
+  && woff2_compress /fonts/JetBrainsMonoNerdFontMono-Regular.ttf \
+  && rm /tmp/nerdfont.zip /fonts/JetBrainsMonoNerdFontMono-Regular.ttf
+
 FROM node:22-alpine AS build
 ARG BUILD_ID=unknown
 
@@ -20,6 +29,7 @@ COPY packages/shared/ ./packages/shared/
 COPY packages/container-metadata-types/ ./packages/container-metadata-types/
 COPY packages/client/ ./packages/client/
 COPY packages/server/ ./packages/server/
+COPY --from=font /fonts/ ./packages/client/public/fonts/
 
 RUN echo "{\"buildId\":\"${BUILD_ID}\"}" > packages/server/build-info.json
 

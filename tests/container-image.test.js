@@ -1,6 +1,7 @@
 const { test, describe } = require("node:test");
 const assert = require("node:assert/strict");
-const { execFileSync } = require("node:child_process");
+const { execFileSync, spawn } = require("node:child_process");
+const { once } = require("node:events");
 const { readFileSync } = require("node:fs");
 const path = require("node:path");
 
@@ -144,8 +145,57 @@ describe("env container wiring", () => {
     assert.equal(execFileSync("bash", ["-c", script], { env: { PATH: process.env.PATH, CRC_TMUX_SESSION: "crc" } }).toString().trim(), "crc");
   });
 
-  test("ttyd does not prompt before the watchdog reloads a live terminal", () => {
-    assert.match(entrypoint, /^ttyd [^\n]*(?:\\\n[^\n]*)*-t disableLeaveAlert=true/m);
+  test("the image serves no web terminal of its own", () => {
+    assert.doesNotMatch(entrypoint, /ttyd/);
+    assert.doesNotMatch(dockerfile, /ttyd/i);
+  });
+
+  describe("once the session has started", () => {
+    const supervision = entrypoint.slice(entrypoint.indexOf('echo "Starting container metadata server..."'));
+
+    function supervise(metadataServer) {
+      const script = `set -e\ntsx() { ${metadataServer}; }\n${supervision}`;
+      return spawn("bash", ["-c", script], { stdio: ["ignore", "pipe", "pipe"] });
+    }
+
+    async function exitOf(child) {
+      let stderr = "";
+      child.stderr.on("data", (chunk) => (stderr += chunk));
+      const [code] = await once(child, "close");
+      return { code, stderr };
+    }
+
+    test("the metadata server starts only after the agent session", () => {
+      assert.ok(entrypoint.indexOf('/opt/crc/start-agent-session.sh "$AGENT_SESSION"') < entrypoint.indexOf("tsx /opt/crc/"));
+    });
+
+    test("the container blocks for as long as the metadata server runs, and stops on SIGTERM", async () => {
+      const child = supervise("exec sleep 30");
+      const exit = exitOf(child);
+      const outcome = await Promise.race([exit, new Promise((resolve) => setTimeout(resolve, 500, "still running"))]);
+      assert.equal(outcome, "still running");
+      child.kill("SIGTERM");
+      assert.equal((await exit).code, 143);
+    });
+
+    for (const status of [0, 7]) {
+      test(`the container fails loudly when the metadata server exits with status ${status}`, async () => {
+        const { code, stderr } = await exitOf(supervise(`exit ${status}`));
+        assert.equal(code, 1);
+        assert.match(stderr, new RegExp(`metadata server exited with status ${status}`));
+      });
+    }
+  });
+
+  test("the app image ships the terminal font at the URL the client loads", () => {
+    const appDockerfile = readFileSync(path.join(repoRoot, "docker", "Dockerfile.app"), "utf-8");
+    const css = readFileSync(path.join(repoRoot, "packages", "client", "src", "index.css"), "utf-8");
+    const [, fontName] = css.match(/url\("\/fonts\/([^"]+)\.woff2"\)/);
+
+    assert.ok(appDockerfile.includes(`woff2_compress /fonts/${fontName}.ttf`));
+    assert.match(appDockerfile, /COPY --from=font \/fonts\/ \.\/packages\/client\/public\/fonts\//);
+    assert.ok(appDockerfile.includes("${NERD_FONT_VERSION:?}"));
+    assert.equal(workflow.match(/NERD_FONT_VERSION=\$\{\{ env\.NERD_FONT_VERSION \}\}/g).length, 2);
   });
 
   test("the entrypoint no longer launches claude itself", () => {

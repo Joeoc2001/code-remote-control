@@ -1,6 +1,6 @@
 import Dockerode from "dockerode";
 import crypto from "node:crypto";
-import { PassThrough } from "node:stream";
+import type { Readable } from "node:stream";
 import tar from "tar-stream";
 import type {
   ManagedContainer,
@@ -10,6 +10,7 @@ import type {
   ResolvedConfigFile,
   DockerConfig,
   TaskContainer,
+  TerminalSize,
   TaskSpawn,
 } from "./types.js";
 import { agentKindSchema, DEFAULT_AGENT_KIND, taskSpawnSchema } from "./types.js";
@@ -23,19 +24,20 @@ import {
 
 
 import type { RepoSource } from "./types.js";
+import { emitEvent } from "./app-events.js";
+import { attachTmux, execInContainer, type TerminalAttachment } from "./container-exec.js";
+import { demuxLogBuffer, demuxLogLines } from "./docker-stream.js";
 import { buildPokeCommands, AGENT_TMUX_SESSION } from "./agent-poke.js";
 import { buildGpuHealthcheck, gpuHealth } from "./gpu-health.js";
 import { buildHarnessSetup, type HarnessFile } from "./harness/index.js";
 
 const docker = new Dockerode({ socketPath: "/var/run/docker.sock" });
 
-export const CONTAINER_INTERNAL_PORT = 8080;
 export const CONTAINER_METADATA_INTERNAL_PORT = 8081;
 const CONTAINER_PREFIX = "crc-";
 const LABEL_CONFIG_NAME = "crc.config-name";
 const LABEL_AGENT = "crc.agent";
 const LABEL_REPO_NAME = "crc.repo-name";
-const LABEL_SUBDOMAIN = "crc.subdomain";
 const LABEL_TASK_SPAWN = "crc.task-spawn";
 const HEALTH_CHECK_TIMEOUT_MS = 1_000;
 
@@ -163,7 +165,6 @@ function createTar(entries: HarnessFile[]): Promise<Buffer> {
 }
 
 const healthCache = new Map<string, ContainerHealth>();
-const logWatchers = new Map<string, NodeJS.ReadableStream>();
 
 function slugify(input: string): string {
   return input
@@ -176,14 +177,6 @@ function slugify(input: string): string {
 
 function generateId(): string {
   return crypto.randomBytes(4).toString("hex");
-}
-
-function demuxDockerStream(rawStream: NodeJS.ReadableStream): NodeJS.ReadableStream {
-  const output = new PassThrough();
-  docker.modem.demuxStream(rawStream as unknown as NodeJS.ReadWriteStream, output, output);
-  rawStream.on("end", () => output.end());
-  rawStream.on("error", (err) => output.destroy(err));
-  return output;
 }
 
 function isNotFoundError(err: unknown): boolean {
@@ -238,7 +231,6 @@ function buildManagedContainer(
 ): ManagedContainer {
   const configName = labels[LABEL_CONFIG_NAME] || "unknown";
   const repoName = labels[LABEL_REPO_NAME] || "unknown";
-  const subdomain = labels[LABEL_SUBDOMAIN] || "";
   const agent = agentFromLabels(labels);
 
   const health: ContainerHealth = {
@@ -260,7 +252,6 @@ function buildManagedContainer(
     repoName,
     status,
     health,
-    subdomain,
     createdAt: createdAtStr,
   };
 }
@@ -403,8 +394,7 @@ export async function createContainer(
   const gitlabUrl = appConfig.gitlab_url || "https://gitlab.com";
 
   const repoShortName = slugify(repoFullName.split("/").pop() || "repo");
-  const subdomain = `${slugify(config.name)}-${repoShortName}-${generateId()}`;
-  const containerName = `${CONTAINER_PREFIX}${subdomain}`;
+  const containerName = `${CONTAINER_PREFIX}${slugify(config.name)}-${repoShortName}-${generateId()}`;
   const gitlabHost = gitlabUrl.replace(/\/+$/, "");
   const repoUrl = repoSource === "gitlab"
     ? `${gitlabHost}/${repoFullName}.git`
@@ -434,7 +424,6 @@ export async function createContainer(
       [LABEL_CONFIG_NAME]: config.name,
       [LABEL_AGENT]: config.agent,
       [LABEL_REPO_NAME]: repoFullName,
-      [LABEL_SUBDOMAIN]: subdomain,
       ...(options.task ? { [LABEL_TASK_SPAWN]: JSON.stringify(options.task) } : {}),
     },
     Healthcheck: buildGpuHealthcheck(config.docker),
@@ -485,22 +474,7 @@ export async function removeContainer(id: string): Promise<void> {
     if (!isAlreadyStopped) throw err;
   }
   await container.remove({ v: true });
-  cleanupLogWatcher(id);
   healthCache.delete(id);
-}
-
-function demuxLogBuffer(buffer: Buffer): string {
-  if (buffer.length === 0) return "";
-  if (buffer[0] > 2) return buffer.toString("utf-8");
-
-  const parts: string[] = [];
-  let offset = 0;
-  while (offset + 8 <= buffer.length) {
-    const size = buffer.readUInt32BE(offset + 4);
-    parts.push(buffer.subarray(offset + 8, Math.min(offset + 8 + size, buffer.length)).toString("utf-8"));
-    offset += 8 + size;
-  }
-  return parts.join("");
 }
 
 const LOG_TAIL_LINES = 2000;
@@ -519,22 +493,6 @@ export async function getContainerLogTail(id: string): Promise<string> {
 
 const POKE_SUBMIT_DELAY_MS = 500;
 
-async function execInContainer(container: Dockerode.Container, cmd: string[]): Promise<void> {
-  const exec = await container.exec({ Cmd: cmd, AttachStdout: true, AttachStderr: true });
-  const stream = await exec.start({});
-  const chunks: Buffer[] = [];
-  await new Promise<void>((resolve, reject) => {
-    stream.on("data", (chunk: Buffer) => chunks.push(chunk));
-    stream.on("end", resolve);
-    stream.on("error", reject);
-  });
-  const { ExitCode } = await exec.inspect();
-  if (ExitCode !== 0) {
-    const output = demuxLogBuffer(Buffer.concat(chunks)).trim();
-    throw new Error(`'${cmd.slice(0, 3).join(" ")}' exited with status ${ExitCode} in container ${container.id}: ${output}`);
-  }
-}
-
 export async function pokeAgent(id: string, message: string): Promise<void> {
   await assertManagedContainer(id);
   const commands = buildPokeCommands(AGENT_TMUX_SESSION, message);
@@ -544,7 +502,7 @@ export async function pokeAgent(id: string, message: string): Promise<void> {
   await execInContainer(container, commands.submit);
 }
 
-export async function getContainerLogStream(id: string): Promise<NodeJS.ReadableStream> {
+export async function openContainerLogLines(id: string): Promise<Readable> {
   await assertManagedContainer(id);
   const container = docker.getContainer(id);
   const stream = await container.logs({
@@ -553,65 +511,28 @@ export async function getContainerLogStream(id: string): Promise<NodeJS.Readable
     stderr: true,
     tail: 100,
   });
-  return demuxDockerStream(stream as unknown as NodeJS.ReadableStream);
+  return demuxLogLines(stream as unknown as Readable);
 }
 
-function cleanupLogWatcher(containerId: string): void {
-  const existing = logWatchers.get(containerId);
-  if (existing) {
-    existing.removeAllListeners();
-    if ("destroy" in existing && typeof existing.destroy === "function") {
-      existing.destroy();
-    }
-    logWatchers.delete(containerId);
-  }
-}
-
-type SSEClient = {
-  id: string;
-  res: import("express").Response;
-};
-
-const sseClients: SSEClient[] = [];
-
-export function addSSEClient(client: SSEClient): void {
-  sseClients.push(client);
-}
-
-export function removeSSEClient(clientId: string): void {
-  const index = sseClients.findIndex((c) => c.id === clientId);
-  if (index !== -1) sseClients.splice(index, 1);
-}
-
-export function broadcastSSE(event: string, data: unknown): void {
-  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-  const deadClientIds: string[] = [];
-  for (const client of sseClients) {
-    try {
-      client.res.write(payload);
-    } catch {
-      deadClientIds.push(client.id);
-    }
-  }
-  for (const id of deadClientIds) {
-    removeSSEClient(id);
-  }
+export async function attachTerminal(id: string, size: TerminalSize): Promise<TerminalAttachment> {
+  await assertManagedContainer(id);
+  return attachTmux(docker.getContainer(id), AGENT_TMUX_SESSION, size);
 }
 
 async function broadcastUpdate(containerId: string): Promise<void> {
   const container = await getContainer(containerId);
   if (container) {
-    broadcastSSE("container-updated", container);
+    emitEvent("container-updated", container);
   }
 }
 
 export function broadcastRemoval(id: string): void {
-  broadcastSSE("container-removed", { id });
+  emitEvent("container-removed", { id });
 }
 
 async function checkAgentHealth(container: ManagedContainer): Promise<ContainerHealth["agent"]> {
   try {
-    const response = await fetch(`http://${container.name}:${CONTAINER_INTERNAL_PORT}/`, {
+    const response = await fetch(`http://${container.name}:${CONTAINER_METADATA_INTERNAL_PORT}/api/instance-status`, {
       signal: AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS),
     });
 
@@ -624,9 +545,6 @@ async function checkAgentHealth(container: ManagedContainer): Promise<ContainerH
 function pruneStaleCaches(liveIds: Set<string>): void {
   for (const id of healthCache.keys()) {
     if (!liveIds.has(id)) healthCache.delete(id);
-  }
-  for (const id of [...logWatchers.keys()]) {
-    if (!liveIds.has(id)) cleanupLogWatcher(id);
   }
 }
 
@@ -715,16 +633,4 @@ export async function pullLatestImage(): Promise<void> {
       }
     });
   });
-}
-
-export function cleanupAll(): void {
-  for (const [id] of logWatchers) {
-    cleanupLogWatcher(id);
-  }
-  for (const client of sseClients) {
-    try {
-      client.res.end();
-    } catch { }
-  }
-  sseClients.length = 0;
 }

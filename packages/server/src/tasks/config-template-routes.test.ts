@@ -10,7 +10,6 @@ import { ConfigTemplateStore } from "./config-template-store.js";
 import type { ConfigTemplate, ResolvedConfigFile, TaskStep } from "../types.js";
 
 const CONFIG_FILE: ResolvedConfigFile = {
-  root_domain: "example.com",
   git: { email: "bot@example.com", username: "bot" },
   configurations: [
     { name: "default", agent: "claude", oauth: { accessToken: "token" } },

@@ -42,19 +42,15 @@ fi
 
 cd "/workspace"
 
-echo "Starting container metadata server..."
-tsx /opt/crc/packages/container-metadata-server/src/index.ts &
-
 AGENT_SESSION="${CRC_TMUX_SESSION:?CRC_TMUX_SESSION must name the tmux session the server pokes}"
 /opt/crc/start-agent-session.sh "$AGENT_SESSION"
 
-echo "Starting web terminal..."
-ttyd -p 8080 -i 0.0.0.0 -W \
-  -I /opt/crc/ttyd-index.html \
-  -t "fontFamily=\"${TTYD_FONT_FAMILY}\", monospace" \
-  -t disableLeaveAlert=true \
-  tmux attach -t "$AGENT_SESSION" &
-TTYD_PID=$!
-trap 'kill "$TTYD_PID" 2>/dev/null || true' TERM INT
+echo "Starting container metadata server..."
+tsx /opt/crc/packages/container-metadata-server/src/index.ts &
+METADATA_SERVER_PID=$!
+trap 'kill "$METADATA_SERVER_PID" 2>/dev/null || true; exit 143' TERM INT
 
-wait "$TTYD_PID"
+METADATA_SERVER_STATUS=0
+wait "$METADATA_SERVER_PID" || METADATA_SERVER_STATUS=$?
+echo "Error: the container metadata server exited with status $METADATA_SERVER_STATUS" >&2
+exit 1

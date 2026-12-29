@@ -1,13 +1,13 @@
 import { afterEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import Dockerode from "dockerode";
-import { addSSEClient, createContainer, listContainers, removeSSEClient, runHealthChecks } from "./docker.js";
+import { onAppEvent } from "./app-events.js";
+import { createContainer, listContainers, runHealthChecks } from "./docker.js";
 import { buildGpuHealthcheck, gpuHealth, GPU_CHECK_PATH } from "./gpu-health.js";
 import type { DockerConfig, ManagedContainer, ResolvedConfigFile, ResolvedEnvironmentConfig } from "./types.js";
 
 const CREATED_AT = "2026-01-01T00:00:00.000Z";
 const APP_CONFIG: ResolvedConfigFile = {
-  root_domain: "example.test",
   git: { email: "agent@example.test", username: "agent" },
   configurations: [],
 };
@@ -139,12 +139,10 @@ describe("GPU containers", () => {
   it("broadcast an update when the GPU is lost while the agent stays healthy", async () => {
     mock.method(globalThis, "fetch", async () => new Response("", { status: 200 }));
     const updates: ManagedContainer["health"][] = [];
-    const res = {
-      write: (payload: string) => {
-        updates.push((JSON.parse(payload.slice(payload.indexOf("data: ") + 6)) as ManagedContainer).health);
-      },
-    };
-    addSSEClient({ id: "gpu-test", res: res as unknown as import("express").Response });
+    const stopListening = onAppEvent((type, payload) => {
+      assert.equal(type, "container-updated");
+      updates.push((payload as ManagedContainer).health);
+    });
 
     try {
       for (const dockerHealth of ["healthy", "healthy", "unhealthy"]) {
@@ -152,7 +150,7 @@ describe("GPU containers", () => {
         await runHealthChecks();
       }
     } finally {
-      removeSSEClient("gpu-test");
+      stopListening();
     }
 
     assert.deepEqual(updates, [

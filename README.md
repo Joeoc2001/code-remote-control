@@ -19,7 +19,6 @@ Create your environment configuration file to specify the modes a container can 
 
 ```json
 {
-    "root_domain": "example.com",
     "git": {
         "username": "joeoc2001-ai",
         "email": "joeoc2625.ai@gmail.com"
@@ -354,10 +353,9 @@ The `/data` volume holds Task state (`tasks.json` plus captured per-attempt log
 tails), the quick-prompts (`quick-prompts.json`, including each prompt's
 perpetual flag, stored configuration and the PRs/MRs it has opened) and the
 configuration templates you have saved (`config-templates.json`) so all three
-survive server restarts. It also keeps the latest browser connection telemetry
-(`client-telemetry.jsonl`). Override the location with `CRC_STATE_DIR`. Without
-the volume, tasks, quick-prompts and templates are lost whenever the container
-is recreated.
+survive server restarts. Override the location with `CRC_STATE_DIR`. Without the
+volume, tasks, quick-prompts and templates are lost whenever the container is
+recreated.
 
 A quick-prompt marked perpetual on the Quick-prompts page relaunches itself as
 a brand-new task once its last task has merged and its issue is closed (after
@@ -769,15 +767,18 @@ from the Home grid.
 
 Set `CRC_ACCESS_TOKEN` to protect the dashboard, the API, and the per-container
 terminals with a shared secret. When it is set, the server requires the token on
-every request (including the proxied `*.root_domain` terminals and their
-WebSocket connections). Authenticate a browser by visiting
-`https://<root_domain>/?access_token=<token>` once — the server stores an
-`HttpOnly` cookie scoped to `.root_domain` (covering every container subdomain)
-and redirects to a clean URL. Programmatic clients can instead send
+every request, including the Socket.IO connection that carries live updates, logs
+and terminals. Authenticate a browser by visiting
+`https://<host>/?access_token=<token>` once — the server stores an `HttpOnly`
+cookie and redirects to a clean URL. Programmatic clients can instead send
 `Authorization: Bearer <token>`.
 
 If `CRC_ACCESS_TOKEN` is left unset the server starts with authentication
 disabled and logs a warning; only do this on a trusted, isolated network.
+
+A reverse proxy in front of the server must pass WebSocket upgrades for
+`/socket.io/` and preserve the `Host` header: a browser connection whose `Origin`
+does not match the host is refused.
 
 ## Tests
 

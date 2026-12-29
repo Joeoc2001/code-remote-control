@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { currentStageFirstAttemptIndex, type ClosureNotice, type Task, type TaskApproval, type TaskAttempt, type TaskStage } from "../types";
-import { deleteTask, fetchTask, fetchTaskAttemptLog, subscribeToEvents, updateTask } from "../api";
+import { deleteTask, fetchTask, fetchTaskAttemptLog, updateTask } from "../api";
+import { subscribeToEvents } from "../realtime";
 import Header from "../components/Header";
 import Footer from "../components/Footer";
 import TaskPhaseBadge from "../components/TaskPhaseBadge";

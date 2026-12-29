@@ -12,9 +12,10 @@ import {
   fetchGitLabRepos,
   fetchTasks,
   launchQuickPrompt,
-  subscribeToEvents,
   updateQuickPrompt,
 } from "../api";
+import { subscribeToEvents } from "../realtime";
+import ConnectionBanner from "../components/ConnectionBanner";
 import Header from "../components/Header";
 import Footer from "../components/Footer";
 import RepoPicker, { type RepoEntry } from "../components/RepoPicker";
@@ -260,7 +261,6 @@ export default function QuickPrompts() {
   const [addError, setAddError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [connected, setConnected] = useState(true);
 
   const load = useCallback(async () => {
     try {
@@ -307,7 +307,6 @@ export default function QuickPrompts() {
         onTaskUpdated: upsertTask,
         onTaskRemoved: removeTask,
         onReconnect: load,
-        onConnectionError: setConnected,
       }),
     [load, upsertPrompt, removePrompt, upsertTask, removeTask],
   );
@@ -358,11 +357,7 @@ export default function QuickPrompts() {
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
       <Header />
-      {!connected && (
-        <div className="bg-amber-900/40 border-b border-amber-700/60 px-4 py-2 text-center text-amber-200 text-sm">
-          Connection lost — reconnecting...
-        </div>
-      )}
+      <ConnectionBanner />
       <main className="max-w-7xl mx-auto px-4 py-8 space-y-6">
         {loading ? (
           <div className="flex justify-center py-20">

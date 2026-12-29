@@ -14,7 +14,6 @@ import type { QuickPrompt, ResolvedConfigFile, Task, TaskPhase, TaskStep } from 
 const NOW = new Date("2026-08-20T12:00:00.000Z");
 
 const CONFIG_FILE: ResolvedConfigFile = {
-  root_domain: "example.com",
   git: { email: "bot@example.com", username: "bot" },
   configurations: [
     { name: "default", agent: "claude", oauth: { accessToken: "token" } },

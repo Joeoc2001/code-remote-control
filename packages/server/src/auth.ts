@@ -1,7 +1,6 @@
 import type { Request, Response, NextFunction } from "express";
 import type { IncomingMessage } from "node:http";
 import crypto from "node:crypto";
-import { loadConfigurations } from "./config.js";
 
 const ACCESS_TOKEN = process.env.CRC_ACCESS_TOKEN || "";
 const COOKIE_NAME = "crc_access";
@@ -42,7 +41,7 @@ function hasValidBearer(authorization: string | undefined): boolean {
   return safeEqual(authorization.slice("Bearer ".length));
 }
 
-export function isWebSocketAuthorized(req: IncomingMessage): boolean {
+export function isRequestAuthorized(req: IncomingMessage): boolean {
   if (!isAuthEnabled()) return true;
   return hasValidCookie(req.headers.cookie) || hasValidBearer(req.headers.authorization);
 }
@@ -56,43 +55,28 @@ function stripAccessToken(originalUrl: string): string {
   return rest ? `${path}?${rest}` : path || "/";
 }
 
-async function cookieDomain(): Promise<string | undefined> {
-  const config = await loadConfigurations();
-  return config.root_domain ? `.${config.root_domain}` : undefined;
-}
-
-export async function authMiddleware(req: Request, res: Response, next: NextFunction): Promise<void> {
-  if (!isAuthEnabled()) {
+export function authMiddleware(req: Request, res: Response, next: NextFunction): void {
+  if (isRequestAuthorized(req)) {
     next();
     return;
   }
 
-  try {
-    if (hasValidCookie(req.headers.cookie) || hasValidBearer(req.headers.authorization)) {
-      next();
+  const queryToken = req.query.access_token;
+  if (typeof queryToken === "string" && safeEqual(queryToken)) {
+    res.cookie(COOKIE_NAME, ACCESS_TOKEN, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: true,
+      path: "/",
+      maxAge: COOKIE_MAX_AGE_MS,
+    });
+    if (req.method === "GET") {
+      res.redirect(stripAccessToken(req.originalUrl));
       return;
     }
-
-    const queryToken = req.query.access_token;
-    if (typeof queryToken === "string" && safeEqual(queryToken)) {
-      res.cookie(COOKIE_NAME, ACCESS_TOKEN, {
-        httpOnly: true,
-        sameSite: "lax",
-        secure: true,
-        domain: await cookieDomain(),
-        path: "/",
-        maxAge: COOKIE_MAX_AGE_MS,
-      });
-      if (req.method === "GET") {
-        res.redirect(stripAccessToken(req.originalUrl));
-        return;
-      }
-      next();
-      return;
-    }
-
-    res.status(401).json({ error: "Unauthorized" });
-  } catch (err) {
-    next(err);
+    next();
+    return;
   }
+
+  res.status(401).json({ error: "Unauthorized" });
 }

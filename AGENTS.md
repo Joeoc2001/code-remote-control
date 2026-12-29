@@ -2,7 +2,7 @@ This is a repo for a web app which lets me manage containers for running remote 
 
 ## Functionality
 
-This app functions as a wrapper around Docker to spawn containers which each run a coding agent inside a mobile-friendly web terminal (ttyd attached to a tmux session).
+This app functions as a wrapper around Docker to spawn containers which each run a coding agent inside a mobile-friendly web terminal (xterm.js attached to the container's tmux session over Socket.IO).
 
 ## Repo setup
 
@@ -16,9 +16,9 @@ The hook scripts both agent harnesses run inside the `env` container live in `./
 
 The remainder of the TS code is in `./packages`:
 
-- `server` — Express backend; manages Docker containers, proxies traffic to them, and integrates with GitHub/GitLab.
+- `server` — Express backend; manages Docker containers, relays their terminals and logs over Socket.IO, and integrates with GitHub/GitLab.
 - `client` — React/Tailwind frontend; the UI for creating and monitoring containers.
-- `shared` — Types shared between `server` and `client` (config schemas, container shapes, SSE events).
+- `shared` — Types shared between `server` and `client` (config schemas, container shapes, Socket.IO events).
 - `container-metadata-server` — Lightweight HTTP server that runs *inside* each `env` container; exposes `/api/code-status` with git branch, commit, PR/MR, and pipeline info.
 - `container-metadata-types` — TypeScript types for the `container-metadata-server` API, consumed by both the metadata server and the main server.
 
@@ -60,15 +60,9 @@ Other useful read-only endpoints on the same server:
 - `GET /api/containers` — all managed containers and their health.
 - `GET /api/containers/:id/instance-status` — the agent's working/waiting state.
 - `GET /api/containers/:id/code-status` — git branch, commit, PR/MR, pipeline.
-- `GET /api/events` — SSE bus of server-side container events.
-- `GET /api/client-telemetry[?session=<id>]` — the browser's event-stream lifecycle
-  (connect/open/error/retry/resume decisions), as reported by each page load, plus
-  the terminal's WebSocket lifecycle as `terminal-*` entries. The `session` id also
-  appears on `/api/events?session=...` requests. The latest 5000 records survive a
-  server restart.
-- `GET /api/event-streams[?session=<id>]` — the server's side of each `/api/events`
-  connection, open or closed. Match its `session` and `source` with a client
-  `event-stream-connect` record to tell whether a hung connection reached the server.
+- `GET /api/connections` — the most recent browser Socket.IO connects, disconnects
+  (with Socket.IO's reason) and refused handshakes, with transport and user agent.
+  Held in memory, so a server restart clears it.
 
 Note: the log endpoint only serves server-managed `crc-*` containers
 (`assertManagedContainer` rejects anything else), so the CRC server's *own*

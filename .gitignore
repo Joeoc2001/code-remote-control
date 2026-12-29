@@ -2,3 +2,4 @@ node_modules/
 dist/
 *.tsbuildinfo
 .env
+packages/client/public/fonts/
