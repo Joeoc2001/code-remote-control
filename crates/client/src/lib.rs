@@ -1,15 +1,38 @@
+mod api;
+mod browser;
 mod collation;
+mod components;
 mod config_choice;
 mod container_order;
 #[cfg(test)]
 mod fixtures;
+mod hooks;
+mod js;
+mod pages;
+mod realtime;
 mod release_chain_text;
 mod task_order;
 mod task_text;
 
 use leptos::prelude::*;
+use leptos_router::components::{Route, Router, Routes};
+use leptos_router::path;
+use wasm_bindgen::JsCast;
+
+#[component]
+fn App() -> impl IntoView {
+    view! {
+        <Router>
+            <Routes fallback=|| ()>
+                <Route path=path!("/view/:id") view=pages::container_view::ContainerView />
+            </Routes>
+        </Router>
+    }
+}
 
 pub fn mount() {
     console_error_panic_hook::set_once();
-    leptos::mount::mount_to_body(|| view! { <p>"hi"</p> });
+    realtime::connect();
+    let root = document().get_element_by_id("root").expect("index.html has a root element");
+    leptos::mount::mount_to(root.unchecked_into(), App).forget();
 }
