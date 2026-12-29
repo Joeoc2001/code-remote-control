@@ -83,7 +83,9 @@ pub fn ContainerCard(
         killing.set(true);
         spawn_local(async move {
             match api::delete_container(&container.id).await {
-                Ok(()) => on_removed.run(()),
+                Ok(()) => {
+                    on_removed.try_run(());
+                }
                 Err(error) => leptos::logging::error!("Failed to kill container: {error}"),
             }
             killing.set(false);

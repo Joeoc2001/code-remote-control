@@ -48,7 +48,7 @@ fn WatchedRepoRow(
     let save = move |patch: WatchedRepoPatch| {
         let id = watch.with_untracked(|watch| watch.id.clone());
         submission.run(async move {
-            on_changed.run(api::update_watched_repo(&id, patch).await?);
+            on_changed.try_run(api::update_watched_repo(&id, patch).await?);
             Ok(())
         });
     };
@@ -166,7 +166,7 @@ fn WatchRepoForm(
             return;
         };
         submission.run(async move {
-            on_added.run(api::create_watched_repo(repo, choice).await?);
+            on_added.try_run(api::create_watched_repo(repo, choice).await?);
             selected_repo.set(None);
             Ok(())
         });

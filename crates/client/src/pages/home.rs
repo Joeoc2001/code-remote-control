@@ -74,8 +74,8 @@ pub fn Home() -> impl IntoView {
         INSTANCE_STATUS_REFRESH_INTERVAL_MS,
     );
     let refresh = move |refreshed: Vec<ManagedContainer>| {
-        metadata.refresh.run(refreshed.clone());
-        instance_statuses.refresh.run(refreshed);
+        metadata.refresh.try_run(refreshed.clone());
+        instance_statuses.refresh.try_run(refreshed);
     };
 
     let load = Callback::new(move |()| {

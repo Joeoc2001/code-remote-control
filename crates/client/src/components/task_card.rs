@@ -69,7 +69,9 @@ pub fn TaskCard(
         busy.set(true);
         spawn_local(async move {
             match api::update_task(&id, change).await {
-                Ok(updated) => on_changed.run(updated),
+                Ok(updated) => {
+                    on_changed.try_run(updated);
+                }
                 Err(error) => leptos::logging::error!("Task action failed: {error}"),
             }
             busy.set(false);
@@ -92,7 +94,9 @@ pub fn TaskCard(
         busy.set(true);
         spawn_local(async move {
             match api::delete_task(&id).await {
-                Ok(()) => on_removed.run(id),
+                Ok(()) => {
+                    on_removed.try_run(id);
+                }
                 Err(error) => leptos::logging::error!("Task action failed: {error}"),
             }
             busy.set(false);

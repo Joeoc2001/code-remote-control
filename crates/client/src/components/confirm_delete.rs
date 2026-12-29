@@ -29,7 +29,9 @@ where
         let confirmed = on_confirm();
         spawn_local(async move {
             match confirmed.await {
-                Ok(()) => on_deleted.run(()),
+                Ok(()) => {
+                    on_deleted.try_run(());
+                }
                 Err(failure) => {
                     error.set(Some(failure.message));
                     deleting.set(false);

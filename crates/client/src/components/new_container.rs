@@ -201,8 +201,8 @@ pub fn NewContainerModal(on_close: Callback<()>, on_created: Callback<Vec<Manage
         spawn_local(async move {
             match api::create_container(config, repo).await {
                 Ok(container) => {
-                    on_created.run(vec![container]);
-                    on_close.run(());
+                    on_created.try_run(vec![container]);
+                    on_close.try_run(());
                 }
                 Err(failure) => error.set(Some(format!("Failed to spawn container: {failure}"))),
             }
@@ -238,10 +238,10 @@ pub fn NewContainerModal(on_close: Callback<()>, on_created: Callback<Vec<Manage
                 Ok(result) => {
                     let spawned = result.containers.len();
                     if spawned > 0 {
-                        on_created.run(result.containers);
+                        on_created.try_run(result.containers);
                     }
                     if result.errors.is_empty() {
-                        on_close.run(());
+                        on_close.try_run(());
                     } else {
                         error.set(Some(format!("Spawned {spawned} containers, {} failed.", result.errors.len())));
                     }

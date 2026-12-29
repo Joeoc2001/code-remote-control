@@ -324,7 +324,9 @@ fn TaskSummary(task: Signal<Task>, on_changed: Callback<Task>) -> impl IntoView 
         busy.set(true);
         spawn_local(async move {
             match api::update_task(&id, change).await {
-                Ok(updated) => on_changed.run(updated),
+                Ok(updated) => {
+                    on_changed.try_run(updated);
+                }
                 Err(error) => leptos::logging::error!("Task action failed: {error}"),
             }
             busy.set(false);

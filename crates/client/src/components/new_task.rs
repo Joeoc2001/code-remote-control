@@ -93,7 +93,7 @@ impl NewTask {
 
     fn record_created(self, tasks: Vec<Task>, message: String) {
         self.created_count.update(|count| *count += tasks.len());
-        self.on_created.run(tasks);
+        self.on_created.try_run(tasks);
         self.notice.set(Some(message));
     }
 
