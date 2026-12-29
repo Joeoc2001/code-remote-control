@@ -37,7 +37,7 @@ pub struct ServerConfig {
 impl ServerConfig {
     pub fn from_env(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
         for warning in validate_environment(&lookup)? {
-            tracing::warn!("{warning}");
+            eprintln!("{warning}");
         }
         let set = |name: &str| lookup(name).filter(|value| !value.is_empty());
         let or_default = |name: &str, default: &str| set(name).unwrap_or_else(|| default.to_string());
@@ -67,7 +67,7 @@ impl ServerConfig {
         let secrets = load_secrets(self.secrets_path.as_deref()).await?;
         let (substituted, missing) = substitute_secrets(serde_json::to_value(parsed)?, &secrets);
         for name in missing {
-            tracing::warn!(
+            eprintln!(
                 "Secret \"{name}\" is referenced in the configuration but is not defined: using an empty string."
             );
         }

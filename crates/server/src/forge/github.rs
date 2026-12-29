@@ -705,7 +705,7 @@ impl Forge for GithubForge {
         let path = format!("/repos/{repo}/pulls/{id}");
         let response = self.request(&self.tokens.agent, Method::GET, &path, DIFF_ACCEPT, None, DIFF_TIMEOUT).await?;
         if response.status == StatusCode::NOT_ACCEPTABLE {
-            tracing::warn!(
+            eprintln!(
                 "GitHub refused to render the diff of {repo}#{id} ({}); treating it as changed",
                 response.status_line()
             );
