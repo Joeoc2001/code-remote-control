@@ -1,3 +1,4 @@
+use crc_protocol::time::{Instant, from_ms};
 use js_sys::Date;
 use leptos::prelude::*;
 use wasm_bindgen::JsValue;
@@ -32,4 +33,8 @@ pub fn scroll_to_centre(id: &str) {
         options.set_block(ScrollLogicalPosition::Center);
         element.scroll_into_view_with_scroll_into_view_options(&options);
     }
+}
+
+pub fn now() -> Instant {
+    from_ms(Date::now() as i64)
 }
