@@ -279,7 +279,7 @@ async fn the_same_forge_operations_end_in_a_merge_when_no_user_action_interrupts
             });
             harness.tick().await;
         }
-        assert!(merged(&harness).contains(&scenario.target.to_string()), "{}", scenario.name);
+        assert!(merged(&harness).iter().any(|id| id == scenario.target), "{}", scenario.name);
     }
 }
 
