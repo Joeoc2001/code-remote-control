@@ -5,17 +5,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "playwright";
-import { attachTmux } from "../packages/server/src/container-exec.ts";
-import { startFakeDockerDaemon, type FakeDockerDaemon } from "../packages/server/src/testing/fake-docker-daemon.ts";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
 import { makeContainer } from "./helpers/container-fixture.js";
+import { attachTmux } from "./helpers/tmux-terminal.js";
 
 const CONTAINER_ID = "d".repeat(64);
 const SESSION = "crc-browser-test";
 
 describe("the terminal page, attached to a real tmux session", () => {
   let harness: ClientAppHarness;
-  let daemon: FakeDockerDaemon;
   let directory: string;
   let env: NodeJS.ProcessEnv;
   let attachable: Promise<void> = Promise.resolve();
@@ -52,7 +50,6 @@ describe("the terminal page, attached to a real tmux session", () => {
     directory = mkdtempSync(join(tmpdir(), "crc-terminal-"));
     env = { PATH: process.env.PATH, HOME: directory, TMUX_TMPDIR: directory };
     startSession("agent ready ✻");
-    daemon = await startFakeDockerDaemon(env);
     harness = await startClientApp(
       {
         [`/api/containers/${CONTAINER_ID}`]: { ...makeContainer("terminal", "2026-01-01T00:00:00.000Z"), id: CONTAINER_ID },
@@ -63,7 +60,7 @@ describe("the terminal page, attached to a real tmux session", () => {
         attachTerminal: async (_id, size) => {
           attachRequests += 1;
           await attachable;
-          return attachTmux(daemon.docker.getContainer("container"), SESSION, size);
+          return attachTmux(SESSION, size, env);
         },
       },
     );
@@ -72,7 +69,6 @@ describe("the terminal page, attached to a real tmux session", () => {
   after(async () => {
     await harness.stop();
     tmux("kill-server");
-    await daemon.stop();
     rmSync(directory, { recursive: true, force: true });
   });
 

@@ -145,3 +145,252 @@ impl QuickPromptStore {
         Some(removed)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crc_protocol::time::parse_iso;
+    use crc_protocol::{ConfigByStep, RepoSource};
+    use serde_json::json;
+    use tempfile::{TempDir, tempdir};
+
+    use super::*;
+
+    fn open(dir: &TempDir) -> QuickPromptStore {
+        QuickPromptStore::open(dir.path(), Arc::default()).unwrap()
+    }
+
+    fn github(name: &str) -> RepoRef {
+        RepoRef { repo_source: RepoSource::Github, repo_full_name: name.into() }
+    }
+
+    fn gitlab(name: &str) -> RepoRef {
+        RepoRef { repo_source: RepoSource::Gitlab, repo_full_name: name.into() }
+    }
+
+    fn config_by_step() -> ConfigByStep {
+        ConfigByStep { implement: "big".into(), ..ConfigByStep::from_fn(|_| "default".into()) }
+    }
+
+    fn write(dir: &TempDir, contents: &Value) {
+        fs::write(dir.path().join("quick-prompts.json"), contents.to_string()).unwrap();
+    }
+
+    fn refusal(contents: &str) -> String {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("quick-prompts.json"), contents).unwrap();
+        match QuickPromptStore::open(dir.path(), Arc::default()) {
+            Ok(_) => panic!("loaded {contents}"),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    #[test]
+    fn starts_empty_on_a_fresh_state_directory() {
+        let dir = tempdir().unwrap();
+        let store = QuickPromptStore::open(&dir.path().join("nested/state"), Arc::default()).unwrap();
+        assert!(store.list(&github("owner/repo")).is_empty());
+    }
+
+    #[test]
+    fn adds_lists_and_removes_quick_prompts_in_insertion_order() {
+        let dir = tempdir().unwrap();
+        let (store, repo) = (open(&dir), github("owner/repo"));
+        let first = store.add(&repo, "Bump dependencies");
+        let second = store.add(&repo, "Fix flaky tests");
+        assert_eq!(first.text, "Bump dependencies");
+        assert_eq!(iso(parse_iso(&first.created_at).unwrap()), first.created_at);
+        assert_ne!(first.id, second.id);
+        assert_eq!(store.list(&repo), [first.clone(), second.clone()]);
+
+        assert_eq!(store.remove(&first.id), Some(first));
+        assert_eq!(store.list(&repo), [second]);
+    }
+
+    #[test]
+    fn returns_none_when_removing_or_updating_an_unknown_id() {
+        let dir = tempdir().unwrap();
+        let (store, repo) = (open(&dir), github("owner/repo"));
+        let prompt = store.add(&repo, "Bump dependencies");
+        assert_eq!(store.remove("missing"), None);
+        assert_eq!(store.update("missing", |prompt| prompt.perpetual = true), None);
+        assert_eq!(store.get("missing"), None);
+        assert_eq!(store.list(&repo), [prompt]);
+    }
+
+    #[test]
+    fn persists_across_instances_including_removals() {
+        let dir = tempdir().unwrap();
+        let store = open(&dir);
+        let kept = store.add(&github("owner/repo"), "Keep me");
+        let removed = store.add(&github("owner/repo"), "Remove me");
+        let on_gitlab = store.add(&gitlab("group/sub/repo"), "On GitLab");
+        store.remove(&removed.id);
+
+        let reloaded = open(&dir);
+        assert_eq!(reloaded.list(&github("owner/repo")), std::slice::from_ref(&kept));
+        assert_eq!(reloaded.list(&gitlab("group/sub/repo")), [on_gitlab]);
+
+        store.remove(&kept.id);
+        let raw = fs::read_to_string(dir.path().join("quick-prompts.json")).unwrap();
+        let saved: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved.as_object().unwrap().keys().collect::<Vec<_>>(), ["gitlab:group/sub/repo"]);
+    }
+
+    #[test]
+    fn isolates_repositories_by_source_and_name() {
+        let dir = tempdir().unwrap();
+        let store = open(&dir);
+        let on_github = store.add(&github("owner/repo"), "GitHub prompt");
+        let on_gitlab = store.add(&gitlab("owner/repo"), "GitLab prompt");
+        let other = store.add(&github("owner/other"), "Other prompt");
+
+        assert_eq!(store.list(&github("owner/repo")), std::slice::from_ref(&on_github));
+        assert_eq!(store.list(&gitlab("owner/repo")), std::slice::from_ref(&on_gitlab));
+        assert_eq!(store.list(&github("owner/other")), std::slice::from_ref(&other));
+        assert_eq!(store.list_all(), [on_github, on_gitlab, other]);
+    }
+
+    #[test]
+    fn records_the_repository_and_perpetual_defaults_on_new_quick_prompts_as_typescript_reads_them() {
+        let dir = tempdir().unwrap();
+        let store = open(&dir);
+        let prompt = store.add(&gitlab("group/sub/repo"), "Bump dependencies");
+        assert_eq!(store.get(&prompt.id).as_ref(), Some(&prompt));
+
+        let raw = fs::read_to_string(dir.path().join("quick-prompts.json")).unwrap();
+        assert!(raw.starts_with("{\n  \"gitlab:group/sub/repo\": [\n    {\n") && raw.ends_with("\n}\n"), "{raw}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap(),
+            json!({ "gitlab:group/sub/repo": [{
+                "id": prompt.id,
+                "repoSource": "gitlab",
+                "repoFullName": "group/sub/repo",
+                "text": "Bump dependencies",
+                "createdAt": prompt.created_at,
+                "perpetual": false,
+                "configByStep": null,
+                "reviewRequestIds": [],
+                "lastLaunchedAt": null,
+                "error": null,
+            }] })
+        );
+    }
+
+    fn make_perpetual(prompt: &mut QuickPrompt) {
+        prompt.perpetual = true;
+        prompt.config_by_step = Some(config_by_step());
+    }
+
+    #[test]
+    fn updates_a_quick_prompt_in_place_and_persists_the_perpetual_state_across_a_restart() {
+        let dir = tempdir().unwrap();
+        let (store, repo) = (open(&dir), github("owner/repo"));
+        let first = store.add(&repo, "First");
+        let second = store.add(&repo, "Second");
+        let expected = QuickPrompt {
+            perpetual: true,
+            config_by_step: Some(config_by_step()),
+            review_request_ids: vec!["12".into()],
+            last_launched_at: Some("2026-08-20T12:00:00.000Z".into()),
+            error: Some("boom".into()),
+            ..first.clone()
+        };
+        let updated = store.update(&first.id, |prompt| {
+            make_perpetual(prompt);
+            prompt.review_request_ids = vec!["12".into()];
+            prompt.last_launched_at = Some("2026-08-20T12:00:00.000Z".into());
+            prompt.error = Some("boom".into());
+        });
+        assert_eq!(updated.as_ref(), Some(&expected));
+        assert_eq!(store.list(&repo), [expected.clone(), second.clone()]);
+
+        let reloaded = open(&dir);
+        assert_eq!(reloaded.list(&repo), [expected.clone(), second]);
+        assert_eq!(reloaded.get(&first.id), Some(expected));
+    }
+
+    #[test]
+    fn migrates_quick_prompts_saved_before_perpetual_prompts_existed_and_keeps_them_after_a_restart() {
+        let dir = tempdir().unwrap();
+        write(
+            &dir,
+            &json!({
+                "github:owner/repo": [{ "id": "legacy-1", "text": "Bump deps", "createdAt": "2026-01-01T00:00:00.000Z" }],
+                "gitlab:group/sub/repo": [{ "id": "legacy-2", "text": "On GitLab", "createdAt": "2026-01-02T00:00:00.000Z" }],
+            }),
+        );
+        let store = open(&dir);
+        let expected = QuickPrompt {
+            id: "legacy-1".into(),
+            repo_source: RepoSource::Github,
+            repo_full_name: "owner/repo".into(),
+            text: "Bump deps".into(),
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+            perpetual: false,
+            config_by_step: None,
+            review_request_ids: Vec::new(),
+            last_launched_at: None,
+            error: None,
+        };
+        assert_eq!(store.list(&github("owner/repo")), std::slice::from_ref(&expected));
+        let on_gitlab = store.get("legacy-2").unwrap();
+        assert_eq!((on_gitlab.repo_source, on_gitlab.repo_full_name.as_str()), (RepoSource::Gitlab, "group/sub/repo"));
+
+        store.update("legacy-1", make_perpetual);
+        let reloaded = open(&dir);
+        assert_eq!(
+            reloaded.get("legacy-1"),
+            Some(QuickPrompt { perpetual: true, config_by_step: Some(config_by_step()), ..expected })
+        );
+        assert!(!reloaded.get("legacy-2").unwrap().perpetual);
+    }
+
+    #[test]
+    fn leaves_no_staging_files_behind() {
+        let dir = tempdir().unwrap();
+        open(&dir).add(&github("owner/repo"), "Bump dependencies");
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, ["quick-prompts.json"]);
+    }
+
+    #[test]
+    fn fails_loudly_on_a_malformed_file() {
+        assert!(refusal("not json").contains("is not JSON"));
+    }
+
+    #[test]
+    fn fails_loudly_when_the_file_is_not_an_object() {
+        assert!(refusal("[]").contains("expected a JSON object"));
+    }
+
+    #[test]
+    fn fails_loudly_when_a_repository_entry_is_not_an_array_of_quick_prompts() {
+        for stored in [json!([{ "id": 1 }]), json!([null]), json!({})] {
+            let refused = refusal(&json!({ "github:owner/repo": stored }).to_string());
+            assert!(refused.contains("'github:owner/repo' must be an array of quick-prompts"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn fails_loudly_when_a_migrated_quick_prompt_has_malformed_new_fields() {
+        for (field, value) in [
+            ("perpetual", json!("yes")),
+            ("configByStep", json!({ "implement": "default" })),
+            ("reviewRequestIds", json!([12])),
+            ("lastLaunchedAt", json!(5)),
+            ("error", json!(false)),
+            ("repoFullName", json!("owner/elsewhere")),
+            ("repoSource", json!("gitlab")),
+        ] {
+            let mut stored = json!({ "id": "p", "text": "Prompt", "createdAt": "2026-01-01T00:00:00.000Z" });
+            stored[field] = value;
+            let refused = refusal(&json!({ "github:owner/repo": [stored] }).to_string());
+            assert!(refused.contains("'github:owner/repo' must be an array of quick-prompts"), "{field}: {refused}");
+        }
+    }
+
+    #[test]
+    fn fails_loudly_when_a_key_is_not_a_repository() {
+        assert!(refusal(r#"{"owner/repo":[]}"#).contains("'owner/repo' is not a repository key"));
+    }
+}

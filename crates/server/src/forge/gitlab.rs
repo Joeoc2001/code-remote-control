@@ -504,7 +504,7 @@ impl Forge for GitlabForge {
         let mut items = project.list_items(ItemEndpoint::Issues).await?;
         match project.list_items(ItemEndpoint::WorkItems).await {
             Ok(work_items) => items.extend(work_items),
-            Err(err) => tracing::warn!("GitLab work items unavailable: {err:#}"),
+            Err(err) => eprintln!("GitLab work items unavailable: {err:#}"),
         }
         let mut seen_urls = HashSet::new();
         items.retain(|item| seen_urls.insert(item.url.clone()));
@@ -571,7 +571,7 @@ impl Forge for GitlabForge {
             let beyond: Vec<FileDiff> =
                 self.get(&format!("{url}/diffs?per_page={PER_PAGE}&page={}", MAX_PAGES + 1)).await?;
             if !beyond.is_empty() {
-                tracing::warn!(
+                eprintln!(
                     "GitLab merge request {repo}!{id} has more than {} changed files; treating it as changed",
                     MAX_PAGES * PER_PAGE
                 );
@@ -580,9 +580,7 @@ impl Forge for GitlabForge {
         }
         let hash = hash_file_diffs(&pages.items);
         if hash.is_none() {
-            tracing::warn!(
-                "GitLab merge request {repo}!{id} reported a file with no diff text; treating it as changed"
-            );
+            eprintln!("GitLab merge request {repo}!{id} reported a file with no diff text; treating it as changed");
         }
         Ok(hash)
     }

@@ -348,7 +348,7 @@ async fn create_and_start(docker: Docker, plan: ContainerPlan) -> anyhow::Result
     if started.is_err() {
         let forced = RemoveContainerOptionsBuilder::default().force(true).v(true).build();
         if let Err(err) = docker.remove_container(&id, Some(forced)).await {
-            tracing::error!("Failed to clean up container after creation error: {err}");
+            eprintln!("Failed to clean up container after creation error: {err}");
         }
     }
     Ok(started?)
@@ -525,7 +525,7 @@ impl DockerHost {
                 Ok(Some(updated)) => self.events.emit(AppEvent::ContainerUpdated(updated)),
                 Ok(None) => {}
                 Err(err) => {
-                    tracing::warn!("Could not read container {} after its health changed: {err:#}", container.id)
+                    eprintln!("Could not read container {} after its health changed: {err:#}", container.id)
                 }
             }
         }
@@ -577,7 +577,7 @@ impl AgentRuntime for DockerHost {
         if options.pull_image
             && let Err(err) = self.pull_latest_image().await
         {
-            tracing::warn!("Failed to pull latest image, using locally available image: {err:#}");
+            eprintln!("Failed to pull latest image, using locally available image: {err:#}");
         }
         self.assert_env_contract().await?;
 
@@ -643,7 +643,7 @@ impl AgentRuntime for DockerHost {
                 let raw = reported(raw, LABEL_TASK_SPAWN)?;
                 let spawn = parse_task_spawn(raw)
                     .inspect_err(|err| {
-                        tracing::error!(
+                        eprintln!(
                             "Container {} has an unreadable {LABEL_TASK_SPAWN} label {raw:?}: {err:#}",
                             container.name
                         );
@@ -710,18 +710,18 @@ impl ContainerHost for DockerHost {
     async fn pull_latest_image(&self) -> anyhow::Result<()> {
         let image = &self.config.env_image;
         if self.is_image_current().await? {
-            tracing::info!("Local image already up to date: {image}");
+            println!("Local image already up to date: {image}");
             return Ok(());
         }
-        tracing::info!("Pulling latest image: {image}");
+        println!("Pulling latest image: {image}");
         let options = CreateImageOptionsBuilder::default().from_image(image).build();
         let puller = self.docker.clone().with_timeout(Duration::MAX);
         puller
             .create_image(Some(options), None, None)
             .try_for_each(|_progress| async { Ok(()) })
             .await
-            .inspect_err(|err| tracing::error!("Failed to pull image: {err}"))?;
-        tracing::info!("Image pull complete");
+            .inspect_err(|err| eprintln!("Failed to pull image: {err}"))?;
+        println!("Image pull complete");
         Ok(())
     }
 

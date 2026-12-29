@@ -122,3 +122,111 @@ pub fn list_templates(store: &ConfigTemplateStore, config_names: &[String]) -> V
 pub fn find_template(store: &ConfigTemplateStore, config_names: &[String], id: &str) -> Option<ConfigTemplate> {
     list_templates(store, config_names).into_iter().find(|template| template.id == id)
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use tempfile::{TempDir, tempdir};
+
+    use super::*;
+
+    fn open(dir: &TempDir) -> ConfigTemplateStore {
+        ConfigTemplateStore::open(dir.path()).unwrap()
+    }
+
+    fn split() -> ConfigByStep {
+        ConfigByStep { implement: "big".into(), review: "big".into(), ..ConfigByStep::from_fn(|_| "default".into()) }
+    }
+
+    #[test]
+    fn starts_empty_on_a_fresh_state_directory() {
+        let dir = tempdir().unwrap();
+        assert!(ConfigTemplateStore::open(&dir.path().join("nested/state")).unwrap().list().is_empty());
+    }
+
+    #[test]
+    fn adds_updates_and_removes_templates_and_every_change_survives_a_reload() {
+        let dir = tempdir().unwrap();
+        let store = open(&dir);
+        let first = store.add("Split", split());
+        let second = store.add("All big", ConfigByStep { create_issue: "big".into(), ..split() });
+        assert!(!first.built_in);
+        assert_ne!(first.id, second.id);
+        assert_eq!(open(&dir).list(), [first.clone(), second.clone()]);
+
+        let rebased = ConfigByStep { rebase: "big".into(), ..split() };
+        let renamed = store.update(&first.id, Some("Renamed"), Some(rebased.clone())).unwrap();
+        assert_eq!(
+            renamed,
+            ConfigTemplate {
+                id: first.id.clone(),
+                name: "Renamed".into(),
+                config_by_step: rebased.clone(),
+                built_in: false
+            }
+        );
+        assert_eq!(open(&dir).get(&first.id).as_ref(), Some(&renamed));
+
+        assert_eq!(store.remove(&second.id), Some(second));
+        assert_eq!(open(&dir).list(), std::slice::from_ref(&renamed));
+
+        assert_eq!(store.update(&first.id, None, None), Some(renamed));
+        assert_eq!(store.update("missing", Some("x"), None), None);
+        assert_eq!(store.remove("missing"), None);
+        assert_eq!(store.get("missing"), None);
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, ["config-templates.json"]);
+    }
+
+    #[test]
+    fn does_not_persist_the_built_in_flag() {
+        let dir = tempdir().unwrap();
+        let template = open(&dir).add("Split", split());
+        let raw = fs::read_to_string(dir.path().join("config-templates.json")).unwrap();
+        assert!(raw.starts_with("[\n  {\n    \"id\": ") && raw.ends_with("\n]\n"), "{raw}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap(),
+            json!([{
+                "id": template.id,
+                "name": "Split",
+                "configByStep": {
+                    "create_issue": "default",
+                    "implement": "big",
+                    "fix_ci": "default",
+                    "rebase": "default",
+                    "review": "big",
+                    "address_comments": "default",
+                },
+            }])
+        );
+    }
+
+    #[test]
+    fn refuses_a_malformed_file() {
+        let complete = serde_json::to_value(split()).unwrap();
+        let mut incomplete = complete.clone();
+        incomplete.as_object_mut().unwrap().remove("review");
+        let mut excessive = complete.clone();
+        excessive["bogus"] = json!("default");
+        for contents in [
+            json!({}),
+            json!([{ "id": "a", "name": "A" }]),
+            json!([{ "id": "a", "name": "A", "configByStep": incomplete }]),
+            json!([{ "id": "a", "name": "A", "configByStep": excessive }]),
+            json!([{ "id": "a", "name": 1, "configByStep": complete }]),
+            json!([{ "id": "a", "name": "A", "configByStep": complete, "builtIn": true }]),
+        ] {
+            assert!(refusal(&contents.to_string()).contains("config-templates.json is malformed"), "{contents}");
+        }
+        assert!(refusal("not json").contains("is not JSON"));
+    }
+
+    fn refusal(contents: &str) -> String {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("config-templates.json"), contents).unwrap();
+        match ConfigTemplateStore::open(dir.path()) {
+            Ok(_) => panic!("loaded {contents}"),
+            Err(err) => err.to_string(),
+        }
+    }
+}

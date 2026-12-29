@@ -173,7 +173,7 @@ pub async fn attach_tmux(
         let (docker, exec_id, terminal_id) = (docker.clone(), exec_id.clone(), terminal_id.clone());
         async move {
             if let Err(err) = resize_exec(&docker, &exec_id, size).await {
-                tracing::error!("Could not size terminal {terminal_id}: {err}");
+                eprintln!("Could not size terminal {terminal_id}: {err}");
             }
             drop(first_turn);
         }
