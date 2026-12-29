@@ -20,6 +20,7 @@ use http::StatusCode;
 use http::header::{CACHE_CONTROL, CONNECTION, CONTENT_TYPE};
 use parking_lot::Mutex;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::json;
 
 use super::{
@@ -200,9 +201,12 @@ enum RemovalScope {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RemovalQuery {
     #[serde(default)]
     scope: RemovalScope,
+    #[serde(default, rename = "access_token")]
+    _access_token: IgnoredAny,
 }
 
 async fn remove_containers(State(routes): Routes, QueryParams(query): QueryParams<RemovalQuery>) -> ApiResult {

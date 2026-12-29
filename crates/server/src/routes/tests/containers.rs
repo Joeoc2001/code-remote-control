@@ -202,10 +202,19 @@ async fn removes_only_finished_containers_that_no_task_holds() {
 #[tokio::test]
 async fn refuses_any_other_removal_scope() {
     let api = with_container("running");
-    for query in ["scope=some", "scope=", "scope=finished&scope=finished"] {
+    for query in ["scope=some", "scope=", "scope=finished&scope=finished", "scope[]=finished", "scop=finished"] {
         assert_eq!(api.delete(&format!("/api/containers?{query}")).await.status, 400, "{query}");
     }
     assert!(api.harness.read(|world| world.removed.is_empty()));
+}
+
+#[tokio::test]
+async fn accepts_an_access_token_beside_the_removal_scope() {
+    let api = with_container("exited");
+    api.delete("/api/containers?access_token=s3cret&scope=finished").await.assert_no_content();
+    assert!(api.harness.read(|world| world.removed.is_empty()));
+    api.delete("/api/containers?access_token=s3cret").await.assert_no_content();
+    assert_eq!(api.harness.read(|world| world.removed.clone()), [CONTAINER_ID]);
 }
 
 #[tokio::test]
