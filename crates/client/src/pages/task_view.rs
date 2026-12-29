@@ -465,7 +465,7 @@ fn TaskDetails(task: Signal<Task>, on_changed: Callback<Task>) -> impl IntoView 
     });
     view! {
         <div class="mt-4 space-y-6">
-            <Show when=move || (completed_stages.get() > 0)>
+            <Show when=move || completed_stages.get().gt(&0)>
                 <PreviousStages task=task count=completed_stages />
             </Show>
             <TaskSummary task=task on_changed=on_changed />
@@ -477,7 +477,7 @@ fn TaskDetails(task: Signal<Task>, on_changed: Callback<Task>) -> impl IntoView 
                     }}
                 </h2>
                 <Show
-                    when=move || (current_stage.get().1 > 0)
+                    when=move || current_stage.get().1.gt(&0)
                     fallback=|| {
                         view! { <p class="text-sm text-slate-500">"No agents have been spawned yet."</p> }
                     }

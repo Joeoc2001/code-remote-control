@@ -28,6 +28,8 @@ fn App() -> impl IntoView {
                 <Route path=path!("/") view=pages::home::Home />
                 <Route path=path!("/logs/:id") view=pages::container_logs::ContainerLogs />
                 <Route path=path!("/config-templates") view=pages::config_templates::ConfigTemplates />
+                <Route path=path!("/quick-prompts") view=pages::quick_prompts::QuickPrompts />
+                <Route path=path!("/watched-repos") view=pages::watched_repos::WatchedRepos />
                 <Route path=path!("/tasks") view=pages::tasks::Tasks />
                 <Route path=path!("/tasks/:id") view=pages::task_view::TaskView />
                 <Route path=path!("/view/:id") view=pages::container_view::ContainerView />
