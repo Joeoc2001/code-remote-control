@@ -1,6 +1,10 @@
 pub mod badges;
+pub mod confirm_delete;
 pub mod container_card;
 pub mod layout;
 pub mod link;
+pub mod new_container;
 pub mod prose;
+pub mod repo_picker;
+pub mod select;
 pub mod terminal;

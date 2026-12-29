@@ -24,6 +24,8 @@ fn App() -> impl IntoView {
     view! {
         <Router>
             <Routes fallback=|| ()>
+                <Route path=path!("/") view=pages::home::Home />
+                <Route path=path!("/logs/:id") view=pages::container_logs::ContainerLogs />
                 <Route path=path!("/view/:id") view=pages::container_view::ContainerView />
             </Routes>
         </Router>
