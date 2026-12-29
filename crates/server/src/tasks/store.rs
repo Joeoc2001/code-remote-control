@@ -152,10 +152,15 @@ impl TaskStore {
     }
 
     pub fn remove(&self, id: &str) {
+        self.remove_if(id, |_| true);
+    }
+
+    pub fn remove_if(&self, id: &str, precondition: impl FnOnce(&Task) -> bool) {
         let mut tasks = self.tasks.lock();
-        if tasks.shift_remove(id).is_none() {
+        if !tasks.get(id).is_some_and(precondition) {
             return;
         }
+        tasks.shift_remove(id);
         self.persist(&tasks);
         let logs = self.logs_dir.join(id);
         if logs.exists() {

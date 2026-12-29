@@ -8,20 +8,20 @@ use uuid::Uuid;
 
 use crate::tasks::config_templates::{ConfigTemplateStore, find_template};
 
-pub fn find_unfinished_instance(tasks: &[Task], quick_prompt_id: &str) -> Option<Task> {
+pub fn find_unfinished_instance<'a>(tasks: impl IntoIterator<Item = &'a Task>, quick_prompt_id: &str) -> Option<Task> {
     tasks
-        .iter()
+        .into_iter()
         .find(|task| task.quick_prompt_id.as_deref() == Some(quick_prompt_id) && task.phase != TaskPhase::Merged)
         .cloned()
 }
 
 pub fn find_live_task_holding_review_request<'a>(
-    tasks: &'a [Task],
+    tasks: impl IntoIterator<Item = &'a Task>,
     repo: &RepoRef,
     review_request_id: &str,
     exclude_task_id: Option<&str>,
 ) -> Option<&'a Task> {
-    tasks.iter().find(|task| {
+    tasks.into_iter().find(|task| {
         Some(task.id.as_str()) != exclude_task_id
             && task.is_live()
             && task.is_in(repo)
@@ -29,17 +29,29 @@ pub fn find_live_task_holding_review_request<'a>(
     })
 }
 
-pub fn find_live_task_holding_work_item<'a>(tasks: &'a [Task], repo: &RepoRef, work_item_id: &str) -> Option<&'a Task> {
-    tasks.iter().find(|task| {
+pub fn find_live_task_holding_work_item<'a>(
+    tasks: impl IntoIterator<Item = &'a Task>,
+    repo: &RepoRef,
+    work_item_id: &str,
+) -> Option<&'a Task> {
+    tasks.into_iter().find(|task| {
         task.is_live() && task.is_in(repo) && task.work_item.as_ref().is_some_and(|held| held.id == work_item_id)
     })
 }
 
-fn as_js_string(value: Option<&Value>) -> String {
+pub fn as_js_string(value: Option<&Value>) -> String {
     match value {
         None => "undefined".to_string(),
         Some(Value::String(text)) => text.clone(),
-        Some(other) => other.to_string(),
+        Some(Value::Array(items)) => {
+            let joined: Vec<String> = items
+                .iter()
+                .map(|item| if item.is_null() { String::new() } else { as_js_string(Some(item)) })
+                .collect();
+            joined.join(",")
+        }
+        Some(Value::Object(_)) => "[object Object]".to_string(),
+        Some(scalar @ (Value::Null | Value::Bool(_) | Value::Number(_))) => scalar.to_string(),
     }
 }
 
