@@ -164,3 +164,33 @@ pub fn item_by_key<T: Clone + PartialEq + Send + Sync + 'static>(
         find().or_else(|| previous.cloned()).expect("a row is created from an item that is in the list")
     })
 }
+
+#[derive(Clone, Copy)]
+pub struct Submission {
+    pub busy: RwSignal<bool>,
+    pub error: RwSignal<Option<String>>,
+}
+
+impl Submission {
+    pub fn new() -> Self {
+        Submission { busy: RwSignal::new(false), error: RwSignal::new(None) }
+    }
+
+    pub fn run(self, action: impl Future<Output = api::Result<()>> + 'static) {
+        self.busy.set(true);
+        self.error.set(None);
+        spawn_local(async move {
+            if let Err(failure) = action.await {
+                self.error.set(Some(failure.message));
+            }
+            self.busy.set(false);
+        });
+    }
+}
+
+pub fn upsert_by_id<T>(items: &mut Vec<T>, item: T, id: impl Fn(&T) -> &str) {
+    match items.iter_mut().find(|candidate| id(candidate) == id(&item)) {
+        Some(existing) => *existing = item,
+        None => items.push(item),
+    }
+}

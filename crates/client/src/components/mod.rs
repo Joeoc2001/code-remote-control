@@ -9,5 +9,6 @@ pub mod new_task;
 pub mod prose;
 pub mod repo_picker;
 pub mod select;
+pub mod stored_config;
 pub mod task_card;
 pub mod terminal;
