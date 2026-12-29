@@ -3,16 +3,68 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { request, type IncomingMessage } from "node:http";
 import { Duplex, PassThrough } from "node:stream";
-import { io, type ManagerOptions, type Socket, type SocketOptions } from "socket.io-client";
-import type { ClientToServerEvents, ServerToClientEvents, TerminalSize } from "./helpers/protocol.js";
+import type { ClientMessage, ServerMessage, TerminalSize } from "./helpers/protocol.js";
 import { startUiStub, type StreamSources, type UiStub } from "./helpers/ui-stub.js";
 
 const MAX_UNACKNOWLEDGED_CHUNKS = 32;
 const ACCESS_TOKEN = "s3cret";
 const CONTAINER_ID = "a".repeat(64);
 const SIZE = { cols: 80, rows: 24 };
+const UNAUTHORIZED = 4401;
+const HELLO: ClientMessage = { type: "hello", pageId: "page", pageConnections: 1, lastEnd: null, hungHandshakes: 0, hiddenMs: 0 };
 
-type Client = Socket<ServerToClientEvents, ClientToServerEvents>;
+class Client {
+  readonly socket: WebSocket;
+  readonly received: ServerMessage[] = [];
+  readonly closed: Promise<number>;
+  closeCode: number | null = null;
+  acknowledging = true;
+
+  constructor(headers: Record<string, string> = {}) {
+    this.socket = new WebSocket(`${url.replace("http", "ws")}/api/realtime`, { headers } as never);
+    this.socket.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(data as string) as ServerMessage;
+      this.received.push(message);
+      if (this.acknowledging && (message.type === "terminal-output" || message.type === "log-lines")) {
+        this.send({ type: "received", streamId: message.streamId });
+      }
+    });
+    this.socket.addEventListener("error", () => {});
+    this.closed = new Promise((resolve) =>
+      this.socket.addEventListener("close", ({ code }) => {
+        this.closeCode = code;
+        resolve(code);
+      }),
+    );
+    clients.push(this);
+  }
+
+  send(message: ClientMessage): void {
+    this.socket.send(JSON.stringify(message));
+  }
+
+  of<Type extends ServerMessage["type"]>(type: Type): Array<Extract<ServerMessage, { type: Type }>> {
+    return this.received.filter((message): message is Extract<ServerMessage, { type: Type }> => message.type === type);
+  }
+
+  output(): Array<[number, string]> {
+    return this.of("terminal-output").map(({ streamId, data }) => [streamId, Buffer.from(data, "base64").toString()]);
+  }
+
+  removedContainers(): string[] {
+    return this.of("app").map((message) => (message.payload as { id: string }).id);
+  }
+
+  async opened(message: Extract<ClientMessage, { type: "terminal-open" | "logs-open" }>): Promise<string | null> {
+    const seen = this.received.length;
+    this.send(message);
+    const isAnswer = (answer: ServerMessage) =>
+      ["terminal-opened", "logs-opened", "stream-failed"].includes(answer.type) && (answer as { streamId: number }).streamId === message.streamId;
+    await until(() => this.received.slice(seen).some(isAnswer), "the stream to open or fail");
+    const answer = this.received.slice(seen).find(isAnswer)!;
+    return answer.type === "stream-failed" ? answer.reason : null;
+  }
+}
 
 class FakeTerminal extends Duplex {
   readonly input: string[] = [];
@@ -61,18 +113,13 @@ async function start({ accessToken, ...streams }: Partial<StreamSources> & { acc
   return stub;
 }
 
-const transitions = () => stub!.connections.map(({ event, transport }) => [event, transport]);
-
-function client(options: Partial<ManagerOptions & SocketOptions> = {}): Client {
-  const socket: Client = io(url, { transports: ["websocket"], forceNew: true, reconnection: false, ...options });
-  clients.push(socket);
-  return socket;
-}
-
-async function connected(options?: Partial<ManagerOptions & SocketOptions>): Promise<Client> {
-  const socket = client(options);
-  await once(socket as never, "connect");
-  return socket;
+async function connected(headers?: Record<string, string>, hello: ClientMessage = HELLO): Promise<Client> {
+  const client = new Client(headers);
+  await once(client.socket, "open");
+  client.send(hello);
+  await until(() => client.of("welcome").length === 1 || client.closeCode !== null, "the welcome");
+  assert.equal(client.closeCode, null);
+  return client;
 }
 
 async function until(condition: () => boolean, what: string): Promise<void> {
@@ -83,18 +130,12 @@ async function until(condition: () => boolean, what: string): Promise<void> {
   }
 }
 
-function openTerminal(socket: Client, streamId: number, containerId = CONTAINER_ID): Promise<string | null> {
-  return new Promise((resolve) => socket.emit("terminal-open", streamId, containerId, SIZE, resolve));
-}
+const openTerminal = (client: Client, streamId: number, containerId = CONTAINER_ID) =>
+  client.opened({ type: "terminal-open", streamId, containerId, size: SIZE });
+const openLogs = (client: Client, streamId: number, containerId = CONTAINER_ID) =>
+  client.opened({ type: "logs-open", streamId, containerId });
 
-function collectOutput(socket: Client): Array<[number, string]> {
-  const output: Array<[number, string]> = [];
-  socket.on("terminal-output", (streamId, data, received) => {
-    output.push([streamId, Buffer.from(data as Uint8Array).toString()]);
-    received();
-  });
-  return output;
-}
+const events = () => stub!.connections.map(({ event }) => event);
 
 beforeEach(() => {
   clients = [];
@@ -103,25 +144,30 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  for (const socket of clients) socket.disconnect();
+  for (const { socket } of clients) socket.close();
   await stub?.stop();
   stub = null;
 });
 
 describe("handshake", () => {
-  it("is refused without credentials on both transports, and recorded", async () => {
+  it("is refused without or with wrong credentials, saying so, and recorded", async () => {
     await start({ accessToken: ACCESS_TOKEN });
-    for (const transport of ["websocket", "polling"] as const) {
-      const [error] = (await once(client({ transports: [transport] }) as never, "connect_error")) as [Error & { description?: unknown }];
-      if (transport === "polling") assert.equal(error.description, 403);
+    for (const headers of [{}, { authorization: "Bearer wrong" }, { cookie: "crc_access=wrong" }]) {
+      const client = new Client(headers as Record<string, string>);
+      await once(client.socket, "open");
+      client.send(HELLO);
+      client.send({ type: "terminal-open", streamId: 1, containerId: CONTAINER_ID, size: SIZE });
+      assert.equal(await client.closed, UNAUTHORIZED);
+      assert.deepEqual(client.received, []);
     }
-    await until(() => stub!.connections.length === 2, "the refusals");
-    assert.deepEqual(transitions(), [["refused", "websocket"], ["refused", "polling"]]);
+    await until(() => stub!.connections.length === 3, "the refusals");
+    assert.deepEqual(stub!.connections.map(({ event, reason }) => [event, reason]), Array(3).fill(["refused", "unauthorized"]));
+    assert.equal(terminals.length, 0);
   });
 
   it("is accepted with credentials", async () => {
     await start({ accessToken: ACCESS_TOKEN });
-    await connected({ extraHeaders: { authorization: `Bearer ${ACCESS_TOKEN}` } });
+    await connected({ authorization: `Bearer ${ACCESS_TOKEN}` });
   });
 
   it("is accepted with the cookie the access token was exchanged for", async () => {
@@ -135,237 +181,182 @@ describe("handshake", () => {
     assert.match(setCookie, /HttpOnly/);
     const cookie = setCookie.split(";")[0];
 
-    await connected({ extraHeaders: { cookie } });
+    await connected({ cookie });
     const records = (await (await fetch(`${url}/api/connections`, { headers: { cookie } })).json()) as unknown[];
+    assert.equal(records.length, 1);
     assert.deepEqual(records, stub!.connections);
   });
 
-  it("is refused with wrong credentials", async () => {
-    await start({ accessToken: ACCESS_TOKEN });
-    for (const [name, value] of [["authorization", "Bearer wrong"], ["cookie", "crc_access=wrong"]]) {
-      await once(client({ extraHeaders: { [name]: value } }) as never, "connect_error");
-    }
-  });
-
-  it("is refused from another site's page", async () => {
+  it("is refused from another site's page before the upgrade", async () => {
     await start();
-    await once(client({ extraHeaders: { origin: "https://evil.example" } }) as never, "connect_error");
-    await connected({ extraHeaders: { origin: url } });
+    for (const origin of ["https://evil.example", "null"]) {
+      const client = new Client({ origin });
+      await client.closed;
+      assert.deepEqual(client.received, []);
+    }
+    await until(() => stub!.connections.length === 2, "the refusals");
+    assert.deepEqual(events(), ["refused", "refused"]);
+    await connected({ origin: url });
   });
 
   it("is refused when the Host header is malformed, leaving the server running", async () => {
     await start();
-    const handshake = request(`${url}/socket.io/?EIO=4&transport=polling`, { headers: { host: "a b", origin: url } }).end();
+    const upgrade = {
+      connection: "Upgrade",
+      upgrade: "websocket",
+      "sec-websocket-version": "13",
+      "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+    };
+    const handshake = request(`${url}/api/realtime`, { headers: { ...upgrade, host: "a b", origin: url } }).end();
     const [response] = (await once(handshake, "response")) as [IncomingMessage];
     response.resume();
     assert.equal(response.statusCode, 403);
-    await connected({ extraHeaders: { origin: url } });
+    await connected({ origin: url });
   });
-});
 
-describe("requests from another site's page", () => {
-  const polling = "/socket.io/?EIO=4&transport=polling";
-  const status = async (path: string, init?: RequestInit) => {
-    const response = await fetch(`${url}${path}`, init);
-    await response.text();
-    return response.status;
-  };
-
-  it("cannot open a session through JSONP, which carries no Origin", async () => {
+  it("is dropped when the first message is not a hello", async () => {
     await start();
-    assert.equal(await status(`${polling}&j=0`, { headers: { "sec-fetch-site": "cross-site" } }), 403);
+    const client = new Client();
+    await once(client.socket, "open");
+    client.send({ type: "terminal-open", streamId: 1, containerId: CONTAINER_ID, size: SIZE });
+    await client.closed;
     await until(() => stub!.connections.length === 1, "the refusal");
-    assert.deepEqual(transitions(), [["refused", "polling"]]);
-  });
-
-  it("cannot use an existing session", async () => {
-    await start();
-    const handshake = await (await fetch(`${url}${polling}`)).text();
-    const session = `${polling}&sid=${JSON.parse(handshake.slice(1)).sid}`;
-    const post = (origin: string) => status(session, { method: "POST", headers: { origin }, body: "40" });
-
-    assert.equal(await post("https://evil.example"), 403);
-    assert.equal(await post("null"), 403);
-    assert.equal(await status(`${session}&j=0`), 403);
-    assert.deepEqual(stub!.connections.filter(({ event }) => event === "connect"), []);
-
-    const upgrade = client({ query: { sid: JSON.parse(handshake.slice(1)).sid }, extraHeaders: { origin: "https://evil.example" } });
-    await once(upgrade as never, "connect_error");
-
-    assert.equal(await post(url), 200);
-    await until(() => stub!.connections.some(({ event }) => event === "connect"), "the same-origin session");
+    assert.deepEqual([events(), terminals.length], [["refused"], 0]);
   });
 });
 
 describe("app events", () => {
   it("reach every connected client", async () => {
     await start();
-    const sockets = await Promise.all([connected(), connected()]);
-    const received = sockets.map((socket) => once(socket as never, "container-removed"));
+    const both = await Promise.all([connected(), connected()]);
     stub!.sendEvent("container-removed", { id: "gone" });
-    for (const [payload] of await Promise.all(received)) assert.deepEqual(payload, { id: "gone" });
+    await until(() => both.every((client) => client.of("app").length === 1), "the event");
+    for (const client of both) {
+      assert.deepEqual(client.of("app"), [{ type: "app", event: "container-removed", payload: { id: "gone" } }]);
+    }
   });
 
-  it("missed during a short disconnect are not replayed, and the client is told it was not recovered", async () => {
+  it("missed while disconnected are not replayed", async () => {
     await start();
-    const socket = await connected({ reconnection: true, reconnectionDelay: 200, randomizationFactor: 0 });
-    const received: string[] = [];
-    socket.on("container-removed", ({ id }) => received.push(id));
+    const first = await connected();
     stub!.sendEvent("container-removed", { id: "before" });
-    await until(() => received.length === 1, "the first event");
-
-    const reconnected = once(socket as never, "connect");
-    socket.io.engine.close();
-    await until(() => stub!.connections.some(({ event }) => event === "disconnect"), "the disconnect");
+    await until(() => first.of("app").length === 1, "the first event");
+    first.socket.close();
+    await until(() => events().includes("disconnect"), "the disconnect");
     stub!.sendEvent("container-removed", { id: "during" });
-    await reconnected;
-    stub!.sendEvent("container-removed", { id: "after" });
-    await until(() => received.length === 2, "the event after the reconnect");
 
-    assert.deepEqual(received, ["before", "after"]);
-    assert.ok(!socket.recovered);
-    assert.deepEqual(stub!.connections.map(({ event, recovered }) => [event, recovered]), [["connect", false], ["disconnect", false], ["connect", false]]);
+    const second = await connected();
+    stub!.sendEvent("container-removed", { id: "after" });
+    await until(() => second.of("app").length === 1, "the event after the reconnect");
+    assert.deepEqual([first.removedContainers(), second.removedContainers()], [["before"], ["after"]]);
   });
 
-  it("reach a client in a burst larger than the default send buffer", async () => {
+  it("reach a client in a burst, in order", async () => {
     await start();
-    const socket = await connected();
-    const received: string[] = [];
-    socket.on("container-removed", ({ id }) => received.push(id));
+    const client = await connected();
     const sent = Array.from({ length: 2000 }, (_, index) => String(index));
     for (const id of sent) stub!.sendEvent("container-removed", { id });
-    await until(() => received.length === sent.length, "every event");
-    assert.deepEqual(received, sent);
+    await until(() => client.of("app").length === sent.length, "every event");
+    assert.deepEqual(client.removedContainers(), sent);
   });
 });
 
 describe("the connection log", () => {
   const disconnectReason = async (): Promise<string | null> => {
-    await until(() => stub!.connections.some(({ event }) => event === "disconnect"), "the disconnect");
+    await until(() => events().includes("disconnect"), "the disconnect");
     return stub!.connections.find(({ event }) => event === "disconnect")!.reason;
   };
 
-  it("names the socket, transport and user agent", async () => {
+  it("names the user agent, the page and how its last connection ended", async () => {
     await start();
-    const socket = await connected({ extraHeaders: { "user-agent": "test agent" } });
-    const polling = await connected({ transports: ["polling"], extraHeaders: { "user-agent": "polling agent" } });
-    await until(() => stub!.connections.length === 2, "the connections");
-    assert.deepEqual(
-      stub!.connections.map(({ at, ...record }) => record),
-      [
-        { event: "connect", socketId: socket.id, transport: "websocket", recovered: false, reason: null, userAgent: "test agent" },
-        { event: "connect", socketId: polling.id, transport: "polling", recovered: false, reason: null, userAgent: "polling agent" },
-      ],
-    );
-  });
-
-  it("follows an upgrade from polling", async () => {
-    await start();
-    const socket = await connected({ transports: ["polling", "websocket"] });
-    await until(() => socket.io.engine.transport.name === "websocket", "the upgrade");
-    assert.equal(await openTerminal(socket, 1), null);
-    socket.disconnect();
+    const page = { pageId: "p1", pageConnections: 3, lastEnd: "closed with 1006", hungHandshakes: 1, hiddenMs: 1500 };
+    const client = await connected({ "user-agent": "test agent" }, { type: "hello", ...page });
+    client.socket.close();
     await until(() => stub!.connections.length === 2, "the disconnect");
-    assert.deepEqual(transitions(), [["connect", "polling"], ["disconnect", "websocket"]]);
+    const [connect, disconnect] = stub!.connections.map(({ at, socketId, ...record }) => record);
+    assert.deepEqual(connect, { event: "connect", reason: null, userAgent: "test agent", ...page });
+    assert.deepEqual(disconnect, { ...connect, event: "disconnect", reason: "closed by the client with 1005" });
+    assert.ok(stub!.connections[0].socketId);
+    assert.equal(stub!.connections[0].socketId, stub!.connections[1].socketId);
   });
 
   for (const [how, reason, end] of [
-    ["the client disconnects", "client namespace disconnect", (socket) => void socket.disconnect()],
-    ["the client closes its transport", "transport close", (socket) => void socket.io.engine.close()],
-    ["the network drops", "transport close", () => stub!.setReachable(false)],
-    ["the client sends an unknown event", "server namespace disconnect", (socket) => void (socket as Socket).emit("unknown")],
-    ["the server restarts", "server shutting down", () => void stub!.restart()],
-  ] as Array<[string, string, (socket: Client) => void]>) {
-    it(`gives "${reason}" as the reason when ${how}`, async () => {
+    ["the client closes the connection", /^closed by the client with 3000$/, (client) => client.socket.close(3000)],
+    ["the network drops", /^connection lost: /, () => stub!.setReachable(false)],
+    ["the client sends an unknown message", /^malformed message$/, (client) => client.send({ type: "unknown" } as never)],
+    ["the server restarts", /^server shutting down$/, () => void stub!.restart()],
+  ] as Array<[string, RegExp, (client: Client) => void]>) {
+    it(`gives ${reason} as the reason when ${how}`, async () => {
       await start();
       end(await connected());
-      assert.equal(await disconnectReason(), reason);
+      assert.match((await disconnectReason())!, reason);
     });
   }
-
-  it("records requests for a session the server does not know", async () => {
-    await start();
-    const response = await fetch(`${url}/socket.io/?EIO=4&transport=polling&sid=AAAAAAAAAAAAAAHs`);
-    assert.equal(response.status, 400);
-    assert.equal((await response.json() as { message: string }).message, "Session ID unknown");
-    await until(() => stub!.connections.length === 1, "the refusal");
-    assert.equal(stub!.connections[0].reason, "Session ID unknown");
-  });
 });
 
 describe("a restarting server", () => {
-  it("is reconnected to by its clients", async () => {
+  it("closes its clients' connections with a code that is not a refusal", async () => {
     await start();
-    const socket = await connected({ reconnection: true, reconnectionDelay: 50, randomizationFactor: 0 });
-    const lost = once(socket as never, "disconnect");
-    const reconnected = once(socket as never, "connect");
+    const client = await connected();
     await stub!.restart();
-    assert.equal((await lost)[0], "transport close");
-    await reconnected;
+    assert.equal(await client.closed, 1012);
+    await connected();
   });
 
   it("does not tell a client whose handshake it interrupts to give up", async () => {
-    let release = (): void => {};
-    const releasing = new Promise<void>((resolve) => (release = resolve));
-    await start({
-      attachTerminal: async (containerId, size) => ({
-        ...(await defaults.attachTerminal(containerId, size)),
-        dispose: () => releasing,
-      }),
-    });
-    await openTerminal(await connected(), 1);
-    const messages: string[] = [];
-    const joining = new WebSocket(`${url.replace("http", "ws")}/socket.io/?EIO=4&transport=websocket`);
-    joining.addEventListener("message", ({ data }) => messages.push(data as string));
-    await until(() => messages.some((message) => message.startsWith("0{")), "the handshake");
-
-    const restarted = stub!.restart();
-    await until(() => stub!.connections.some(({ reason }) => reason === "server shutting down"), "the shutdown");
-    joining.send("40");
-    await until(() => messages.some((message) => message.startsWith("4")), "an answer");
-    release();
-    await restarted;
-
-    assert.deepEqual(messages.filter((message) => message.startsWith("44")), []);
-    assert.equal(stub!.connections.filter(({ event }) => event === "connect").length, 1);
+    await start();
+    const joining = new Client();
+    await once(joining.socket, "open");
+    await stub!.restart();
+    assert.equal(await joining.closed, 1012);
+    assert.deepEqual(events(), ["refused"]);
   });
 });
 
 describe("terminals", () => {
-  for (const transport of ["websocket", "polling"] as const) {
-    it(`carry input, output and sizes to the container's terminal over ${transport}`, async () => {
-      await start();
-      const socket = await connected({ transports: [transport] });
-      const output = collectOutput(socket);
-      assert.equal(await openTerminal(socket, 1), null);
+  it("carry input, output and sizes to the container's terminal", async () => {
+    await start();
+    const client = await connected();
+    assert.equal(await openTerminal(client, 1), null);
 
-      terminals[0].push(Buffer.from("prompt ✻"));
-      await until(() => output.length === 1, "output");
-      assert.deepEqual(output, [[1, "prompt ✻"]]);
+    terminals[0].push(Buffer.from("prompt ✻"));
+    await until(() => client.output().length === 1, "output");
+    assert.deepEqual(client.output(), [[1, "prompt ✻"]]);
 
-      socket.emit("terminal-input", 1, "ls\r");
-      socket.emit("terminal-resize", 1, { cols: 100, rows: 40 });
-      await until(() => terminals[0].sizes.length === 2, "the resize");
-      assert.deepEqual(terminals[0].input, ["ls\r"]);
-      assert.deepEqual(terminals[0].sizes, [SIZE, { cols: 100, rows: 40 }]);
-    });
-  }
+    client.send({ type: "terminal-input", streamId: 1, data: "ls\r" });
+    client.send({ type: "terminal-resize", streamId: 1, size: { cols: 100, rows: 40 } });
+    await until(() => terminals[0].sizes.length === 2 && terminals[0].input.length === 1, "the input and resize");
+    assert.deepEqual(terminals[0].input, ["ls\r"]);
+    assert.deepEqual(terminals[0].sizes, [SIZE, { cols: 100, rows: 40 }]);
+  });
+
+  it("carry output that splits a character between chunks", async () => {
+    await start();
+    const client = await connected();
+    await openTerminal(client, 1);
+    const bytes = Buffer.from("✻");
+    terminals[0].push(bytes.subarray(0, 1));
+    await until(() => client.of("terminal-output").length === 1, "the first byte");
+    terminals[0].push(bytes.subarray(1));
+    await until(() => client.of("terminal-output").length === 2, "the other bytes");
+    const chunks = client.of("terminal-output").map(({ data }) => Buffer.from(data, "base64"));
+    assert.equal(Buffer.concat(chunks).toString(), "✻");
+  });
 
   it("only send output to the socket that opened them", async () => {
     await start();
     const [owner, other] = await Promise.all([connected(), connected()]);
-    const [ownerOutput, otherOutput] = [collectOutput(owner), collectOutput(other)];
     await openTerminal(owner, 1);
     await openTerminal(other, 1);
     terminals[0].push(Buffer.from("private"));
     terminals[1].push(Buffer.from("elsewhere"));
-    await until(() => ownerOutput.length + otherOutput.length === 2, "output");
-    assert.deepEqual([ownerOutput, otherOutput], [[[1, "private"]], [[1, "elsewhere"]]]);
+    await until(() => owner.output().length + other.output().length === 2, "output");
+    assert.deepEqual([owner.output(), other.output()], [[[1, "private"]], [[1, "elsewhere"]]]);
   });
 
   for (const [how, end] of [
-    ["closed", (socket: Client) => void socket.emit("terminal-close", 1)],
-    ["disconnected", (socket: Client) => void socket.disconnect()],
+    ["closed", (socket: Client) => void socket.send({ type: "terminal-close", streamId: 1 })],
+    ["disconnected", (socket: Client) => void socket.socket.close()],
   ] as const) {
     it(`are released when ${how}`, async () => {
       await start();
@@ -396,34 +387,20 @@ describe("terminals", () => {
     await start();
     const socket = await connected();
     await openTerminal(socket, 1);
-    const closed = once(socket as never, "terminal-closed");
     terminals[0].push(null);
-    assert.deepEqual((await closed).slice(0, 2), [1, "tmux exited"]);
+    await until(() => socket.of("terminal-closed").length === 1, "the reason");
+    assert.deepEqual(socket.of("terminal-closed"), [{ type: "terminal-closed", streamId: 1, reason: "tmux exited" }]);
     await until(() => terminals[0].disposed, "the terminal to be released");
   });
 
-  it("report a container that cannot be opened through the acknowledgement", async () => {
+  it("report a container that cannot be opened", async () => {
     await start({ attachTerminal: async () => { throw new Error("Container is not managed by CRC"); } });
     const socket = await connected();
     assert.equal(await openTerminal(socket, 1), "Failed to open the terminal");
-    assert.equal(socket.connected, true);
+    assert.equal(socket.closeCode, null);
   });
 
-  it("are not replayed to a reconnected client", async () => {
-    await start();
-    const socket = await connected({ reconnection: true, reconnectionDelay: 50, randomizationFactor: 0 });
-    const output = collectOutput(socket);
-    await openTerminal(socket, 1);
-    terminals[0].push(Buffer.from("live"));
-    await until(() => output.length === 1, "output");
-    const reconnected = once(socket as never, "connect");
-    socket.io.engine.close();
-    await reconnected;
-    await until(() => terminals[0].disposed, "the terminal to be released");
-    assert.deepEqual(output, [[1, "live"]]);
-  });
-
-  it("are released when closed while still opening, without an acknowledgement", async () => {
+  it("are released when closed while still opening, without saying they opened", async () => {
     let finishOpening = (): void => {};
     const opening = new Promise<void>((resolve) => (finishOpening = resolve));
     await start({
@@ -434,86 +411,75 @@ describe("terminals", () => {
       },
     });
     const socket = await connected();
-    let acknowledged = false;
-    socket.emit("terminal-open", 1, CONTAINER_ID, SIZE, () => (acknowledged = true));
-    socket.emit("terminal-close", 1);
+    socket.send({ type: "terminal-open", streamId: 1, containerId: CONTAINER_ID, size: SIZE });
+    socket.send({ type: "terminal-close", streamId: 1 });
     await until(() => terminals.length === 1, "the terminal to start opening");
     assert.equal(await openTerminal(socket, 2, "../etc"), "Failed to open the terminal");
     finishOpening();
     await until(() => terminals[0].disposed, "the terminal to be released");
-    assert.equal(acknowledged, false);
+    assert.deepEqual(socket.of("terminal-opened"), []);
   });
 
   it("refuse a stream id that is already open, keeping the first", async () => {
     await start();
     const socket = await connected();
-    const output = collectOutput(socket);
     await openTerminal(socket, 1);
     assert.equal(await openTerminal(socket, 1), "Failed to open the terminal");
     terminals[0].push(Buffer.from("still here"));
-    await until(() => output.length === 1, "output");
+    await until(() => socket.output().length === 1, "output");
     assert.equal(terminals.length, 1);
   });
 
   it("wait for a client that has not acknowledged, then deliver the rest in order", async () => {
     await start();
     const socket = await connected();
-    const received: string[] = [];
-    const acknowledgements: Array<() => void> = [];
-    socket.on("terminal-output", (_streamId, data, acknowledge) => {
-      received.push(Buffer.from(data as Uint8Array).toString());
-      acknowledgements.push(acknowledge);
-    });
+    socket.acknowledging = false;
+    let acknowledged = 0;
+    const received = () => socket.output().map(([, text]) => text);
     await openTerminal(socket, 1);
     const chunks = Array.from({ length: 100 }, (_, index) => `chunk ${index}`);
     for (const chunk of chunks) {
       terminals[0].push(Buffer.from(chunk));
       await new Promise(setImmediate);
     }
-    await until(() => received.length >= MAX_UNACKNOWLEDGED_CHUNKS, "the first chunks");
+    await until(() => received().length >= MAX_UNACKNOWLEDGED_CHUNKS, "the first chunks");
     await new Promise((resolve) => setTimeout(resolve, 100));
-    assert.equal(received.length, MAX_UNACKNOWLEDGED_CHUNKS);
-    while (received.length < chunks.length) {
-      for (const acknowledge of acknowledgements.splice(0)) acknowledge();
+    assert.equal(received().length, MAX_UNACKNOWLEDGED_CHUNKS);
+    while (received().length < chunks.length) {
+      for (; acknowledged < received().length; acknowledged += 1) socket.send({ type: "received", streamId: 1 });
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
-    assert.deepEqual(received, chunks);
+    assert.deepEqual(received(), chunks);
   });
 });
 
 describe("logs", () => {
-  it("report a container that cannot be opened through the acknowledgement", async () => {
+  it("report a container that cannot be opened", async () => {
     await start({ openLogLines: async () => { throw new Error("no such container"); } });
     const socket = await connected();
-    const error = await new Promise((resolve) => socket.emit("logs-open", 1, CONTAINER_ID, resolve));
-    assert.equal(error, "Failed to connect to log stream");
+    assert.equal(await openLogs(socket, 1), "Failed to connect to log stream");
   });
 
   it("deliver lines, then say the log ended", async () => {
     await start();
     const socket = await connected();
-    const received: string[] = [];
-    socket.on("log-lines", (streamId, lines, acknowledge) => {
-      assert.equal(streamId, 7);
-      received.push(...lines);
-      acknowledge();
-    });
-    const ended = once(socket as never, "log-ended");
-    assert.equal(await new Promise((resolve) => socket.emit("logs-open", 7, CONTAINER_ID, resolve)), null);
+    assert.equal(await openLogs(socket, 7), null);
     logs[0].write(["one", "two"]);
     logs[0].end(["three"]);
-    assert.equal((await ended)[0], 7);
-    assert.deepEqual(received, ["one", "two", "three"]);
+    await until(() => socket.of("log-ended").length === 1, "the end");
+    assert.equal(socket.of("log-ended")[0].streamId, 7);
+    assert.ok(socket.of("log-lines").every(({ streamId }) => streamId === 7));
+    assert.deepEqual(socket.of("log-lines").flatMap(({ lines }) => lines), ["one", "two", "three"]);
   });
 
   for (const [how, end] of [
-    ["closed", (socket: Client) => void socket.emit("logs-close", 7)],
-    ["disconnected", (socket: Client) => void socket.disconnect()],
+    ["closed", (socket: Client) => void socket.send({ type: "logs-close", streamId: 7 })],
+    ["disconnected", (socket: Client) => void socket.socket.close()],
   ] as const) {
     it(`release the container's stream when ${how}`, async () => {
       await start();
       const socket = await connected();
-      await new Promise((resolve) => socket.emit("logs-open", 7, CONTAINER_ID, resolve));
+      await openLogs(socket, 7);
       end(socket);
       await until(() => logs[0].destroyed, "the log stream to be destroyed");
     });
@@ -521,28 +487,31 @@ describe("logs", () => {
 });
 
 describe("an invalid container id", () => {
-  it("is refused through the acknowledgement without dropping the connection", async () => {
+  it("is refused without dropping the connection", async () => {
     await start();
     const socket = await connected();
     assert.equal(await openTerminal(socket, 1, "../etc"), "Failed to open the terminal");
-    assert.equal(await new Promise((resolve) => socket.emit("logs-open", 2, "../etc", resolve)), "Failed to connect to log stream");
-    assert.deepEqual([terminals.length, logs.length, socket.connected], [0, 0, true]);
+    assert.equal(await openLogs(socket, 2, "../etc"), "Failed to connect to log stream");
+    assert.deepEqual([terminals.length, logs.length, socket.closeCode], [0, 0, null]);
   });
 });
 
 describe("malformed messages", () => {
-  for (const [name, args] of [
-    ["terminal-open", [1, CONTAINER_ID, { cols: 0, rows: 24 }, () => {}]],
-    ["terminal-open", [1, CONTAINER_ID, SIZE]],
-    ["terminal-input", [1, { data: "x" }]],
-    ["toString", []],
-  ] as Array<[string, unknown[]]>) {
-    it(`disconnect the sender of ${name} ${JSON.stringify(args)} without harming the server`, async () => {
+  for (const message of [
+    JSON.stringify({ type: "terminal-open", streamId: 1, containerId: CONTAINER_ID, size: { cols: 0, rows: 24 } }),
+    JSON.stringify({ type: "terminal-open", streamId: 1, containerId: CONTAINER_ID }),
+    JSON.stringify({ type: "terminal-input", streamId: 1, data: { data: "x" } }),
+    JSON.stringify({ type: "toString" }),
+    JSON.stringify(HELLO),
+    "not JSON",
+    new Uint8Array([1, 2, 3]),
+    "x".repeat(1_000_001),
+  ]) {
+    it(`disconnect the sender of ${String(message).slice(0, 100)} without harming the server`, async () => {
       await start();
-      const socket = await connected();
-      const disconnected = once(socket as never, "disconnect");
-      (socket as Socket).emit(name, ...args);
-      await disconnected;
+      const client = await connected();
+      client.socket.send(message);
+      await client.closed;
       assert.equal(terminals.length, 0);
       await connected();
     });

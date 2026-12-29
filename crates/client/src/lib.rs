@@ -11,6 +11,7 @@ mod hooks;
 mod js;
 mod pages;
 mod realtime;
+mod recovery;
 mod release_chain_text;
 mod task_order;
 mod task_text;
@@ -22,6 +23,7 @@ use wasm_bindgen::JsCast;
 
 #[component]
 fn App() -> impl IntoView {
+    realtime::provide_connection();
     view! {
         <Router>
             <Routes fallback=|| ()>
@@ -40,7 +42,6 @@ fn App() -> impl IntoView {
 
 pub fn mount() {
     console_error_panic_hook::set_once();
-    realtime::connect();
     let root = document().get_element_by_id("root").expect("index.html has a root element");
     leptos::mount::mount_to(root.unchecked_into(), App).forget();
 }

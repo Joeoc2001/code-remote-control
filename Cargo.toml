@@ -7,6 +7,7 @@ version = "2.0.0"
 edition = "2024"
 
 [workspace.dependencies]
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "wasmbind"] }
 crc-protocol = { path = "crates/protocol" }
 indexmap = { version = "2", features = ["serde"] }

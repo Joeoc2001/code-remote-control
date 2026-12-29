@@ -2,7 +2,7 @@ This is a repo for a web app which lets me manage containers for running remote 
 
 ## Functionality
 
-This app functions as a wrapper around Docker to spawn containers which each run a coding agent inside a mobile-friendly web terminal (xterm.js attached to the container's tmux session over Socket.IO).
+This app functions as a wrapper around Docker to spawn containers which each run a coding agent inside a mobile-friendly web terminal (xterm.js attached to the container's tmux session over a WebSocket).
 
 ## Repo setup
 
@@ -14,9 +14,9 @@ These can both be found in `./docker`.
 
 The Rust code is a workspace of three crates in `./crates`:
 
-- `protocol` — Types and logic shared by the other two: configuration schema, container and task shapes, Socket.IO events, agent prompts and release logic.
-- `server` — Two binaries. `crc-server` manages Docker containers, schedules tasks, relays terminals and logs over Socket.IO, and integrates with GitHub/GitLab. `crc-agent` runs *inside* each `env` container: `crc-agent serve` is the metadata server (`/api/code-status`, `/api/instance-status`), and `crc-agent hook …` is what both agent harnesses call from their hooks. `crc-agent` is built without the `server` feature so it stays small. The files and env each harness needs at container creation are in `src/harness`. A third binary, `ui-stub`, serves the client to the browser specs with stubbed API replies and the real realtime code.
-- `client` — Leptos frontend, compiled to wasm by Trunk. xterm.js and socket.io-client are vendored in `vendor/` with checksums; no npm is needed to build it.
+- `protocol` — Types and logic shared by the other two: configuration schema, container and task shapes, WebSocket messages, agent prompts and release logic.
+- `server` — Two binaries. `crc-server` manages Docker containers, schedules tasks, relays terminals and logs over a WebSocket, and integrates with GitHub/GitLab. `crc-agent` runs *inside* each `env` container: `crc-agent serve` is the metadata server (`/api/code-status`, `/api/instance-status`), and `crc-agent hook …` is what both agent harnesses call from their hooks. `crc-agent` is built without the `server` feature so it stays small. The files and env each harness needs at container creation are in `src/harness`. A third binary, `ui-stub`, serves the client to the browser specs with stubbed API replies and the real realtime code.
+- `client` — Leptos frontend, compiled to wasm by Trunk. The WebSocket reconnects through `leptos-use-websocket`; `src/recovery.rs` decides when a hung or silent one is replaced. xterm.js is vendored in `vendor/` with checksums; no npm is needed to build it.
 
 `fixtures/parity` holds inputs and outputs recorded from the TypeScript implementation this replaced; Rust tests replay them.
 
@@ -78,8 +78,11 @@ Other useful read-only endpoints on the same server:
 - `GET /api/containers` — all managed containers and their health.
 - `GET /api/containers/:id/instance-status` — the agent's working/waiting state.
 - `GET /api/containers/:id/code-status` — git branch, commit, PR/MR, pipeline.
-- `GET /api/connections` — the most recent browser Socket.IO connects, disconnects
-  (with Socket.IO's reason) and refused handshakes, with transport and user agent.
+- `GET /api/connections` — the most recent browser WebSocket connects, disconnects
+  (with the reason) and refused handshakes, with the user agent. Each connect tells
+  which page load it came from (`pageId`, `pageConnections`), why that page's last
+  connection ended (`lastEnd`), how many handshakes hung since (`hungHandshakes`) and
+  how long the page was hidden (`hiddenMs`).
   Held in memory, so a server restart clears it.
 
 Note: the log endpoint only serves server-managed `crc-*` containers

@@ -2,7 +2,6 @@ use std::future::Future;
 
 use crc_protocol::{ConfigByStep, ConfigSummary, ConfigTemplate, SaveConfigTemplateRequest, TASK_STEPS};
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
 use crate::api;
 use crate::browser::confirm;
@@ -10,7 +9,7 @@ use crate::components::config_picker::ConfigStepGrid;
 use crate::components::layout::{Footer, Header, PageError, PageSpinner};
 use crate::components::stored_config::{ROW_BUTTON_CLASS, ROW_DELETE_BUTTON_CLASS};
 use crate::config_choice::config_option_label;
-use crate::hooks::{Submission, item_by_key, upsert_by_id};
+use crate::hooks::{LoadState, Submission, item_by_key, upsert_by_id, use_page_load};
 use crate::task_text::step_label;
 
 const CARD_CLASS: &str = "rounded-xl border border-slate-800/80 bg-slate-900/70 p-4 flex flex-col gap-3";
@@ -312,35 +311,27 @@ fn TemplateSections(list: TemplateList) -> impl IntoView {
 #[component]
 pub fn ConfigTemplates() -> impl IntoView {
     let list = TemplateList { configs: RwSignal::new(Vec::new()), templates: RwSignal::new(Vec::new()) };
-    let loading = RwSignal::new(true);
-    let error = RwSignal::new(None::<String>);
 
-    let load = Callback::new(move |()| {
-        spawn_local(async move {
-            match futures::try_join!(api::fetch_configs(), api::fetch_config_templates()) {
-                Ok((configs, templates)) => {
-                    list.configs.set(configs);
-                    list.templates.set(templates);
-                    error.set(None);
-                }
-                Err(failure) => {
-                    leptos::logging::error!("Failed to load configuration templates: {failure}");
-                    error.set(Some("Failed to load configuration templates".to_owned()));
-                }
-            }
-            loading.set(false);
-        });
-    });
-    load.run(());
+    let page = use_page_load(
+        "Failed to load configuration templates",
+        async || futures::try_join!(api::fetch_configs(), api::fetch_config_templates()),
+        move |(configs, templates)| {
+            list.configs.set(configs);
+            list.templates.set(templates);
+        },
+    );
+    page.load.run(());
 
     view! {
         <div class="min-h-screen bg-slate-950 text-slate-100">
             <Header />
             <main class="max-w-7xl mx-auto px-4 py-8 space-y-6">
-                {move || match (loading.get(), error.get()) {
-                    (true, _) => view! { <PageSpinner /> }.into_any(),
-                    (false, Some(message)) => view! { <PageError message=message on_retry=load /> }.into_any(),
-                    (false, None) => view! { <TemplateSections list=list /> }.into_any(),
+                {move || match page.state() {
+                    LoadState::Loading => view! { <PageSpinner /> }.into_any(),
+                    LoadState::Failed(message) => {
+                        view! { <PageError message=message on_retry=page.load /> }.into_any()
+                    }
+                    LoadState::Loaded => view! { <TemplateSections list=list /> }.into_any(),
                 }}
             </main>
             <Footer />

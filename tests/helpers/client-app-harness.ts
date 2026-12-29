@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { chromium, type Browser } from "playwright";
 import { TASK_STEPS, type AppEvents, type ConfigSummary, type ConfigTemplate, type Task, type TaskStep } from "./protocol.js";
-import { repoRoot, startUiStub, type ConnectionRecord, type StreamSources } from "./ui-stub.js";
+import { repoRoot, startUiStub, type ConnectionRecord, type StreamSources, type UiStub } from "./ui-stub.js";
 
 const clientDist = process.env.CRC_CLIENT_DIST ?? join(repoRoot, "crates/client/dist");
 
@@ -81,7 +81,11 @@ export interface ClientAppHarness {
   sendEvent: (event: string, data: unknown) => void;
   connections: () => ConnectionRecord[];
   setReachable: (reachable: boolean) => void;
-  setAuthorized: (authorized: boolean) => void;
+  setAuthorized: UiStub["setAuthorized"];
+  setRealtime: UiStub["setRealtime"];
+  setHung: UiStub["setHung"];
+  setFailing: UiStub["setFailing"];
+  setMissing: UiStub["setMissing"];
   restartServer: () => Promise<void>;
   setStub: (path: string, response: unknown) => void;
   stop: () => Promise<void>;
@@ -116,6 +120,10 @@ export async function startClientApp(
     connections: () => server.connections,
     setReachable: server.setReachable,
     setAuthorized: server.setAuthorized,
+    setRealtime: server.setRealtime,
+    setHung: server.setHung,
+    setFailing: server.setFailing,
+    setMissing: server.setMissing,
     restartServer: server.restart,
     setStub: server.setStub,
     stop: async () => {

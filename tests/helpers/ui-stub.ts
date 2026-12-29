@@ -15,10 +15,13 @@ export interface ConnectionRecord {
   event: "connect" | "disconnect" | "refused";
   at: string;
   socketId: string | null;
-  transport: string | null;
-  recovered: boolean | null;
   reason: string | null;
   userAgent: string | null;
+  pageId?: string;
+  pageConnections?: number;
+  lastEnd?: string | null;
+  hungHandshakes?: number;
+  hiddenMs?: number;
 }
 
 export interface TerminalAttachment {
@@ -33,6 +36,8 @@ export interface StreamSources {
   openLogLines: (containerId: string) => Promise<Readable>;
 }
 
+export type RealtimeBehaviour = "served" | "hangingHandshake" | "silent";
+
 export interface UiStub {
   origin: string;
   connections: ConnectionRecord[];
@@ -41,6 +46,10 @@ export interface UiStub {
   setStub: (path: string, response: unknown) => void;
   setReachable: (reachable: boolean) => void;
   setAuthorized: (authorized: boolean) => void;
+  setRealtime: (behaviour: RealtimeBehaviour) => void;
+  setHung: (path: string, hung: boolean) => void;
+  setFailing: (path: string, failing: boolean) => void;
+  setMissing: (path: string, missing: boolean) => void;
   restart: () => Promise<void>;
   stop: () => Promise<void>;
 }
@@ -177,6 +186,10 @@ export async function startUiStub(
     setStub: (path, response) => send("setStub", { path, response }),
     setReachable: (reachable) => send("setReachable", { reachable }),
     setAuthorized: (authorized) => send("setAuthorized", { authorized }),
+    setRealtime: (behaviour) => send("setRealtime", { behaviour }),
+    setHung: (path, hung) => send("setHung", { path, hung }),
+    setFailing: (path, failing) => send("setFailing", { path, failing }),
+    setMissing: (path, missing) => send("setMissing", { path, missing }),
     restart: async () => {
       const restarted = listening();
       send("restart");

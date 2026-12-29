@@ -6,11 +6,11 @@ use leptos_router::hooks::use_params_map;
 use crate::api::{self, TaskChange};
 use crate::browser::{clock_time, confirm, format_timestamp, keep_until_cleanup, now};
 use crate::components::badges::{ApprovedCheck, ReviewRequestBadge, StatusPill, TaskPhaseBadge};
-use crate::components::layout::{Footer, Header, PageSpinner, PanelSpinner};
+use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, PageSpinner, PanelSpinner, StaleNotice};
 use crate::components::link::{Link, use_go_to};
 use crate::components::task_card::{TaskOriginBadges, TaskProgressBadges, resume_label};
 use crate::durations::{format_duration, format_time_ago};
-use crate::hooks::item_by_key;
+use crate::hooks::{LoadState, item_by_key, use_page_load};
 use crate::realtime::subscribe_to_events;
 use crate::release_chain_text::{RELEASE_COOLDOWN_MINUTES, task_cooldown_text};
 use crate::task_text::{step_label, task_title};
@@ -491,38 +491,33 @@ fn TaskDetails(task: Signal<Task>, on_changed: Callback<Task>) -> impl IntoView 
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PageState {
-    Loading,
-    Failed,
-    Loaded,
-}
-
 #[component]
 pub fn TaskView() -> impl IntoView {
     let params = use_params_map();
     let id = Memo::new(move |_| params.with(|params| params.get("id").unwrap_or_default()));
     let go_to = use_go_to();
     let task = RwSignal::new(None::<Task>);
-    let loading = RwSignal::new(true);
-    let failed = RwSignal::new(false);
 
-    let load = move |id: String| {
-        spawn_local(async move {
-            match api::fetch_task(&id).await {
-                Ok(fetched) => {
-                    task.set(Some(fetched));
-                    failed.set(false);
-                }
-                Err(failure) => {
-                    leptos::logging::error!("Failed to load task: {failure}");
-                    failed.set(true);
-                }
+    let page = use_page_load(
+        "Failed to load task",
+        move || {
+            let id = id.get_untracked();
+            async move { api::fetch_task(&id).await }
+        },
+        move |fetched| task.set(Some(fetched)),
+    );
+    Effect::new(move |_| {
+        id.track();
+        page.restart();
+    });
+    Effect::new({
+        let go_to = go_to.clone();
+        move |_| {
+            if page.is_gone() {
+                go_to("/tasks");
             }
-            loading.set(false);
-        });
-    };
-    Effect::new(move |_| load(id.get()));
+        }
+    });
 
     keep_until_cleanup(subscribe_to_events(
         move |event| match event {
@@ -543,34 +538,27 @@ pub fn TaskView() -> impl IntoView {
             | AppEvent::WatchedRepoUpdated(_)
             | AppEvent::WatchedRepoRemoved(_) => {}
         },
-        move || load(id.get_untracked()),
+        move || page.load.run(()),
     ));
 
-    let state = Memo::new(move |_| match (loading.get(), failed.get() || task.with(Option::is_none)) {
-        (true, _) => PageState::Loading,
-        (false, true) => PageState::Failed,
-        (false, false) => PageState::Loaded,
-    });
+    let state = Memo::new(move |_| page.state());
     let loaded = Signal::derive(move || task.get().expect("the details are shown once a task has loaded"));
 
     view! {
         <div class="min-h-screen bg-slate-950 text-slate-100">
             <Header />
+            <ConnectionBanner />
             <main class="max-w-4xl mx-auto px-4 py-8">
                 <Link to="/tasks" attr:class="text-sm text-slate-400 hover:text-slate-100 transition-colors">
                     "← All tasks"
                 </Link>
+                <StaleNotice page=page />
                 {move || match state.get() {
-                    PageState::Loading => view! { <PageSpinner /> }.into_any(),
-                    PageState::Failed => {
-                        view! {
-                            <div class="text-center py-20">
-                                <p class="text-rose-300 text-lg">"Failed to load task"</p>
-                            </div>
-                        }
-                            .into_any()
+                    LoadState::Loading => view! { <PageSpinner /> }.into_any(),
+                    LoadState::Failed(message) => {
+                        view! { <PageError message=message on_retry=page.load /> }.into_any()
                     }
-                    PageState::Loaded => {
+                    LoadState::Loaded => {
                         view! {
                             <TaskDetails
                                 task=loaded

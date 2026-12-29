@@ -11,17 +11,19 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Headers, RequestInit, Response, UrlSearchParams};
+use web_sys::{AbortSignal, Headers, RequestInit, Response, UrlSearchParams};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiError {
     name: String,
     pub message: String,
+    pub unanswered: bool,
+    pub not_found: bool,
 }
 
 impl ApiError {
     fn new(message: impl Into<String>) -> Self {
-        ApiError { name: "Error".to_owned(), message: message.into() }
+        ApiError { name: "Error".to_owned(), message: message.into(), unanswered: false, not_found: false }
     }
 }
 
@@ -34,21 +36,28 @@ impl Display for ApiError {
 impl From<JsValue> for ApiError {
     fn from(thrown: JsValue) -> Self {
         match thrown.dyn_into::<js_sys::Error>() {
-            Ok(error) => ApiError { name: error.name().into(), message: error.message().into() },
-            Err(value) => ApiError::new(String::from(JsString::from(value))),
+            Ok(error) => {
+                ApiError { name: error.name().into(), unanswered: true, ..ApiError::new(String::from(error.message())) }
+            }
+            Err(value) => ApiError { unanswered: true, ..ApiError::new(String::from(JsString::from(value))) },
         }
     }
 }
 
 impl From<serde_json::Error> for ApiError {
     fn from(error: serde_json::Error) -> Self {
-        ApiError { name: "SyntaxError".to_owned(), message: error.to_string() }
+        ApiError { name: "SyntaxError".to_owned(), ..ApiError::new(error.to_string()) }
     }
 }
 
 pub type Result<T> = std::result::Result<T, ApiError>;
 
+const READ_TIMEOUT_MS: u32 = 10_000;
+const FORGE_READ_TIMEOUT_MS: u32 = 60_000;
+const WRITE_TIMEOUT_MS: u32 = 300_000;
+
 const MULTI_STATUS: u16 = 207;
+const NOT_FOUND: u16 = 404;
 const CONFLICT: u16 = 409;
 
 struct Reply {
@@ -68,12 +77,15 @@ impl Reply {
     }
 
     fn or_fail(self, message: &str) -> Result<Self> {
-        if self.ok { Ok(self) } else { Err(ApiError::new(message)) }
+        if self.ok { Ok(self) } else { Err(ApiError { not_found: self.status == NOT_FOUND, ..ApiError::new(message) }) }
     }
 
     fn server_error(&self, fallback: &str) -> ApiError {
         let reported = serde_json::from_str::<ErrorBody>(&self.body).ok().and_then(|body| body.error);
-        ApiError::new(reported.unwrap_or_else(|| fallback.to_owned()))
+        ApiError {
+            not_found: self.status == NOT_FOUND,
+            ..ApiError::new(reported.unwrap_or_else(|| fallback.to_owned()))
+        }
     }
 
     fn or_server_error(self, fallback: &str) -> Result<Self> {
@@ -81,9 +93,10 @@ impl Reply {
     }
 }
 
-async fn request(method: &str, path: &str, body: Option<String>) -> Result<Reply> {
+async fn request(method: &str, path: &str, body: Option<String>, timeout_ms: u32) -> Result<Reply> {
     let init = RequestInit::new();
     init.set_method(method);
+    init.set_signal(Some(&AbortSignal::timeout_with_u32(timeout_ms)));
     if let Some(body) = body {
         let headers = Headers::new()?;
         headers.set("Content-Type", "application/json")?;
@@ -98,15 +111,19 @@ async fn request(method: &str, path: &str, body: Option<String>) -> Result<Reply
 }
 
 async fn get(path: &str) -> Result<Reply> {
-    request("GET", path, None).await
+    request("GET", path, None, READ_TIMEOUT_MS).await
+}
+
+async fn get_from_forge(path: &str) -> Result<Reply> {
+    request("GET", path, None, FORGE_READ_TIMEOUT_MS).await
 }
 
 async fn delete(path: &str) -> Result<Reply> {
-    request("DELETE", path, None).await
+    request("DELETE", path, None, WRITE_TIMEOUT_MS).await
 }
 
 async fn send(method: &str, path: &str, body: &impl Serialize) -> Result<Reply> {
-    request(method, path, Some(serde_json::to_string(body)?)).await
+    request(method, path, Some(serde_json::to_string(body)?), WRITE_TIMEOUT_MS).await
 }
 
 fn encoded(segment: &str) -> String {
@@ -233,8 +250,8 @@ pub struct RepoList {
 
 pub async fn fetch_repos() -> Result<RepoList> {
     let (github, gitlab) = futures::try_join!(
-        async { get("/github/repos").await?.or_fail("Failed to fetch repos")?.json::<GitHubRepos>() },
-        async { get("/gitlab/repos").await?.or_fail("Failed to fetch GitLab repos")?.json::<GitLabRepos>() },
+        async { get_from_forge("/github/repos").await?.or_fail("Failed to fetch repos")?.json::<GitHubRepos>() },
+        async { get_from_forge("/gitlab/repos").await?.or_fail("Failed to fetch GitLab repos")?.json::<GitLabRepos>() },
     )?;
     let entries = |source: RepoSource, repos: Vec<ListedRepo>| {
         repos.into_iter().map(move |listed| RepoEntry {
@@ -249,19 +266,19 @@ pub async fn fetch_repos() -> Result<RepoList> {
 }
 
 pub async fn fetch_repo_work_items(repo: &RepoRef) -> Result<Vec<RepoWorkItem>> {
-    let reply = get(&format!("/repo-work-items?{}", repo_query(repo))).await?;
+    let reply = get_from_forge(&format!("/repo-work-items?{}", repo_query(repo))).await?;
     let list: Items<RepoWorkItem> = reply.or_fail("Failed to fetch repository work items")?.json()?;
     Ok(list.items)
 }
 
 pub async fn fetch_repo_review_requests(repo: &RepoRef) -> Result<Vec<RepoReviewRequest>> {
-    let reply = get(&format!("/repo-review-requests?{}", repo_query(repo))).await?;
+    let reply = get_from_forge(&format!("/repo-review-requests?{}", repo_query(repo))).await?;
     let list: Items<RepoReviewRequest> = reply.or_fail("Failed to fetch repository review requests")?.json()?;
     Ok(list.items)
 }
 
 pub async fn fetch_attachable_review_requests(repo: &RepoRef) -> Result<Vec<AttachableReviewRequest>> {
-    let reply = get(&format!("/attachable-review-requests?{}", repo_query(repo))).await?;
+    let reply = get_from_forge(&format!("/attachable-review-requests?{}", repo_query(repo))).await?;
     let list: Items<AttachableReviewRequest> = reply.or_server_error("Failed to fetch attachable PRs/MRs")?.json()?;
     Ok(list.items)
 }
@@ -478,7 +495,10 @@ pub async fn update_task(id: &str, change: TaskChange) -> Result<Task> {
         TaskChange::RevokeApproval => r#"{"approval":"revoke"}"#,
         TaskChange::RemoveFromRelease => r#"{"releaseCandidate":"remove"}"#,
     };
-    request("PATCH", &format!("/tasks/{id}"), Some(patch.to_owned())).await?.or_fail("Failed to update task")?.json()
+    request("PATCH", &format!("/tasks/{id}"), Some(patch.to_owned()), WRITE_TIMEOUT_MS)
+        .await?
+        .or_fail("Failed to update task")?
+        .json()
 }
 
 pub async fn release_candidates_now(repo: &RepoRef) -> Result<Vec<Task>> {

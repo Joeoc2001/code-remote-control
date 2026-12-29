@@ -3,16 +3,15 @@ use std::pin::Pin;
 
 use crc_protocol::{AppEvent, ManagedContainer, ReviewRequestStatus};
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
 use crate::api;
 use crate::browser::keep_until_cleanup;
 use crate::components::confirm_delete::ConfirmDeleteModal;
 use crate::components::container_card::{ContainerCard, short_name};
-use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, PageSpinner};
+use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, PageSpinner, StaleNotice};
 use crate::components::new_container::NewContainerModal;
 use crate::container_order::sort_containers;
-use crate::hooks::{every_while_visible, item_by_key, use_polled_container_data};
+use crate::hooks::{LoadState, every_while_visible, item_by_key, use_page_load, use_polled_container_data};
 use crate::realtime::subscribe_to_events;
 
 const TASK_DESCRIPTION_REFRESH_INTERVAL_MS: u32 = 15_000;
@@ -53,7 +52,7 @@ fn delete_containers(scope: DeleteScope) -> Pin<Box<dyn Future<Output = api::Res
 #[derive(Clone, Debug, PartialEq)]
 enum PageState {
     Loading,
-    Failed(String),
+    Failed(&'static str),
     Empty,
     Listed,
 }
@@ -63,8 +62,6 @@ pub fn Home() -> impl IntoView {
     let containers = RwSignal::new(Vec::<ManagedContainer>::new());
     let show_modal = RwSignal::new(false);
     let delete_scope = RwSignal::new(None::<DeleteScope>);
-    let loading = RwSignal::new(true);
-    let error = RwSignal::new(None::<String>);
 
     let metadata =
         use_polled_container_data(containers.into(), fetch_tile_metadata, TASK_DESCRIPTION_REFRESH_INTERVAL_MS);
@@ -78,23 +75,11 @@ pub fn Home() -> impl IntoView {
         instance_statuses.refresh.try_run(refreshed);
     };
 
-    let load = Callback::new(move |()| {
-        spawn_local(async move {
-            match api::fetch_containers().await {
-                Ok(fetched) => {
-                    containers.set(fetched.clone());
-                    refresh(fetched);
-                    error.set(None);
-                }
-                Err(failure) => {
-                    leptos::logging::error!("Failed to load containers: {failure}");
-                    error.set(Some("Failed to load containers".to_owned()));
-                }
-            }
-            loading.set(false);
-        });
+    let page = use_page_load("Failed to load containers", api::fetch_containers, move |fetched| {
+        containers.set(fetched.clone());
+        refresh(fetched);
     });
-    load.run(());
+    page.load.run(());
 
     keep_until_cleanup(subscribe_to_events(
         move |event| match event {
@@ -118,7 +103,7 @@ pub fn Home() -> impl IntoView {
             | AppEvent::WatchedRepoUpdated(_)
             | AppEvent::WatchedRepoRemoved(_) => {}
         },
-        move || load.run(()),
+        move || page.load.run(()),
     ));
 
     let undescribed = Memo::new(move |_| {
@@ -137,7 +122,7 @@ pub fn Home() -> impl IntoView {
         let pending = undescribed.get();
         if !pending.is_empty() {
             every_while_visible(EAGER_TASK_DESCRIPTION_REFRESH_INTERVAL_MS, move || {
-                metadata.refresh.run(pending.clone());
+                metadata.poll.run(pending.clone());
             });
         }
     });
@@ -158,11 +143,11 @@ pub fn Home() -> impl IntoView {
         refresh(running);
     });
 
-    let state = Memo::new(move |_| match (loading.get(), error.get()) {
-        (true, _) => PageState::Loading,
-        (false, Some(error)) => PageState::Failed(error),
-        (false, None) if containers.with(Vec::is_empty) => PageState::Empty,
-        (false, None) => PageState::Listed,
+    let state = Memo::new(move |_| match page.state() {
+        LoadState::Loading => PageState::Loading,
+        LoadState::Failed(message) => PageState::Failed(message),
+        LoadState::Loaded if containers.with(Vec::is_empty) => PageState::Empty,
+        LoadState::Loaded => PageState::Listed,
     });
 
     let card = move |container: ManagedContainer| {
@@ -183,7 +168,7 @@ pub fn Home() -> impl IntoView {
                 title=title
                 review_request=Signal::derive(move || metadata.get().and_then(|metadata| metadata.review_request))
                 instance_status=Signal::derive(move || id.with_value(|id| instance_statuses.get(id)))
-                on_removed=load
+                on_removed=page.load
             />
         }
     };
@@ -212,9 +197,10 @@ pub fn Home() -> impl IntoView {
             </Header>
             <ConnectionBanner />
             <main class="max-w-7xl mx-auto px-4 py-8">
+                <StaleNotice page=page />
                 {move || match state.get() {
                     PageState::Loading => view! { <PageSpinner /> }.into_any(),
-                    PageState::Failed(message) => view! { <PageError message=message on_retry=load /> }.into_any(),
+                    PageState::Failed(message) => view! { <PageError message=message on_retry=page.load /> }.into_any(),
                     PageState::Empty => {
                         view! {
                             <div class="text-center py-24 rounded-2xl border border-slate-800 bg-slate-900/50 text-slate-400">
@@ -275,7 +261,7 @@ pub fn Home() -> impl IntoView {
                                 on_close=Callback::new(move |()| delete_scope.set(None))
                                 on_deleted=Callback::new(move |()| {
                                     delete_scope.set(None);
-                                    load.run(());
+                                    page.load.run(());
                                 })
                             />
                         }

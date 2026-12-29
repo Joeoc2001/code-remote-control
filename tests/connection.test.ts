@@ -67,7 +67,6 @@ describe("the browser's connection to the server", () => {
   test("is a WebSocket, and stays the same one across route changes", async () => {
     const { page } = await open("/");
     const before = connects().length;
-    assert.equal(connects().at(-1)!.transport, "websocket");
     for (const [path, api] of [["/tasks", "/api/tasks"], ["/quick-prompts", "/api/quick-prompts"], ["/", "/api/containers"]]) {
       const loaded = page.waitForResponse((response) => new URL(response.url()).pathname === api);
       await page.locator(`header a[href="${path}"]`).first().click();
@@ -90,7 +89,6 @@ describe("the browser's connection to the server", () => {
     const fetchesWhileDown = containerFetches();
     harness.setReachable(true);
     await banner.waitFor({ state: "detached", timeout: 15000 });
-    assert.equal(connects().at(-1)!.recovered, false);
     await until(() => containerFetches() > fetchesWhileDown, "the refetch");
   });
 
@@ -111,7 +109,10 @@ describe("the browser's connection to the server", () => {
       harness.setStub("/api/containers", []);
     }
     await until(() => connects().length === connectsBefore + 1, "the reconnect");
-    assert.equal(connects().at(-1)!.recovered, false);
+    const [previous, latest] = connects().slice(-2);
+    assert.equal(latest.pageId, previous.pageId);
+    assert.equal(latest.pageConnections, previous.pageConnections! + 1);
+    assert.equal(latest.lastEnd, "closed with 1006");
     assert.ok(containerFetches() > fetchesBefore);
     assert.equal(await page.getByText("before-drop").count(), 0);
   });

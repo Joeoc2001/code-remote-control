@@ -805,7 +805,7 @@ from the Home grid.
 
 Set `CRC_ACCESS_TOKEN` to protect the dashboard, the API, and the per-container
 terminals with a shared secret. When it is set, the server requires the token on
-every request, including the Socket.IO connection that carries live updates, logs
+every request, including the WebSocket that carries live updates, logs
 and terminals. Authenticate a browser by visiting
 `https://<host>/?access_token=<token>` once — the server stores an `HttpOnly`
 cookie and redirects to a clean URL. Programmatic clients can instead send
@@ -815,7 +815,7 @@ If `CRC_ACCESS_TOKEN` is left unset the server starts with authentication
 disabled and logs a warning; only do this on a trusted, isolated network.
 
 A reverse proxy in front of the server must pass WebSocket upgrades for
-`/socket.io/` and preserve the `Host` header: a browser connection whose `Origin`
+`/api/realtime` and preserve the `Host` header: a browser connection whose `Origin`
 does not match the host is refused.
 
 ## Development

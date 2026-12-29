@@ -4,7 +4,7 @@ use leptos_router::hooks::use_location;
 
 use crate::api;
 use crate::components::link::Link;
-use crate::hooks::use_connection_state;
+use crate::hooks::{PageLoad, use_connection_state};
 use crate::realtime::ConnectionState;
 
 const SHORT_BUILD_ID_LENGTH: usize = 7;
@@ -69,8 +69,9 @@ pub fn ConnectionBanner() -> impl IntoView {
     let state = use_connection_state();
     let message = move || match state.get() {
         ConnectionState::Connected => None,
-        ConnectionState::Refused => Some("The server refused the connection — sign in again, then reload"),
-        ConnectionState::Disconnected => Some("Connection lost — reconnecting..."),
+        ConnectionState::Refused => Some("The server refused the connection — sign in again, then reload".into_any()),
+        ConnectionState::Disconnected => Some("Connection lost — reconnecting...".into_any()),
+        ConnectionState::Stuck => Some(view! { <ReloadPrompt /> }.into_any()),
     };
     move || {
         message().map(|message| {
@@ -83,6 +84,30 @@ pub fn ConnectionBanner() -> impl IntoView {
                 </div>
             }
         })
+    }
+}
+
+#[component]
+pub fn ReloadPrompt() -> impl IntoView {
+    view! {
+        "Safari can't reconnect this page"
+        <button
+            on:click=move |_| window().location().reload().expect("the page may reload itself")
+            class="ml-3 px-2 py-0.5 border border-amber-600 rounded hover:bg-amber-800/60 transition-colors"
+        >
+            "Reload"
+        </button>
+    }
+}
+
+#[component]
+pub fn StaleNotice(page: PageLoad) -> impl IntoView {
+    view! {
+        <Show when=move || page.is_stale()>
+            <p role="status" class="mb-4 text-center text-sm text-amber-300">
+                "Couldn't refresh this page — showing what was loaded before, and retrying"
+            </p>
+        </Show>
     }
 }
 

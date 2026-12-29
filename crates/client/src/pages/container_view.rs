@@ -159,8 +159,16 @@ pub fn ContainerView() -> impl IntoView {
             loading.set(false);
         });
     });
+    let polling_code_status = StoredValue::new(false);
     every_while_visible(CODE_STATUS_REFRESH_INTERVAL_MS, move || {
-        spawn_local(async move { refresh_code_status(id.get_untracked()).await });
+        if polling_code_status.get_value() {
+            return;
+        }
+        polling_code_status.set_value(true);
+        spawn_local(async move {
+            refresh_code_status(id.get_untracked()).await;
+            polling_code_status.try_set_value(false);
+        });
     });
 
     let delete_container = move |_| {

@@ -7,6 +7,7 @@ use leptos_router::hooks::use_params_map;
 use web_sys::{ScrollBehavior, ScrollIntoViewOptions};
 
 use crate::browser::keep_until_cleanup;
+use crate::components::layout::ConnectionBanner;
 use crate::components::link::Link;
 use crate::realtime::{LogEvent, open_logs};
 
@@ -85,6 +86,7 @@ pub fn ContainerLogs() -> impl IntoView {
                     </Show>
                 </div>
             </header>
+            <ConnectionBanner />
             <main class="max-w-7xl mx-auto px-4 py-6">
                 <div class="bg-slate-900/80 border border-slate-800 rounded-xl p-4 font-mono text-sm overflow-auto shadow-[0_18px_45px_-32px_rgba(0,0,0,1)]">
                     <Show
