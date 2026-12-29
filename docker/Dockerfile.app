@@ -34,13 +34,14 @@ RUN apt-get update \
 COPY docker/client-build.sh ./docker/
 RUN docker/client-build.sh install-tools /usr/local/bin
 
+COPY .cargo/ ./.cargo/
 COPY Cargo.toml Cargo.lock ./
 COPY crates/protocol/Cargo.toml ./crates/protocol/
 COPY crates/server/Cargo.toml ./crates/server/
 COPY crates/client/Cargo.toml ./crates/client/
 RUN mkdir crates/protocol/src crates/server/src crates/client/src \
   && touch crates/protocol/src/lib.rs crates/server/src/lib.rs crates/client/src/lib.rs \
-  && cargo build --release --locked --target wasm32-unknown-unknown --package crc-client --lib \
+  && cargo build --profile client --locked --target wasm32-unknown-unknown --package crc-client --lib \
   && rm -r crates
 
 COPY crates/ ./crates/
