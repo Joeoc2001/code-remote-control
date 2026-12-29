@@ -1,0 +1,28 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
+    background:
+      radial-gradient(circle at 15% -10%, rgba(148, 163, 184, 0.12), transparent 40%),
+      radial-gradient(circle at 85% 0%, rgba(71, 85, 105, 0.15), transparent 42%),
+      #020617;
+    color: #e2e8f0;
+  }
+}
+
+@font-face {
+  font-family: "JetBrainsMono Nerd Font Mono";
+  src: url("/fonts/JetBrainsMonoNerdFontMono-Regular.woff2") format("woff2");
+}
+
+.xterm {
+  height: 100%;
+  padding: 4px;
+}
+
+.xterm .xterm-helper-textarea {
+  font-size: 16px;
+}

@@ -5,3 +5,4 @@ dist/
 packages/client/public/fonts/
 /target
 /crates/client/dist
+/crates/client/public/fonts/
