@@ -3,3 +3,5 @@ dist/
 *.tsbuildinfo
 .env
 packages/client/public/fonts/
+/target
+/crates/client/dist

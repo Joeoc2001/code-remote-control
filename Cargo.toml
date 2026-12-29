@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/protocol", "crates/server", "crates/client"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+
+[workspace.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "wasmbind"] }
+crc-protocol = { path = "crates/protocol" }
+indexmap = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[workspace.lints.clippy]
+all = "warn"

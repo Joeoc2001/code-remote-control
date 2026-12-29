@@ -1,0 +1,74 @@
+[package]
+name = "crc-server"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "crc-server"
+path = "src/main.rs"
+required-features = ["server"]
+
+[[bin]]
+name = "crc-agent"
+path = "src/bin/crc-agent.rs"
+
+[features]
+default = ["server"]
+server = [
+    "dep:async-trait",
+    "dep:axum",
+    "dep:bollard",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:getrandom",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:parking_lot",
+    "dep:reqwest",
+    "dep:sha2",
+    "dep:socketioxide",
+    "dep:subtle",
+    "dep:tar",
+    "dep:tokio",
+    "dep:tower",
+    "dep:tower-http",
+    "dep:tracing",
+    "dep:url",
+    "dep:uuid",
+]
+
+[dependencies]
+anyhow = "1"
+chrono.workspace = true
+crc-protocol.workspace = true
+indexmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+async-trait = { version = "0.1", optional = true }
+axum = { version = "0.8", optional = true }
+bollard = { version = "0.22", optional = true }
+bytes = { version = "1", optional = true }
+futures-util = { version = "0.3", optional = true }
+getrandom = { version = "0.4", optional = true }
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+parking_lot = { version = "0.12", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"], optional = true }
+sha2 = { version = "0.11", optional = true }
+socketioxide = { version = "0.19", features = ["extensions"], optional = true }
+subtle = { version = "2", optional = true }
+tar = { version = "0.4", default-features = false, optional = true }
+tokio = { version = "1", features = ["full"], optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
+tower-http = { version = "0.7", features = ["fs"], optional = true }
+tracing = { version = "0.1", optional = true }
+url = { version = "2", optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
