@@ -4,6 +4,7 @@ mod collation;
 mod components;
 mod config_choice;
 mod container_order;
+mod durations;
 #[cfg(test)]
 mod fixtures;
 mod hooks;
@@ -27,6 +28,7 @@ fn App() -> impl IntoView {
                 <Route path=path!("/") view=pages::home::Home />
                 <Route path=path!("/logs/:id") view=pages::container_logs::ContainerLogs />
                 <Route path=path!("/tasks") view=pages::tasks::Tasks />
+                <Route path=path!("/tasks/:id") view=pages::task_view::TaskView />
                 <Route path=path!("/view/:id") view=pages::container_view::ContainerView />
             </Routes>
         </Router>
