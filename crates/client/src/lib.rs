@@ -1,3 +1,12 @@
+mod collation;
+mod config_choice;
+mod container_order;
+#[cfg(test)]
+mod fixtures;
+mod release_chain_text;
+mod task_order;
+mod task_text;
+
 use leptos::prelude::*;
 
 pub fn mount() {
