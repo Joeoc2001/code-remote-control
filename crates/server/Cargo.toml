@@ -49,6 +49,7 @@ indexmap.workspace = true
 percent-encoding = "2"
 serde.workspace = true
 serde_json.workspace = true
+tiny_http = "0.12"
 
 async-trait = { version = "0.1", optional = true }
 axum = { version = "0.8", features = ["macros", "ws"], optional = true }
