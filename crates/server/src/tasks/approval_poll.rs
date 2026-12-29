@@ -18,7 +18,9 @@ struct Sighting {
 }
 
 fn is_polled(task: &Task) -> bool {
-    task.review_request.is_some() && !matches!(task.phase, TaskPhase::Merged | TaskPhase::CheckingClosure)
+    task.review_request.is_some()
+        && task.merged_at.is_none()
+        && !matches!(task.phase, TaskPhase::Merged | TaskPhase::CheckingClosure)
 }
 
 fn is_unrecorded(task: &Task, approval: &ReviewRequestApproval) -> anyhow::Result<bool> {
