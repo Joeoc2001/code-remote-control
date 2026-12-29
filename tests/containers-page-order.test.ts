@@ -1,7 +1,7 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { Page } from "playwright";
-import type { InstanceState } from "../packages/client/src/types.js";
+import type { InstanceState } from "./helpers/protocol.js";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
 import { makeContainer } from "./helpers/container-fixture.js";
 

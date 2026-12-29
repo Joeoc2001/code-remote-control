@@ -2,7 +2,7 @@ const { test, describe } = require("node:test");
 const assert = require("node:assert/strict");
 const { execFileSync, spawn } = require("node:child_process");
 const { once } = require("node:events");
-const { readFileSync } = require("node:fs");
+const { readFileSync, readdirSync } = require("node:fs");
 const path = require("node:path");
 
 const repoRoot = path.join(__dirname, "..");
@@ -20,9 +20,14 @@ function copyDestination(source) {
   return line.trim().split(/\s+/).pop();
 }
 
+function baseImages(source) {
+  return [...source.matchAll(/^FROM (\S+)/gm)].map((match) => match[1]);
+}
+
 describe("env container wiring", () => {
   test("the base image follows the latest build-box", () => {
-    assert.match(dockerfile, /^ARG BUILD_BOX_DIGEST\nFROM ghcr\.io\/joeoc2001\/build-box@\$\{BUILD_BOX_DIGEST:\?\}\n/);
+    assert.match(dockerfile, /^ARG BUILD_BOX_DIGEST\n/);
+    assert.equal(baseImages(dockerfile).at(-1), "ghcr.io/joeoc2001/build-box@${BUILD_BOX_DIGEST:?}");
     assert.match(workflow, /BUILD_BOX_DIGEST=\$\(docker buildx imagetools inspect ghcr\.io\/joeoc2001\/build-box:latest /);
   });
 
@@ -61,9 +66,14 @@ describe("env container wiring", () => {
 
   test("the GPU check is installed, executable, at the path the server's healthcheck runs", () => {
     const installedPath = copyDestination("docker/check-gpu.sh");
-    const serverSource = readFileSync(path.join(repoRoot, "packages", "server", "src", "gpu-health.ts"), "utf-8");
+    const healthchecks = readFileSync(path.join(repoRoot, "fixtures", "parity", "docker.jsonl"), "utf-8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((parityCase) => parityCase.name === "buildGpuHealthcheck" && parityCase.output);
 
-    assert.ok(serverSource.includes(`GPU_CHECK_PATH = "${installedPath}"`), `the server does not run ${installedPath}`);
+    assert.ok(healthchecks.length > 0);
+    for (const { output } of healthchecks) assert.deepEqual(output.Test, ["CMD", installedPath]);
     assert.match(dockerfile, new RegExp(`RUN chmod \\+x [^\\n]*${installedPath}`));
   });
 
@@ -105,9 +115,9 @@ describe("env container wiring", () => {
   });
 
   test("every version input except the checksum is recorded as an image label", () => {
-    const labelBlock = dockerfile.match(/^LABEL (?:.*\\\n)*.*$/m);
-    assert.ok(labelBlock, "Dockerfile.env has no LABEL instruction");
-    const labelledArgs = [...labelBlock[0].matchAll(/="\$\{([A-Z0-9_]+)\}"/g)].map((match) => match[1]).sort();
+    const labelBlocks = dockerfile.match(/^LABEL (?:.*\\\n)*.*$/gm);
+    assert.ok(labelBlocks, "Dockerfile.env has no LABEL instruction");
+    const labelledArgs = [...labelBlocks.join("\n").matchAll(/="\$\{([A-Z0-9_]+)\}"/g)].map((match) => match[1]).sort();
 
     assert.deepEqual(labelledArgs, [...recordedInputs].sort());
   });
@@ -122,8 +132,32 @@ describe("env container wiring", () => {
     }
   });
 
-  test("the hook scripts are installed where both harnesses' hook commands look for them", () => {
-    assert.equal(copyDestination("agent-hooks/hooks"), "/opt/crc/hooks");
+  test("crc-agent is installed where both harnesses' hook commands look for it", () => {
+    const template = readFileSync(path.join(repoRoot, "fixtures", "claude-settings.template.json"), "utf-8");
+    const commands = [...template.matchAll(/"command": "(\S+) hook /g)].map((match) => match[1]);
+
+    assert.ok(commands.length > 0);
+    assert.deepEqual([...new Set(commands)], [copyDestination("release/crc-agent")]);
+  });
+
+  test("the image is labelled with the contract its tag names, and never moves the tag old servers pull", () => {
+    const [, contract] = dockerfile.match(/^LABEL crc\.env\.contract="(\d+)"$/m);
+
+    assert.ok(workflow.includes(`\${{ env.ENV_IMAGE }}:contract-${contract}\n`));
+    assert.ok(!workflow.includes("${{ env.ENV_IMAGE }}:latest"));
+  });
+
+  test("the Rust stages build with the toolchain the workspace pins, and the images need no TypeScript", () => {
+    const [, channel] = readFileSync(path.join(repoRoot, "rust-toolchain.toml"), "utf-8").match(/^channel = "(.+)"$/m);
+    const sources = [dockerfile, readFileSync(path.join(repoRoot, "docker", "Dockerfile.app"), "utf-8")];
+
+    for (const source of sources) {
+      const toolchains = baseImages(source).filter((image) => image.startsWith("rust:"));
+      assert.ok(toolchains.length > 0);
+      for (const image of toolchains) assert.ok(image.startsWith(`rust:${channel}-`), `${image} is not Rust ${channel}`);
+      assert.doesNotMatch(source, /tsx|agent-hooks|packages\//);
+    }
+    assert.doesNotMatch(entrypoint, /tsx|\bnode\b/);
   });
 
   test("the directories the server injects Antigravity files into exist in the image", () => {
@@ -154,7 +188,7 @@ describe("env container wiring", () => {
     const supervision = entrypoint.slice(entrypoint.indexOf('echo "Starting container metadata server..."'));
 
     function supervise(metadataServer) {
-      const script = `set -e\ntsx() { ${metadataServer}; }\n${supervision}`;
+      const script = `set -e\ncrc-agent() { ${metadataServer}; }\n${supervision}`;
       return spawn("bash", ["-c", script], { stdio: ["ignore", "pipe", "pipe"] });
     }
 
@@ -166,7 +200,7 @@ describe("env container wiring", () => {
     }
 
     test("the metadata server starts only after the agent session", () => {
-      assert.ok(entrypoint.indexOf('/opt/crc/start-agent-session.sh "$AGENT_SESSION"') < entrypoint.indexOf("tsx /opt/crc/"));
+      assert.ok(entrypoint.indexOf('/opt/crc/start-agent-session.sh "$AGENT_SESSION"') < entrypoint.indexOf("crc-agent serve"));
     });
 
     test("the container blocks for as long as the metadata server runs, and stops on SIGTERM", async () => {
@@ -189,11 +223,14 @@ describe("env container wiring", () => {
 
   test("the app image ships the terminal font at the URL the client loads", () => {
     const appDockerfile = readFileSync(path.join(repoRoot, "docker", "Dockerfile.app"), "utf-8");
-    const css = readFileSync(path.join(repoRoot, "packages", "client", "src", "index.css"), "utf-8");
-    const [, fontName] = css.match(/url\("\/fonts\/([^"]+)\.woff2"\)/);
+    const css = readdirSync(path.join(repoRoot, "crates", "client"), { recursive: true })
+      .filter((file) => file.endsWith(".css"))
+      .map((file) => readFileSync(path.join(repoRoot, "crates", "client", file), "utf-8"))
+      .join("\n");
+    const [, fontName] = css.match(/url\("\/fonts\/([^"]+)\.woff2"\)/) ?? assert.fail("the client loads no terminal font");
 
     assert.ok(appDockerfile.includes(`woff2_compress /fonts/${fontName}.ttf`));
-    assert.match(appDockerfile, /COPY --from=font \/fonts\/ \.\/packages\/client\/public\/fonts\//);
+    assert.match(appDockerfile, /COPY --from=font \/fonts\/ \.\/client\/fonts\//);
     assert.ok(appDockerfile.includes("${NERD_FONT_VERSION:?}"));
     assert.equal(workflow.match(/NERD_FONT_VERSION=\$\{\{ env\.NERD_FONT_VERSION \}\}/g).length, 2);
   });

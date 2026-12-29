@@ -6,7 +6,7 @@ import type {
   CreateTaskFromReviewRequestRequest,
   RepoReviewRequest,
   RepoWorkItem,
-} from "@crc/shared";
+} from "./helpers/protocol.js";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
 import { makeTask } from "./helpers/task-fixture.js";
 
@@ -31,6 +31,7 @@ function reviewRequest(number: number, title: string): RepoReviewRequest {
     kind: "pull_request",
     state: "open",
     sourceBranch: `branch-${number}`,
+    targetBranch: "main",
     fromFork: false,
     headSha: `sha-${number}`,
     ciState: "success",

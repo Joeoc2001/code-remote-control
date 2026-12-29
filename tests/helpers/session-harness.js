@@ -1,8 +1,9 @@
 const { execFileSync } = require("node:child_process");
-const { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
+const { CRC_AGENT_BIN } = require("./crc-agent.js");
 
 const START_SESSION_SCRIPT = path.join(__dirname, "..", "..", "docker", "start-agent-session.sh");
 
@@ -23,8 +24,6 @@ record_argv "$CRC_TEST_DIR/tmux-argv" "$@"
 shift 4
 exec "$@"
 `;
-
-const HOOKS_DIR = path.join(__dirname, "..", "..", "agent-hooks", "hooks");
 
 const CLAUDE_STUB = `#!/bin/bash
 ${RECORD_ARGV}
@@ -67,6 +66,7 @@ function prepare({
   const root = mkdtempSync(path.join(os.tmpdir(), "crc-session-test-"));
   const bin = path.join(root, "bin");
   mkdirSync(bin);
+  symlinkSync(CRC_AGENT_BIN, path.join(bin, "crc-agent"));
   if (agent === "antigravity") writeStub(bin, "agy", AGY_STUB);
   else writeStub(bin, "claude", CLAUDE_STUB);
 
@@ -97,7 +97,6 @@ function prepare({
     CRC_TEST_DIR: root,
     CRC_TRANSCRIPT_DIR: transcriptDir,
     CRC_ANTIGRAVITY_LAST_CONVERSATIONS_PATH: lastConversationsPath,
-    CRC_HOOKS_DIR: HOOKS_DIR,
     CRC_INSTANCE_STATUS_PATH: instanceStatusPath,
     CRC_RUN_DIR: root,
   };

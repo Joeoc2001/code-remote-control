@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Code Remote Control</title>
+    <link data-trunk rel="css" href="vendor/xterm-5.5.0/xterm.css" />
+    <link data-trunk rel="tailwind-css" href="index.css" />
+    <script data-trunk defer src="vendor/xterm-5.5.0/xterm.js"></script>
+    <script data-trunk defer src="vendor/addon-fit-0.10.0/addon-fit.js"></script>
+    <script data-trunk defer src="vendor/addon-unicode11-0.8.0/addon-unicode11.js"></script>
+    <script data-trunk defer src="vendor/addon-web-links-0.11.0/addon-web-links.js"></script>
+    <link data-trunk rel="rust" data-bin="crc-client" data-wasm-opt="z" data-cargo-profile-release="client" />
+  </head>
+  <body class="bg-gray-950 text-gray-100 min-h-screen">
+    <div id="root"></div>
+  </body>
+</html>

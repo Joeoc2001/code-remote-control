@@ -322,6 +322,13 @@ services:
     stop_grace_period: 30s
 ```
 
+Agent containers are created from
+`ghcr.io/joeoc2001/code-remote-control-env:contract-2`, which the server pulls by
+itself; override the image with `CRC_ENV_IMAGE`. The number is the contract between
+the server and that image. The server refuses to create a container from an image
+labelled with a different contract, or with none, and the error names the tag to use.
+Containers that already exist keep working when the server is upgraded.
+
 The configuration is read from `/configs/environments.json`; override the path with `CRC_CONFIG_PATH`.
 
 Secrets can be kept out of `environments.json` in a separate JSON file of
@@ -351,11 +358,12 @@ Note that the runners must be accessible from the CRC server, so must share at l
 
 The `/data` volume holds Task state (`tasks.json` plus captured per-attempt log
 tails), the quick-prompts (`quick-prompts.json`, including each prompt's
-perpetual flag, stored configuration and the PRs/MRs it has opened) and the
-configuration templates you have saved (`config-templates.json`) so all three
-survive server restarts. Override the location with `CRC_STATE_DIR`. Without the
-volume, tasks, quick-prompts and templates are lost whenever the container is
-recreated.
+perpetual flag, stored configuration and the PRs/MRs it has opened), the
+watched repositories (`watched-repos.json`, including the PRs/MRs each watch
+has already handled) and the configuration templates you have saved
+(`config-templates.json`) so all of them survive server restarts. Override the
+location with `CRC_STATE_DIR`. Without the volume, tasks, quick-prompts, watched
+repositories and templates are lost whenever the container is recreated.
 
 A quick-prompt marked perpetual on the Quick-prompts page relaunches itself as
 a brand-new task once its last task has merged and its issue is closed (after
@@ -633,6 +641,36 @@ placeholder, are listed but cannot be attached. Any human approval already on
 the PR/MR counts as usual. A failed task cannot be resumed while another live
 task holds its PR/MR.
 
+### Watched repositories
+
+The Watched page lists repositories to watch, each with its own configuration.
+Every scheduler tick looks for open PRs/MRs in a watched repository that no
+task holds, and starts a task for each one from step 2 of the loop above. Such
+a task has no issue: it goes straight to merged once its PR/MR merges, and an
+empty description does not fail it. PRs/MRs that were already open when the
+watch was added are ignored, as are those from forks. Drafts, and PRs/MRs opened
+from the Containers tab, are treated like any other. Each PR/MR gets at most one
+task while it stays open, so deleting that task does not start another. Pausing
+a watch postpones it: whatever opened in the meantime gets a task once it is
+unpaused.
+
+A PR/MR that a task's own implement agent has just opened must not get a second
+task, so CRC looks up the agent's PR/MR on every tick while it runs, and a watch
+holds a new PR/MR back (listed as **Waiting** on the page) until:
+
+- it has been open for at least 90 seconds;
+- no running agent that could have opened it has it, or its source branch,
+  checked out, and every such agent could be asked;
+- it mentions no issue whose task has yet to open a PR/MR, including a failed
+  task: resume or delete that task to release it;
+- no task in the repository is about to spawn its first agent.
+
+A PR/MR found while the agent is still running is only a provisional link, since
+the agent may just have checked it out. The task keeps whichever PR/MR the agent
+finishes on, and none if it finishes on none. If its container is lost or
+discarded first, the task keeps the link only if the PR/MR mentions its issue;
+otherwise it drops the link and leaves the PR/MR to the watch.
+
 ### Approvals stored in CRC
 
 Once CRC sees a human approval (in the task loop or in the approval poll) it
@@ -780,13 +818,32 @@ A reverse proxy in front of the server must pass WebSocket upgrades for
 `/socket.io/` and preserve the `Host` header: a browser connection whose `Origin`
 does not match the host is refused.
 
+## Development
+
+The app is written in Rust: `crates/server` (the web server, and the `crc-agent`
+program each agent container runs), `crates/client` (the browser client, compiled
+to WebAssembly) and `crates/protocol` (what they share).
+
+`rust-toolchain.toml` pins the compiler. Building the client also needs Trunk,
+wasm-bindgen, wasm-opt and the Tailwind CLI, which one script downloads at pinned
+versions:
+
+```
+docker/client-build.sh install-tools ~/.local/bin
+docker/client-build.sh build crates/client/dist
+cargo build -p crc-server --bins
+```
+
 ## Tests
 
 ```
-npm install
+cargo test --workspace
+npm ci
+npx playwright install chromium
 npm test
 ```
 
-The suite covers the container session/restart logic (including a pass that drives
-real `tmux`, so `tmux` must be installed), the agent hooks for both harnesses, and the configuration
-schema.
+The Rust tests cover the server, `crc-agent`, the shared logic and the client's
+own logic. `npm test` needs the build above, plus `tmux`: it drives the client in a
+real browser against the real live-update code, and covers the container
+session/restart logic and the agent hooks for both harnesses.

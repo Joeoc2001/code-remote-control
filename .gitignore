@@ -1,5 +1,5 @@
 node_modules/
-dist/
-*.tsbuildinfo
 .env
-packages/client/public/fonts/
+/target
+/crates/client/dist
+/crates/client/public/fonts/

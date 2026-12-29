@@ -4,7 +4,7 @@ const { spawn } = require("node:child_process");
 const { closeSync, openSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const path = require("node:path");
 const { git, makeRoot, makeWorkspace, runHook, statusPathFor, writeStub, writeTranscript } = require("./helpers/git-hygiene-harness.js");
-const { isHeldOpenByAnyProcess } = require("../agent-hooks/hooks/background-tasks.js");
+const { isHeldOpenByAnyProcess } = require("./helpers/crc-agent.js");
 
 function backgroundBashLaunch(taskId, outputFile) {
   return {

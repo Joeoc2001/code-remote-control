@@ -16,6 +16,7 @@ const ROUTES = [
   { path: "/tasks", name: "Tasks page" },
   { path: "/tasks/task-1", name: "Task detail page" },
   { path: "/quick-prompts", name: "Quick-prompts page" },
+  { path: "/watched-repos", name: "Watched page" },
   { path: "/config-templates", name: "Templates page" },
 ];
 
@@ -23,6 +24,7 @@ const EXPECTED_SEGMENTS = [
   { label: "Containers", href: "/" },
   { label: "Tasks", href: "/tasks" },
   { label: "Quick-prompts", href: "/quick-prompts" },
+  { label: "Watched", href: "/watched-repos" },
   { label: "Templates", href: "/config-templates" },
 ];
 
@@ -51,7 +53,6 @@ interface HeaderMeasurement {
   segments: SegmentMeasurement[];
   actionBoxes: { label: string; box: Box }[];
   documentScrollWidth: number;
-  viewportWidth: number;
 }
 
 function measureHeader(page: Page): Promise<HeaderMeasurement> {
@@ -97,7 +98,6 @@ function measureHeader(page: Page): Promise<HeaderMeasurement> {
       segments,
       actionBoxes,
       documentScrollWidth: document.documentElement.scrollWidth,
-      viewportWidth: window.innerWidth,
     };
   });
 }
@@ -166,9 +166,9 @@ describe("header nav layout", () => {
           }
 
           assert.ok(
-            measurement.documentScrollWidth <= measurement.viewportWidth + 0.5,
+            measurement.documentScrollWidth <= viewport.width + 0.5,
             `${where}: the page scrolls horizontally (content ${measurement.documentScrollWidth}px ` +
-              `wide in a ${measurement.viewportWidth}px viewport)`,
+              `wide in a ${viewport.width}px viewport)`,
           );
         } finally {
           await page.close();
@@ -189,6 +189,7 @@ describe("header nav layout", () => {
       for (const step of [
         { label: "Tasks", expectedPath: "/tasks" },
         { label: "Quick-prompts", expectedPath: "/quick-prompts" },
+        { label: "Watched", expectedPath: "/watched-repos" },
         { label: "Templates", expectedPath: "/config-templates" },
         { label: "Containers", expectedPath: "/" },
       ]) {
@@ -227,6 +228,9 @@ describe("header nav layout", () => {
 
       await page.goto(`${harness.origin}/quick-prompts`, { waitUntil: "networkidle" });
       assert.equal(await currentSegment(), "Quick-prompts");
+
+      await page.goto(`${harness.origin}/watched-repos`, { waitUntil: "networkidle" });
+      assert.equal(await currentSegment(), "Watched");
 
       await page.goto(`${harness.origin}/config-templates`, { waitUntil: "networkidle" });
       assert.equal(await currentSegment(), "Templates");

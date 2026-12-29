@@ -1,4 +1,4 @@
-import type { Task, TaskPhase } from "@crc/shared";
+import type { Task, TaskPhase } from "./protocol.js";
 
 export function makeTask(id: string, phase: TaskPhase, createdAt: string): Task {
   return {
@@ -15,8 +15,10 @@ export function makeTask(id: string, phase: TaskPhase, createdAt: string): Task 
     },
     sourceText: null,
     quickPromptId: null,
+    watchedRepoId: null,
     createdIssueUrl: null,
     configByStep: {
+      create_issue: "default",
       implement: "default",
       fix_ci: "default",
       rebase: "default",
@@ -34,7 +36,7 @@ export function makeTask(id: string, phase: TaskPhase, createdAt: string): Task 
     forgeRebase: null,
     activeContainerId: null,
     activeStep: null,
-    attemptsByStep: { implement: 1, fix_ci: 0, rebase: 0, review: 0, address_comments: 0 },
+    attemptsByStep: { create_issue: 0, implement: 1, fix_ci: 0, rebase: 0, review: 0, address_comments: 0 },
     attempts: [],
     completedStages: [],
     stageStartedAt: createdAt,

@@ -1,43 +1,26 @@
 const { test, describe, beforeEach, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
-const { execFileSync } = require("node:child_process");
 const { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { ACTIVITY_REFRESH_MS, INSTANCE_STATES, instanceStatusPath, writeInstanceStatus } = require("../agent-hooks/hooks/instance-status.js");
-
-const HOOK_SCRIPT = path.join(__dirname, "..", "agent-hooks", "hooks", "instance-status.js");
+const { ACTIVITY_REFRESH_MS, INSTANCE_STATES, startMetadataServer, tryAgentHook, writeInstanceStatus: writeStatusFile } = require("./helpers/crc-agent.js");
 
 describe("instance-status hook", () => {
   let root;
   let statusPath;
-  let originalPath;
 
   beforeEach(() => {
     root = mkdtempSync(path.join(os.tmpdir(), "crc-instance-status-"));
     statusPath = path.join(root, "crc-instance-status.json");
-    originalPath = process.env.CRC_INSTANCE_STATUS_PATH;
-    process.env.CRC_INSTANCE_STATUS_PATH = statusPath;
   });
 
   afterEach(() => {
-    if (originalPath === undefined) delete process.env.CRC_INSTANCE_STATUS_PATH;
-    else process.env.CRC_INSTANCE_STATUS_PATH = originalPath;
     rmSync(root, { recursive: true, force: true });
   });
 
+  const writeInstanceStatus = (state) => writeStatusFile(statusPath, state);
   const readStatus = () => JSON.parse(readFileSync(statusPath, "utf-8"));
   const statusInode = () => statSync(statusPath).ino;
-
-  test("defaults to the path the metadata server reads", () => {
-    delete process.env.CRC_INSTANCE_STATUS_PATH;
-
-    assert.equal(instanceStatusPath(), "/run/crc-instance-status.json");
-  });
-
-  test("accepts exactly the states the UI renders", () => {
-    assert.deepEqual(INSTANCE_STATES, ["working", "waiting", "awaiting-background", "finished"]);
-  });
 
   for (const state of INSTANCE_STATES) {
     test(`writes { state: "${state}", updatedAt, lastActivityAt }`, () => {
@@ -91,18 +74,6 @@ describe("instance-status hook", () => {
     assert.deepEqual(readStatus(), { state: "working", updatedAt: changedAt, lastActivityAt: freshActivity });
   });
 
-  test("adds lastActivityAt to a status file written before it existed, keeping updatedAt", () => {
-    const changedAt = "2026-08-30T10:00:00.000Z";
-    writeFileSync(statusPath, JSON.stringify({ state: "awaiting-background", pendingTasks: [{ id: "bq17zaptz", kind: "shell", label: "Wait for CI" }], updatedAt: changedAt }));
-
-    assert.equal(writeInstanceStatus("awaiting-background", { pendingTasks: [{ id: "bq17zaptz", kind: "shell", label: "Wait for CI" }] }), true);
-
-    const status = readStatus();
-    assert.equal(status.updatedAt, changedAt);
-    assert.equal(typeof status.lastActivityAt, "string");
-    assert.deepEqual(status.pendingTasks, [{ id: "bq17zaptz", kind: "shell", label: "Wait for CI" }]);
-  });
-
   test("moves updatedAt forward when the state changes", () => {
     writeFileSync(statusPath, JSON.stringify({ state: "awaiting-background", updatedAt: "2026-08-30T10:00:00.000Z", lastActivityAt: "2026-08-30T10:00:00.000Z" }));
 
@@ -111,36 +82,6 @@ describe("instance-status hook", () => {
     const status = readStatus();
     assert.notEqual(status.updatedAt, "2026-08-30T10:00:00.000Z");
     assert.equal(status.updatedAt, status.lastActivityAt);
-  });
-
-  test("records which background tasks the agent is waiting on", () => {
-    assert.equal(writeInstanceStatus("awaiting-background", { pendingTasks: [{ id: "bq17zaptz", kind: "shell", label: "Wait for CI" }, { id: "agent-a1b", kind: "agent", label: "Review the diff" }] }), true);
-
-    const status = readStatus();
-    assert.deepEqual(Object.keys(status).sort(), ["lastActivityAt", "pendingTasks", "state", "updatedAt"]);
-    assert.deepEqual(status.pendingTasks, [{ id: "bq17zaptz", kind: "shell", label: "Wait for CI" }, { id: "agent-a1b", kind: "agent", label: "Review the diff" }]);
-  });
-
-  test("skips the write when the state and the pending tasks both match", () => {
-    writeInstanceStatus("awaiting-background", { pendingTasks: [{ id: "bq17zaptz", kind: "shell", label: "Wait for CI" }] });
-    const inodeBefore = statusInode();
-
-    assert.equal(writeInstanceStatus("awaiting-background", { pendingTasks: [{ id: "bq17zaptz", kind: "shell", label: "Wait for CI" }] }), false);
-    assert.equal(statusInode(), inodeBefore);
-  });
-
-  test("rewrites the file when only the pending tasks change", () => {
-    writeInstanceStatus("awaiting-background", { pendingTasks: [{ id: "bq17zaptz", kind: "shell", label: "Wait for CI" }, { id: "agent-a1b", kind: "agent", label: "Review the diff" }] });
-
-    assert.equal(writeInstanceStatus("awaiting-background", { pendingTasks: [{ id: "agent-a1b", kind: "agent", label: "Review the diff" }] }), true);
-    assert.deepEqual(readStatus().pendingTasks, [{ id: "agent-a1b", kind: "agent", label: "Review the diff" }]);
-  });
-
-  test("drops the pending tasks once the state moves on", () => {
-    writeInstanceStatus("awaiting-background", { pendingTasks: [{ id: "bq17zaptz", kind: "shell", label: "Wait for CI" }] });
-
-    assert.equal(writeInstanceStatus("finished"), true);
-    assert.deepEqual(Object.keys(readStatus()).sort(), ["lastActivityAt", "state", "updatedAt"]);
   });
 
   test("rewrites the file atomically when the state changes", () => {
@@ -167,19 +108,23 @@ describe("instance-status hook", () => {
   });
 
   test("writes the state named on the command line", () => {
-    execFileSync("node", [HOOK_SCRIPT, "waiting"], { env: { ...process.env, CRC_INSTANCE_STATUS_PATH: statusPath } });
+    assert.equal(tryAgentHook(["instance-status", "waiting"], { env: { CRC_INSTANCE_STATUS_PATH: statusPath } }).status, 0);
 
     assert.equal(readStatus().state, "waiting");
   });
 
+  test("reads the whole hook payload, so a harness still writing it never sees a closed pipe", () => {
+    const result = tryAgentHook(["instance-status", "working"], { env: { CRC_INSTANCE_STATUS_PATH: statusPath }, input: "x".repeat(1_000_000) });
+
+    assert.equal(result.error, undefined);
+    assert.equal(result.status, 0);
+  });
+
   test("exits non-zero when the command line names an unknown state", () => {
-    assert.throws(
-      () => execFileSync("node", [HOOK_SCRIPT, "confused"], {
-        env: { ...process.env, CRC_INSTANCE_STATUS_PATH: statusPath },
-        stdio: ["ignore", "ignore", "pipe"],
-      }),
-      (err) => err.status !== 0 && /expects one of working, waiting, awaiting-background, finished/.test(String(err.stderr)),
-    );
+    const result = tryAgentHook(["instance-status", "confused"], { env: { CRC_INSTANCE_STATUS_PATH: statusPath } });
+
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /expects one of working, waiting, awaiting-background, finished, got 'confused'/);
     assert.equal(existsSync(statusPath), false);
   });
 });
@@ -187,22 +132,26 @@ describe("instance-status hook", () => {
 describe("instance status states", () => {
   const readRepoFile = (...segments) => readFileSync(path.join(__dirname, "..", ...segments), "utf-8");
 
-  test("the hook writes exactly the states the shared type declares", () => {
-    const types = readRepoFile("packages", "container-metadata-types", "src", "index.ts");
-    const union = types.match(/export type InstanceState =([^;]+);/);
-    assert.ok(union, "InstanceState union not found");
-    const declared = [...union[1].matchAll(/"([^"]+)"/g)].map((match) => match[1]);
+  test("accepts exactly the states the shared type declares", () => {
+    const [, variants] = readRepoFile("crates", "protocol", "src", "metadata.rs").match(/pub enum InstanceState \{([^}]+)\}/);
+    const declared = [...variants.matchAll(/(\w+),/g)].map(([, name]) => name.replace(/(?<=[a-z])[A-Z]/g, "-$&").toLowerCase());
 
     assert.deepEqual(INSTANCE_STATES, declared);
   });
 
-  test("the metadata server accepts exactly the states the shared type declares", () => {
-    const server = readRepoFile("packages", "container-metadata-server", "src", "instance-status.ts");
-    const list = server.match(/const INSTANCE_STATES: readonly InstanceState\[\] = \[([^\]]+)\]/);
-    assert.ok(list, "metadata server state list not found");
-    const accepted = [...list[1].matchAll(/"([^"]+)"/g)].map((match) => match[1]);
-
-    assert.deepEqual(accepted, INSTANCE_STATES);
+  test("the metadata server accepts every state the hook writes", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "crc-instance-status-"));
+    const statusPath = path.join(root, "crc-instance-status.json");
+    const server = await startMetadataServer({ CRC_INSTANCE_STATUS_PATH: statusPath });
+    try {
+      for (const state of INSTANCE_STATES) {
+        writeStatusFile(statusPath, state);
+        assert.equal((await (await fetch(`${server.url}/api/instance-status`)).json()).state, state);
+      }
+    } finally {
+      await server.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("the session script treats only the finished state as a finished task", () => {

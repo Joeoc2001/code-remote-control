@@ -8,7 +8,6 @@ TRANSCRIPT_DIR="${CRC_TRANSCRIPT_DIR:-/root/.claude/projects/-workspace}"
 ANTIGRAVITY_LAST_CONVERSATIONS_PATH="${CRC_ANTIGRAVITY_LAST_CONVERSATIONS_PATH:-/root/.gemini/antigravity-cli/cache/last_conversations.json}"
 INSTANCE_STATUS_PATH="${CRC_INSTANCE_STATUS_PATH:-/run/crc-instance-status.json}"
 SESSION_STARTED_AT_PATH="${CRC_RUN_DIR:-/run}/crc-session-started-at"
-export CRC_HOOKS_DIR="${CRC_HOOKS_DIR:-/opt/crc/hooks}"
 
 export CRC_RESUME_PROMPT="The container running this session was restarted and the previous conversation has been resumed. Re-read the conversation above, inspect the current state of /workspace (current branch, uncommitted changes, work already pushed), then continue the task from where it left off."
 
@@ -29,7 +28,7 @@ case "$AGENT" in
     START_WITH_INITIAL_PROMPT='agy --dangerously-skip-permissions --prompt-interactive "$CRC_INITIAL_PROMPT"'
     REOPEN_FINISHED='agy --dangerously-skip-permissions --continue'
     RESUME_WITH_PROMPT='agy --dangerously-skip-permissions --continue --prompt-interactive "$CRC_RESUME_PROMPT"'
-    AFTER_CLEAN_EXIT=' && node "$CRC_HOOKS_DIR/instance-status.js" finished'
+    AFTER_CLEAN_EXIT=' && crc-agent hook instance-status finished'
     ;;
   *)
     echo "Error: unknown CRC_AGENT '$AGENT' (expected claude or antigravity)" >&2

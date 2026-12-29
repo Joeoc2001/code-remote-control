@@ -53,11 +53,9 @@ jobs:
         run: |
           BUILD_BOX_DIGEST=$(docker buildx imagetools inspect ghcr.io/joeoc2001/build-box:latest --format '{{.Manifest.Digest}}')
           CLAUDE_CODE_VERSION=$(npm view @anthropic-ai/claude-code version)
-          TSX_VERSION=$(npm view tsx version)
           WITHONE_CLI_VERSION=$(npm view @withone/cli version)
           echo "BUILD_BOX_DIGEST=${BUILD_BOX_DIGEST}" >> $GITHUB_ENV
           echo "CLAUDE_CODE_VERSION=${CLAUDE_CODE_VERSION}" >> $GITHUB_ENV
-          echo "TSX_VERSION=${TSX_VERSION}" >> $GITHUB_ENV
           echo "WITHONE_CLI_VERSION=${WITHONE_CLI_VERSION}" >> $GITHUB_ENV
 
       - name: Resolve latest Antigravity CLI release
@@ -75,7 +73,6 @@ jobs:
             echo "| --- | --- |"
             echo "| \`build-box\` | \`${BUILD_BOX_DIGEST}\` |"
             echo "| \`@anthropic-ai/claude-code\` | \`${CLAUDE_CODE_VERSION}\` |"
-            echo "| \`tsx\` | \`${TSX_VERSION}\` |"
             echo "| \`@withone/cli\` | \`${WITHONE_CLI_VERSION}\` |"
             echo "| Antigravity CLI | \`${ANTIGRAVITY_CLI_URL}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -91,12 +88,11 @@ jobs:
           build-args: |
             BUILD_BOX_DIGEST=${{ env.BUILD_BOX_DIGEST }}
             CLAUDE_CODE_VERSION=${{ env.CLAUDE_CODE_VERSION }}
-            TSX_VERSION=${{ env.TSX_VERSION }}
             WITHONE_CLI_VERSION=${{ env.WITHONE_CLI_VERSION }}
             ANTIGRAVITY_CLI_URL=${{ env.ANTIGRAVITY_CLI_URL }}
             ANTIGRAVITY_CLI_SHA512=${{ env.ANTIGRAVITY_CLI_SHA512 }}
           tags: |
-            ${{ env.ENV_IMAGE }}:latest
+            ${{ env.ENV_IMAGE }}:contract-2
             ${{ env.ENV_IMAGE }}:${{ github.sha }}
 
       - name: Resolve latest Nerd Fonts release
@@ -119,7 +115,7 @@ jobs:
           file: docker/Dockerfile.app
           load: true
           cache-from: type=gha,scope=app
-          cache-to: type=gha,mode=min,scope=app
+          cache-to: type=gha,mode=max,scope=app
           build-args: |
             BUILD_ID=${{ github.sha }}
             NERD_FONT_VERSION=${{ env.NERD_FONT_VERSION }}
@@ -131,7 +127,7 @@ jobs:
         run: |
           mkdir smoke-configs
           echo '{"git":{"email":"smoke@example.com","username":"smoke"},"configurations":[]}' > smoke-configs/environments.json
-          docker run -d --name app-smoke -e GITHUB_TOKEN=smoke -v "$PWD/smoke-configs:/configs:ro" -p 3000:3000 "${APP_IMAGE}:${{ github.sha }}"
+          docker run -d --name app-smoke -e GITHUB_TOKEN=smoke -v "$PWD/smoke-configs:/configs:ro" -v /var/run/docker.sock:/var/run/docker.sock -p 3000:3000 "${APP_IMAGE}:${{ github.sha }}"
           for i in $(seq 1 30); do
             if curl -fsS http://localhost:3000/api/build-info; then
               echo
