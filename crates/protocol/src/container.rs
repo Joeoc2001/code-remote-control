@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::AgentKind;
-use crate::forge::RepoSource;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -57,25 +56,6 @@ pub struct ConfigSummary {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigSummaryFile {
     pub configurations: Vec<ConfigSummary>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateContainerRequest {
-    pub config_name: String,
-    pub repo_full_name: String,
-    pub repo_source: RepoSource,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_prompt: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateContainersRequest {
-    pub config_name: String,
-    pub repo_full_name: String,
-    pub repo_source: RepoSource,
-    pub prompts: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

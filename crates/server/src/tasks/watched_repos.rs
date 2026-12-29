@@ -168,7 +168,7 @@ async fn check_watched_repo(deps: &Deps, id: &str, lookups: &mut TickLookups) ->
         if may_belong_to_task(&candidate, &tasks_in_repo(deps, &current)) {
             continue;
         }
-        if let Some(missing) = find_missing_config(&current.config_by_step, &config_names) {
+        if let Some(missing) = find_missing_config(current.config_by_step.iter(), &config_names) {
             bail!("{missing}; choose another configuration for this watched repository");
         }
         spawn_watched_task(deps, &current, candidate);

@@ -31,26 +31,40 @@ async fn answers_unknown_api_paths_and_methods_with_a_json_404() {
 }
 
 #[tokio::test]
-async fn treats_an_absent_empty_or_non_json_body_as_an_empty_object() {
+async fn explains_a_body_it_cannot_read_as_the_request() {
     let api = Api::new([]);
+    let json = Some("application/json");
     let valid = r#"{"repoSource":"github","repoFullName":"a/b","text":"x"}"#;
-    for request in [
-        raw(None, valid),
-        raw(Some("text/plain"), valid),
-        raw(Some("application/json"), ""),
-        raw(Some("application/json"), "[]"),
+    for (content_type, body, status, error) in [
+        (None, valid, 415, "Content-Type"),
+        (Some("text/plain"), valid, 415, "Content-Type"),
+        (json, "", 400, "EOF"),
+        (json, "{", 400, "EOF"),
+        (json, "null", 422, "invalid type: null"),
+        (json, r#"{"repoSource":"github","text":"x"}"#, 422, "missing field `repoFullName`"),
+        (json, r#"{"repoSource":"svn","repoFullName":"a/b","text":"x"}"#, 422, "unknown variant `svn`"),
+        (json, r#"{"repoSource":"github","repoFullName":"a/b","text":7}"#, 422, "invalid type: integer `7`"),
     ] {
-        api.request(request).await.assert_error(400, "repoFullName is required");
+        let reply = api.request(raw(content_type, body)).await;
+        assert_eq!(reply.status, status, "{body}");
+        assert!(reply.error().contains(error), "{body}: {}", reply.error());
     }
-    let accepted = api.request(raw(Some("Application/JSON; charset=utf-8"), valid)).await;
+    let accepted = api.request(raw(Some("application/json; charset=utf-8"), valid)).await;
     assert_eq!(accepted.status, 201);
 }
 
 #[tokio::test]
-async fn rejects_malformed_json_and_bare_scalars() {
+async fn explains_a_query_it_cannot_read_as_the_request() {
     let api = Api::new([]);
-    for body in ["{", "\"text\"", "null", "7", "   "] {
-        assert_eq!(api.request(raw(Some("application/json"), body)).await.status, 400, "{body}");
+    for (query, error) in [
+        ("", "missing field `repoSource`"),
+        ("repoSource=github", "missing field `repoFullName`"),
+        ("repoSource=svn&repoFullName=a/b", "unknown variant `svn`"),
+        ("repoSource=github&repoFullName=a/b&repoFullName=c/d", "duplicate field `repoFullName`"),
+    ] {
+        let reply = api.get(&format!("/api/repo-work-items?{query}")).await;
+        assert_eq!(reply.status, 400, "{query}");
+        assert!(reply.error().contains(error), "{query}: {}", reply.error());
     }
 }
 
@@ -63,7 +77,7 @@ async fn accepts_json_bodies_up_to_the_limit_and_refuses_larger_ones() {
     };
     assert_eq!(body_of(LIMIT).len(), LIMIT);
     assert_eq!(api.request(raw(Some("application/json"), body_of(LIMIT))).await.status, 201);
-    api.request(raw(Some("application/json"), body_of(LIMIT + 1))).await.assert_error(413, "request entity too large");
+    assert_eq!(api.request(raw(Some("application/json"), body_of(LIMIT + 1))).await.status, 413);
 }
 
 #[tokio::test]

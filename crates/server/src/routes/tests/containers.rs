@@ -21,7 +21,7 @@ fn with_container(status: &str) -> Api {
 }
 
 fn launch(fields: Value) -> Value {
-    merged(json!({ "configName": "default", "repoFullName": "acme/widgets" }), fields)
+    merged(json!({ "configName": "default", "repoSource": "github", "repoFullName": "acme/widgets" }), fields)
 }
 
 #[tokio::test]
@@ -55,7 +55,7 @@ async fn rejects_invalid_container_ids_on_every_container_route() {
 }
 
 #[tokio::test]
-async fn creates_a_container_defaulting_to_github_and_pulling_the_image() {
+async fn creates_a_container_pulling_the_image() {
     let api = Api::new([]);
     let created = api.post("/api/containers", launch(json!({ "initialPrompt": "Hello" }))).await;
     assert_eq!(created.status, 201);
@@ -77,28 +77,15 @@ async fn creates_a_container_defaulting_to_github_and_pulling_the_image() {
 }
 
 #[tokio::test]
-async fn validates_a_container_request_in_order() {
+async fn validates_a_container_request() {
     let api = Api::new([]);
-    let source = "repoSource must be 'github' or 'gitlab'";
-    let github = "GitHub repoFullName must be in owner/repo format";
     for (fields, error) in [
-        (json!({ "configName": "" }), "configName and repoFullName are required"),
-        (json!({ "configName": null, "repoSource": "svn" }), "configName and repoFullName are required"),
-        (json!({ "repoFullName": 0 }), "configName and repoFullName are required"),
-        (json!({ "repoSource": "svn", "repoFullName": "x" }), source),
-        (json!({ "repoSource": null }), source),
-        (json!({ "repoFullName": "widgets", "initialPrompt": 7 }), github),
-        (json!({ "repoFullName": 7 }), github),
+        (json!({ "repoFullName": "widgets" }), "GitHub repoFullName must be in owner/repo format"),
         (
             json!({ "repoSource": "gitlab", "repoFullName": "widgets" }),
             "GitLab repoFullName must be in namespace/repo format",
         ),
-        (json!({ "initialPrompt": 7, "configName": "nope" }), "initialPrompt must be a string"),
-        (json!({ "initialPrompt": null }), "initialPrompt must be a string"),
         (json!({ "configName": "nope" }), "Configuration 'nope' not found"),
-        (json!({ "configName": 7 }), "Configuration '7' not found"),
-        (json!({ "configName": { "a": 1 } }), "Configuration '[object Object]' not found"),
-        (json!({ "configName": ["default", null] }), "Configuration 'default,' not found"),
     ] {
         let reply = api.post("/api/containers", launch(fields.clone())).await;
         assert_eq!((reply.status.as_u16(), reply.error().as_str()), (400, error), "{fields}");
@@ -152,17 +139,11 @@ async fn reports_the_prompts_that_failed_with_207_and_survives_a_failed_pull() {
 #[tokio::test]
 async fn validates_a_bulk_container_request() {
     let api = Api::new([]);
-    let required = "configName, repoFullName, and prompts are required";
-    let empty = "prompts must contain at least one non-empty string";
+    let empty = "prompts must contain at least one non-empty string and no empty ones";
     for (fields, error) in [
-        (json!({}), required),
-        (json!({ "prompts": "one" }), required),
-        (json!({ "prompts": ["one"], "configName": "" }), required),
-        (json!({ "prompts": [], "repoSource": "svn" }), "repoSource must be 'github' or 'gitlab'"),
         (json!({ "prompts": [], "repoFullName": "x" }), "GitHub repoFullName must be in owner/repo format"),
         (json!({ "prompts": [] }), empty),
         (json!({ "prompts": ["one", "  "] }), empty),
-        (json!({ "prompts": ["one", 2] }), empty),
         (json!({ "prompts": vec!["one"; 26], "configName": "nope" }), "Cannot create more than 25 containers at once"),
         (json!({ "prompts": ["one"], "configName": "nope" }), "Configuration 'nope' not found"),
     ] {
@@ -221,8 +202,8 @@ async fn removes_only_finished_containers_that_no_task_holds() {
 #[tokio::test]
 async fn refuses_any_other_removal_scope() {
     let api = with_container("running");
-    for query in ["scope=some", "scope=", "scope=finished&scope=finished", "scope[]=finished"] {
-        api.delete(&format!("/api/containers?{query}")).await.assert_error(400, "scope must be 'all' or 'finished'");
+    for query in ["scope=some", "scope=", "scope=finished&scope=finished"] {
+        assert_eq!(api.delete(&format!("/api/containers?{query}")).await.status, 400, "{query}");
     }
     assert!(api.harness.read(|world| world.removed.is_empty()));
 }

@@ -1,19 +1,18 @@
 use std::sync::Arc;
 
-use axum::body::to_bytes;
-use axum::extract::{FromRequest, FromRequestParts, Request};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Query, Request};
 use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::{Json, Router};
-use http::header::CONTENT_TYPE;
-use http::request::Parts;
-use http::{HeaderMap, StatusCode};
-use http_body_util::LengthLimitError;
-use serde_json::{Map, Value, json};
-use url::form_urlencoded;
+use crc_protocol::{ConfigByStep, RepoRef, TaskConfigChoice};
+use http::StatusCode;
+use serde_json::json;
 
 use crate::app::App;
+use crate::tasks::new_task::resolve_task_config;
+use crate::validation::repo_name_error;
 
 mod config_templates;
 mod containers;
@@ -23,6 +22,7 @@ mod tasks;
 mod watched_repos;
 
 const JSON_BODY_LIMIT_BYTES: usize = 100 * 1024;
+const MAX_BATCH_SIZE: usize = 25;
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
@@ -35,6 +35,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/", any(unknown_path))
         .route("/api/{*path}", any(unknown_path))
         .method_not_allowed_fallback(unknown_path)
+        .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES))
         .route_layer(from_fn(finish_after_disconnect))
 }
 
@@ -82,65 +83,48 @@ impl<T> OrFail<T> for anyhow::Result<T> {
     }
 }
 
-fn is_json(headers: &HeaderMap) -> bool {
-    headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
-}
+#[derive(FromRequest)]
+#[from_request(via(Json), rejection(ApiError))]
+struct JsonBody<T>(T);
 
-struct JsonBody(Value);
-
-impl<S: Send + Sync> FromRequest<S> for JsonBody {
-    type Rejection = ApiError;
-
-    async fn from_request(request: Request, _state: &S) -> ApiResult<Self> {
-        if !is_json(request.headers()) {
-            return Ok(JsonBody(json!({})));
-        }
-        let bytes = to_bytes(request.into_body(), JSON_BODY_LIMIT_BYTES).await.map_err(|err| {
-            if err.into_inner().is::<LengthLimitError>() {
-                ApiError(StatusCode::PAYLOAD_TOO_LARGE, "request entity too large".to_string())
-            } else {
-                bad_request("request aborted")
-            }
-        })?;
-        if bytes.is_empty() {
-            return Ok(JsonBody(json!({})));
-        }
-        let body: Value = serde_json::from_slice(&bytes).map_err(|err| bad_request(err.to_string()))?;
-        if !body.is_object() && !body.is_array() {
-            return Err(bad_request("The request body must be a JSON object or array"));
-        }
-        Ok(JsonBody(body))
+impl From<JsonRejection> for ApiError {
+    fn from(rejection: JsonRejection) -> Self {
+        ApiError(rejection.status(), rejection.body_text())
     }
 }
 
-struct QueryParams(Value);
+#[derive(FromRequestParts)]
+#[from_request(via(Query), rejection(ApiError))]
+struct QueryParams<T>(T);
 
-impl<S: Send + Sync> FromRequestParts<S> for QueryParams {
-    type Rejection = std::convert::Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let mut params = Map::new();
-        for (key, value) in form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes()) {
-            let name = key.split('[').next().unwrap_or_default().to_string();
-            let is_plain = name == key && !params.contains_key(&name);
-            params.insert(name, if is_plain { json!(value) } else { json!([value]) });
-        }
-        Ok(QueryParams(Value::Object(params)))
+impl From<QueryRejection> for ApiError {
+    fn from(rejection: QueryRejection) -> Self {
+        ApiError(rejection.status(), rejection.body_text())
     }
 }
 
-fn is_falsy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => true,
-        Some(Value::Bool(flag)) => !flag,
-        Some(Value::Number(number)) => number.as_f64() == Some(0.0),
-        Some(Value::String(text)) => text.is_empty(),
-        Some(Value::Array(_) | Value::Object(_)) => false,
+fn check_repo(repo: &RepoRef) -> ApiResult<()> {
+    repo_name_error(repo).map_or(Ok(()), |error| Err(bad_request(error)))
+}
+
+fn trimmed_text<'a>(field: &str, text: &'a str) -> ApiResult<&'a str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() { Err(bad_request(format!("{field} must be a non-empty string"))) } else { Ok(trimmed) }
+}
+
+fn check_batch(field: &str, items: &[String], what: &str) -> ApiResult<()> {
+    if items.is_empty() || items.iter().any(|item| item.trim().is_empty()) {
+        return Err(bad_request(format!("{field} must contain at least one non-empty string and no empty ones")));
     }
+    if items.len() > MAX_BATCH_SIZE {
+        return Err(bad_request(format!("Cannot create more than {MAX_BATCH_SIZE} {what} at once")));
+    }
+    Ok(())
+}
+
+async fn resolve_config(app: &App, choice: &TaskConfigChoice, failure: &str) -> ApiResult<ConfigByStep> {
+    let configs = app.deps.agents.load_configurations().await.or_fail(failure)?;
+    resolve_task_config(choice, &configs.names(), &app.templates).map_err(bad_request)
 }
 
 #[cfg(test)]

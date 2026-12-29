@@ -74,16 +74,10 @@ async fn rejects_duplicate_text_for_the_same_repository_with_409_but_allows_it_e
 }
 
 #[tokio::test]
-async fn rejects_empty_or_missing_text() {
+async fn rejects_empty_text() {
     let api = Api::new([]);
-    let without_text = json!({ "repoSource": "github", "repoFullName": "acme/widgets" });
-    for body in [
-        prompt_body(json!({ "text": "" })),
-        prompt_body(json!({ "text": "   \n" })),
-        prompt_body(json!({ "text": 42 })),
-        without_text,
-    ] {
-        api.post(PATH, body).await.assert_error(400, "text must be a non-empty string");
+    for text in ["", "   \n"] {
+        api.post(PATH, prompt_body(json!({ "text": text }))).await.assert_error(400, "text must be a non-empty string");
     }
     assert!(api.harness.deps.quick_prompts.list_all().is_empty());
 }
@@ -91,16 +85,16 @@ async fn rejects_empty_or_missing_text() {
 #[tokio::test]
 async fn validates_the_repository_when_listing_one_repository_or_creating() {
     let api = Api::new([]);
-    for (source, name, error) in [
-        ("bitbucket", "owner/repo", "repoSource must be 'github' or 'gitlab'"),
-        ("github", "not-a-repo", "GitHub repoFullName must be in owner/repo format"),
-        ("github", "", "repoFullName is required"),
-    ] {
-        api.get(&format!("{PATH}?repoSource={source}&repoFullName={name}")).await.assert_error(400, error);
-        let body = prompt_body(json!({ "repoSource": source, "repoFullName": name }));
-        api.post(PATH, body).await.assert_error(400, error);
+    let error = "GitHub repoFullName must be in owner/repo format";
+    for name in ["not-a-repo", ""] {
+        api.get(&format!("{PATH}?repoSource=github&repoFullName={name}")).await.assert_error(400, error);
+        api.post(PATH, prompt_body(json!({ "repoFullName": name }))).await.assert_error(400, error);
     }
-    api.get(&format!("{PATH}?repoSource=github")).await.assert_error(400, "repoFullName is required");
+    for query in ["repoSource=github", "repoFullName=owner/repo"] {
+        api.get(&format!("{PATH}?{query}"))
+            .await
+            .assert_error(400, "Provide both repoSource and repoFullName, or neither");
+    }
 }
 
 #[tokio::test]
@@ -195,6 +189,7 @@ async fn validates_the_request_body() {
     let prompt = api.add_prompt();
     for (body, error) in [
         (json!({}), "Provide perpetual, templateId, configName or configByStep"),
+        (json!({ "perpetual": null }), "Provide perpetual, templateId, configName or configByStep"),
         (
             json!({ "templateId": "builtin:big", "configName": "big" }),
             "Provide exactly one of templateId or configName",
@@ -204,23 +199,16 @@ async fn validates_the_request_body() {
             json!({ "templateId": "builtin:big", "configByStep": { "review": "default" } }),
             "configByStep cannot be combined with templateId",
         ),
-        (json!({ "perpetual": "yes", "configName": "default" }), "perpetual must be a boolean"),
         (json!({ "perpetual": true, "configName": "missing" }), "Configuration 'missing' not found"),
-        (
-            json!({ "configName": "default", "configByStep": { "bogus": "default" } }),
-            "Unknown task step 'bogus' in configByStep",
-        ),
         (
             json!({ "configName": "default", "configByStep": { "review": "missing" } }),
             "Configuration 'missing' for step 'review' not found",
         ),
-        (
-            json!({ "configName": "default", "configByStep": ["default"] }),
-            "configByStep must be an object mapping steps to configuration names",
-        ),
     ] {
         api.patch_prompt(&prompt.id, body).await.assert_error(400, error);
     }
+    let unknown_step = json!({ "configName": "default", "configByStep": { "bogus": "default" } });
+    assert_eq!(api.patch_prompt(&prompt.id, unknown_step).await.status, 422);
     assert_eq!(api.harness.prompt(&prompt.id), prompt);
     assert_eq!(api.harness.events(), []);
 }
@@ -352,7 +340,6 @@ async fn validates_the_configuration() {
         json!({ "templateId": "builtin:default", "configName": "default" }),
         json!({ "templateId": "builtin:default", "configByStep": { "review": "big" } }),
         json!({ "templateId": "nope" }),
-        json!({ "templateId": 7 }),
     ] {
         assert_eq!(api.launch(&prompt.id, body.clone()).await.status, 400, "{body}");
     }

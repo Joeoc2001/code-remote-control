@@ -70,12 +70,6 @@ async fn rejects_an_invalid_repository() {
 }
 
 #[tokio::test]
-async fn rejects_an_unknown_source() {
-    let body = watch_body(json!({ "repoSource": "svn", "configName": "default" }));
-    assert_rejected(body, "repoSource must be 'github' or 'gitlab'").await;
-}
-
-#[tokio::test]
 async fn rejects_no_configuration() {
     assert_rejected(watch_body(json!({})), "Provide exactly one of templateId or configName").await;
 }
@@ -135,8 +129,7 @@ async fn rejects_invalid_updates() {
     let path = format!("{PATH}/{}", api.watch().await.id);
     for (body, error) in [
         (json!({}), "Provide paused, templateId or configName"),
-        (json!({ "paused": "yes" }), "paused must be a boolean"),
-        (json!({ "paused": null }), "paused must be a boolean"),
+        (json!({ "paused": null }), "Provide paused, templateId or configName"),
         (json!({ "configName": "retired" }), "Configuration 'retired' not found"),
         (json!({ "configByStep": { "review": "big" } }), "Provide exactly one of templateId or configName"),
     ] {

@@ -1311,7 +1311,7 @@ async fn relaunch_perpetual_prompt(deps: &Deps, prompt: &QuickPrompt, lookups: &
         return Ok(());
     }
     let config_by_step = current.config_by_step.context("Perpetual quick-prompt has no stored configuration")?;
-    if let Some(missing) = find_missing_config(&config_by_step, &names) {
+    if let Some(missing) = find_missing_config(config_by_step.iter(), &names) {
         bail!("{missing}; choose another configuration for this quick-prompt");
     }
 

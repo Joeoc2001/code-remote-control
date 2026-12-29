@@ -4,14 +4,11 @@ use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use axum::routing::{get, patch};
 use axum::{Json, Router};
-use crc_protocol::{ConfigByStep, WatchedRepo};
+use crc_protocol::{TaskConfigChoice, WatchRepoRequest, WatchedRepo, WatchedRepoPatch};
 use http::StatusCode;
-use serde_json::Value;
 
-use super::{ApiError, ApiResult, JsonBody, OrFail, bad_request, conflict, not_found};
+use super::{ApiError, ApiResult, JsonBody, bad_request, check_repo, conflict, not_found, resolve_config};
 use crate::app::App;
-use crate::tasks::new_task::resolve_task_config;
-use crate::validation::parse_repo_fields;
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
@@ -24,19 +21,15 @@ fn watch_not_found() -> ApiError {
     not_found("Watched repository not found")
 }
 
-async fn resolve_config(app: &App, body: &Value, failure: &str) -> ApiResult<ConfigByStep> {
-    let configs = app.deps.agents.load_configurations().await.or_fail(failure)?;
-    resolve_task_config(body, &configs.names(), &app.templates).map_err(bad_request)
-}
-
 async fn list(State(app): State<Arc<App>>) -> Json<Vec<WatchedRepo>> {
     Json(app.deps.watched_repos.list())
 }
 
-async fn create(State(app): State<Arc<App>>, JsonBody(body): JsonBody) -> ApiResult {
+async fn create(State(app): State<Arc<App>>, JsonBody(request): JsonBody<WatchRepoRequest>) -> ApiResult {
     let deps = &app.deps;
-    let repo = parse_repo_fields(&body).map_err(bad_request)?;
-    let config_by_step = resolve_config(&app, &body, "Failed to watch repository").await?;
+    let WatchRepoRequest { repo, config } = request;
+    check_repo(&repo)?;
+    let config_by_step = resolve_config(&app, &config, "Failed to watch repository").await?;
     let name = &repo.repo_full_name;
     if deps.watched_repos.find_by_repo(&repo).is_some() {
         return Err(conflict(format!("{name} is already watched")));
@@ -57,17 +50,14 @@ async fn create(State(app): State<Arc<App>>, JsonBody(body): JsonBody) -> ApiRes
 async fn update(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
-    JsonBody(body): JsonBody,
+    JsonBody(WatchedRepoPatch { paused, config }): JsonBody<WatchedRepoPatch>,
 ) -> ApiResult<Json<WatchedRepo>> {
-    let changes_config = ["templateId", "configName", "configByStep"].iter().any(|field| body.get(field).is_some());
-    let paused = match body.get("paused") {
-        None if !changes_config => return Err(bad_request("Provide paused, templateId or configName")),
-        None => None,
-        Some(Value::Bool(paused)) => Some(*paused),
-        Some(_) => return Err(bad_request("paused must be a boolean")),
-    };
+    let changes_config = config != TaskConfigChoice::default();
+    if paused.is_none() && !changes_config {
+        return Err(bad_request("Provide paused, templateId or configName"));
+    }
     let config_by_step = match changes_config {
-        true => Some(resolve_config(&app, &body, "Failed to update watched repository").await?),
+        true => Some(resolve_config(&app, &config, "Failed to update watched repository").await?),
         false => None,
     };
 

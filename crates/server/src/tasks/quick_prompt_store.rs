@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::event_bus::EventBus;
 use crate::tasks::store::{read_if_present, write_state_file};
-use crate::validation::parse_repo;
+use crate::validation::repo_name_error;
 
 type PromptsByRepo = IndexMap<String, Vec<QuickPrompt>>;
 
@@ -23,7 +23,8 @@ fn repo_key(repo: &RepoRef) -> String {
 
 fn parse_repo_key(key: &str) -> Option<RepoRef> {
     let (source, name) = key.split_once(':')?;
-    parse_repo(Some(source), Some(name)).ok()
+    let repo = RepoRef { repo_source: serde_json::from_value(source.into()).ok()?, repo_full_name: name.to_string() };
+    repo_name_error(&repo).is_none().then_some(repo)
 }
 
 pub fn is_complete_config_by_step(value: &Value) -> bool {

@@ -66,27 +66,15 @@ async fn trims_the_name_on_create_and_update() {
 async fn validates_the_name_and_config_by_step_on_create_and_update() {
     let api = Api::new([]);
     let existing = api.app.templates.add("Existing", all_steps("default", &[]));
-    let complete = json!(all_steps("default", &[]));
-    let name_error = "name must be a non-empty string";
     for (body, error) in [
-        (json!({ "configByStep": complete }), name_error),
-        (json!({ "name": "   ", "configByStep": complete }), name_error),
-        (json!({ "name": "New" }), "configByStep is required"),
+        (save("   ", all_steps("default", &[])), "name must be a non-empty string"),
         (
             json!({ "name": "New", "configByStep": { "implement": "default" } }),
-            "configByStep is missing step 'create_issue'",
-        ),
-        (
-            json!({ "name": "New", "configByStep": merged(complete.clone(), json!({ "bogus": "default" })) }),
-            "Unknown task step 'bogus' in configByStep",
+            "Configuration '' for step 'create_issue' not found",
         ),
         (
             save("New", all_steps("default", &[(TaskStep::FixCi, "retired")])),
             "Configuration 'retired' for step 'fix_ci' not found",
-        ),
-        (
-            json!({ "name": "New", "configByStep": ["default"] }),
-            "configByStep must be an object mapping steps to configuration names",
         ),
     ] {
         api.post(PATH, body.clone()).await.assert_error(400, error);

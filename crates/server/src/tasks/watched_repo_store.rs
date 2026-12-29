@@ -24,7 +24,7 @@ fn read_watch(stored: Value) -> Option<WatchedRepo> {
         return None;
     }
     let watch: WatchedRepo = serde_json::from_value(stored).ok()?;
-    let valid = repo_name_error(&watch.repo_full_name, watch.repo_source).is_none()
+    let valid = repo_name_error(&repo_of(&watch)).is_none()
         && watch.pending_since.values().all(|since| parse_iso(since).is_ok());
     valid.then_some(watch)
 }
