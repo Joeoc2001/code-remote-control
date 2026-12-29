@@ -1,3 +1,4 @@
+use crc_protocol::time::Instant;
 use crc_protocol::{
     ContainerCodeStatus, RepoReviewRequest, ReviewRequestStatus, Task, TaskAttempt, TaskReviewRequestRef, TaskStep,
 };
@@ -5,6 +6,7 @@ use crc_protocol::{
 use crate::forge::mentions::mentions;
 use crate::tasks::Deps;
 use crate::tasks::release_candidates::leave_release_candidates;
+use crate::tasks::store::TaskBook;
 
 pub fn references_review_request(task: &Task, review_request_id: &str) -> bool {
     task.review_request.as_ref().is_some_and(|linked| linked.id == review_request_id)
@@ -24,19 +26,31 @@ fn patch_quick_prompt_review_requests(deps: &Deps, task: &Task, patch: impl FnOn
     }
 }
 
+pub struct Unlinked {
+    task: Task,
+    review_request_id: String,
+}
+
+pub fn take_review_request(book: &mut TaskBook, task_id: &str, now: Instant) -> Option<Unlinked> {
+    let task = book.get(task_id)?.clone();
+    let review_request_id = task.review_request.as_ref()?.id.clone();
+    leave_release_candidates(book, task_id, now);
+    let edited = book.edit(task_id)?;
+    edited.restack = None;
+    edited.approval = None;
+    edited.review_request = None;
+    Some(Unlinked { task, review_request_id })
+}
+
+pub fn forget_in_quick_prompt(deps: &Deps, unlinked: &Unlinked) {
+    patch_quick_prompt_review_requests(deps, &unlinked.task, |ids| ids.retain(|id| *id != unlinked.review_request_id));
+}
+
 pub fn unlink_review_request(deps: &Deps, task_id: &str) {
-    let Some(task) = deps.store.get(task_id) else { return };
-    let Some(unlinked) = &task.review_request else { return };
     let now = deps.now();
-    deps.store.transact(|book| {
-        leave_release_candidates(book, task_id, now);
-        if let Some(task) = book.edit(task_id) {
-            task.restack = None;
-            task.approval = None;
-            task.review_request = None;
-        }
-    });
-    patch_quick_prompt_review_requests(deps, &task, |ids| ids.retain(|id| *id != unlinked.id));
+    if let Some(unlinked) = deps.store.transact(|book| take_review_request(book, task_id, now)) {
+        forget_in_quick_prompt(deps, &unlinked);
+    }
 }
 
 fn link_review_request(deps: &Deps, task_id: &str, found: &ReviewRequestStatus) {

@@ -377,7 +377,11 @@ async fn update_task(
         Ok(())
     })?;
     if let PhaseChange::Resume { discard_container } = patch.phase {
-        resume_task(deps, &id, discard_container).await.or_fail(FAILED)?;
+        let resumed = resume_task(deps, &id, discard_container).await;
+        if deps.store.get(&id).is_none() {
+            return Err(task_not_found());
+        }
+        resumed.or_fail(FAILED)?;
     }
     deps.store.get(&id).map(Json).ok_or_else(task_not_found)
 }

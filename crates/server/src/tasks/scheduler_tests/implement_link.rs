@@ -1,8 +1,8 @@
 use chrono::TimeDelta;
 use crc_protocol::time::parse_iso;
 use crc_protocol::{
-    ContainerCodeStatus, InstanceState, RepoReviewRequest, ReviewRequestCiState, Task, TaskPhase, TaskReviewRequestRef,
-    TaskStep,
+    ContainerCodeStatus, InstanceState, RepoReviewRequest, ReviewRequestCiState, Task, TaskAttempt, TaskPhase,
+    TaskReviewRequestRef, TaskStep,
 };
 
 use super::pipeline_support::*;
@@ -377,6 +377,44 @@ async fn does_not_discard_the_container_of_a_task_that_was_deleted_while_the_for
     assert!(refusal.to_string().contains("changed while its agent container was being discarded"));
     assert!(removed(&harness).is_empty());
     assert!(harness.deps.store.list().is_empty());
+}
+
+#[tokio::test]
+async fn leaves_a_newer_attempt_alone_when_it_started_while_the_old_container_was_being_removed() {
+    let (harness, prompt) = stopped_with_approved_link(TaskPhase::Failed, review_request()).await;
+    harness.during(Op::RemoveContainer, |deps| {
+        deps.store.update("task-1", |task| {
+            task.attempts.push(TaskAttempt { container_id: Some("newer".into()), ..task.attempts[0].clone() });
+            task.active_container_id = Some("newer".into());
+            task.phase = TaskPhase::AgentRunning;
+        });
+    });
+
+    let refusal = resume_task(&harness.deps, "task-1", true).await.unwrap_err();
+
+    assert!(refusal.to_string().contains("changed while its agent container was being discarded"));
+    let task = harness.only_task();
+    assert_eq!(task.phase, TaskPhase::AgentRunning);
+    assert_eq!(task.active_container_id.as_deref(), Some("newer"));
+    assert_eq!(task.attempts[1].finished_at, None);
+    assert_eq!(task.review_request, Some(linked_ref()));
+    assert_eq!(harness.prompt(&prompt).review_request_ids, ["12"]);
+}
+
+#[tokio::test]
+async fn refuses_a_discard_when_the_task_was_resumed_while_its_container_was_being_removed() {
+    let (harness, _) = stopped_with_approved_link(TaskPhase::Paused, review_request()).await;
+    harness.during(Op::RemoveContainer, |deps| {
+        deps.store.update("task-1", |task| task.phase = TaskPhase::AgentRunning);
+    });
+
+    let refusal = resume_task(&harness.deps, "task-1", true).await.unwrap_err();
+
+    assert!(refusal.to_string().contains("changed while its agent container was being discarded"));
+    let task = harness.only_task();
+    assert_eq!(task.phase, TaskPhase::AgentRunning);
+    assert_eq!(task.active_container_id.as_deref(), Some(CONTAINER_ID));
+    assert_eq!(task.review_request, Some(linked_ref()));
 }
 
 #[tokio::test]
