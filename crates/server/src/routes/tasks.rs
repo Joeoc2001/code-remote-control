@@ -2,14 +2,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use crc_protocol::{
     ApprovalRequest, AttachTaskRequest, AttachableReviewRequest, CreateTaskFromTextRequest, CreateTasksRequest,
-    CreateTasksResponse, PartialConfigByStep, PhaseRequest, ReleaseCandidateRequest, RepoRef, RepoReviewRequest,
-    RepoWorkItem, ReviewRequestState, Task, TaskPatch, TaskPhase, TaskReviewRequestRef, WorkItemError,
-    release_candidate_stack, release_slice,
+    CreateTasksResponse, PartialConfigByStep, PhaseRequest, ReleaseCandidateRequest, RemovalError, RepoRef,
+    RepoReviewRequest, RepoWorkItem, ReviewRequestState, Task, TaskPatch, TaskPhase, TaskReviewRequestRef,
+    WorkItemError, release_candidate_stack, release_slice,
 };
 use futures_util::future::try_join;
 use http::StatusCode;
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::{
     ApiError, ApiResult, JsonBody, OrFail, QueryParams, bad_request, check_batch, check_repo, conflict, not_found,
-    resolve_config, trimmed_text,
+    removal_reply, resolve_config, trimmed_text,
 };
 use crate::app::App;
 use crate::forge::mentions::{mentioned_work_items, mentions};
@@ -400,18 +400,13 @@ enum MergedOnly {
     Merged,
 }
 
-async fn delete_merged_tasks(State(app): State<Arc<App>>, QueryParams(_): QueryParams<MergedOnly>) -> ApiResult {
+async fn delete_merged_tasks(State(app): State<Arc<App>>, QueryParams(_): QueryParams<MergedOnly>) -> Response {
     let merged: Vec<Task> = app.deps.store.list().into_iter().filter(|task| task.phase == TaskPhase::Merged).collect();
     let mut errors = Vec::new();
     for task in &merged {
         if let Err(err) = remove_task(&app.deps, &task.id).await {
-            errors.push(json!({ "id": task.id, "error": err.to_string() }));
+            errors.push(RemovalError { id: task.id.clone(), error: err.to_string() });
         }
     }
-    if errors.is_empty() {
-        return Ok(StatusCode::NO_CONTENT.into_response());
-    }
-    eprintln!("Some merged tasks failed to delete: {errors:?}");
-    let removed = merged.len() - errors.len();
-    Ok((StatusCode::MULTI_STATUS, Json(json!({ "removed": removed, "errors": errors }))).into_response())
+    removal_reply(merged.len(), errors)
 }

@@ -4,9 +4,9 @@ use crc_protocol::{
     ApprovalRequest, AttachTaskRequest, AttachableReviewRequest, ConfigSummary, ConfigSummaryFile, ConfigTemplate,
     ContainerCodeStatus, CreateContainerRequest, CreateContainersRequest, CreateContainersResponse,
     CreateQuickPromptRequest, CreateTaskFromTextRequest, CreateTasksRequest, CreateTasksResponse, InstanceStatus,
-    ManagedContainer, PhaseRequest, QuickPrompt, QuickPromptPatch, ReleaseCandidateRequest, RepoRef, RepoReviewRequest,
-    RepoSource, RepoWorkItem, SaveConfigTemplateRequest, Task, TaskConfigChoice, TaskPatch, WatchRepoRequest,
-    WatchedRepo, WatchedRepoPatch,
+    ManagedContainer, PhaseRequest, QuickPrompt, QuickPromptPatch, ReleaseCandidateRequest, RemovalErrors, RepoRef,
+    RepoReviewRequest, RepoSource, RepoWorkItem, SaveConfigTemplateRequest, Task, TaskConfigChoice, TaskPatch,
+    WatchRepoRequest, WatchedRepo, WatchedRepoPatch,
 };
 use js_sys::{JsString, encode_uri_component};
 use serde::de::DeserializeOwned;
@@ -170,22 +170,11 @@ pub async fn delete_container(id: &str) -> Result<()> {
     delete(&format!("/containers/{id}")).await?.or_fail("Failed to delete container").map(drop)
 }
 
-#[derive(Deserialize)]
-struct BulkDeleteErrors {
-    errors: Vec<BulkDeleteError>,
-}
-
-#[derive(Deserialize)]
-struct BulkDeleteError {
-    id: String,
-    error: String,
-}
-
 fn bulk_delete_result(reply: Reply, what: &str) -> Result<()> {
     match reply.status {
         204 => Ok(()),
         MULTI_STATUS => {
-            let BulkDeleteErrors { errors } = reply.json()?;
+            let RemovalErrors { errors, .. } = reply.json()?;
             let listed: Vec<String> = errors.iter().map(|failed| format!("{}: {}", failed.id, failed.error)).collect();
             Err(ApiError::new(format!("Failed to delete {} {what}: {}", errors.len(), listed.join("; "))))
         }

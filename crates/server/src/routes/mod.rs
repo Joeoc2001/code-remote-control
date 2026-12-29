@@ -6,7 +6,7 @@ use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::{Json, Router};
-use crc_protocol::{ConfigByStep, RepoRef, TaskConfigChoice};
+use crc_protocol::{ConfigByStep, RemovalError, RemovalErrors, RepoRef, TaskConfigChoice};
 use http::StatusCode;
 use serde_json::json;
 
@@ -120,6 +120,14 @@ fn check_batch(field: &str, items: &[String], what: &str) -> ApiResult<()> {
         return Err(bad_request(format!("Cannot create more than {MAX_BATCH_SIZE} {what} at once")));
     }
     Ok(())
+}
+
+fn removal_reply(attempted: usize, errors: Vec<RemovalError>) -> Response {
+    if errors.is_empty() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    eprintln!("Some removals failed: {errors:?}");
+    (StatusCode::MULTI_STATUS, Json(RemovalErrors { removed: attempted - errors.len(), errors })).into_response()
 }
 
 async fn resolve_config(app: &App, choice: &TaskConfigChoice, failure: &str) -> ApiResult<ConfigByStep> {

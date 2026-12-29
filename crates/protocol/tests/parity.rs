@@ -15,37 +15,36 @@ fn read<T: DeserializeOwned>(value: &Value) -> T {
     serde_json::from_value(value.clone()).unwrap_or_else(|err| panic!("{err}: {value}"))
 }
 
+fn read_over<T: DeserializeOwned>(mut defaults: Value, partial: &Value) -> T {
+    defaults.as_object_mut().unwrap().extend(partial.as_object().unwrap().clone());
+    read(&defaults)
+}
+
 fn completed(partial: &Value) -> Task {
-    let mut task = json!({
-        "id": "task-1", "repoFullName": "acme/widgets", "repoSource": "github", "configByStep": {},
-        "attemptsByStep": {}, "attempts": [], "consecutiveErrors": 0, "phase": "spawning",
-        "createdAt": "2026-08-20T10:00:00.000Z", "updatedAt": "2026-08-20T10:00:00.000Z",
-    });
-    for (key, value) in partial.as_object().unwrap() {
-        task[key] = value.clone();
-    }
-    read(&task)
+    read_over(
+        json!({
+            "id": "task-1", "repoFullName": "acme/widgets", "repoSource": "github", "configByStep": {},
+            "attemptsByStep": {}, "attempts": [], "consecutiveErrors": 0, "phase": "spawning",
+            "createdAt": "2026-08-20T10:00:00.000Z", "updatedAt": "2026-08-20T10:00:00.000Z",
+        }),
+        partial,
+    )
 }
 
 fn completed_review_request(partial: &Value) -> RepoReviewRequest {
-    let mut item = json!({
-        "id": "12", "reference": "#12", "title": "", "url": "", "body": null, "kind": "pull_request", "state": "open",
-        "sourceBranch": "feature", "targetBranch": "undefined", "fromFork": false, "headSha": "abc", "ciState": "success",
-        "hasConflicts": false, "needsRebase": false, "mergeStateKnown": true, "rebaseInProgress": false,
-        "rebaseError": null, "humanApprovedAt": null, "hasUnresolvedComments": false, "hasPlaceholderComment": false,
-    });
-    for (key, value) in partial.as_object().unwrap() {
-        item[key] = value.clone();
-    }
-    read(&item)
+    read_over(
+        json!({
+            "id": "12", "reference": "#12", "title": "", "url": "", "body": null, "kind": "pull_request", "state": "open",
+            "sourceBranch": "feature", "targetBranch": "undefined", "fromFork": false, "headSha": "abc", "ciState": "success",
+            "hasConflicts": false, "needsRebase": false, "mergeStateKnown": true, "rebaseInProgress": false,
+            "rebaseError": null, "humanApprovedAt": null, "hasUnresolvedComments": false, "hasPlaceholderComment": false,
+        }),
+        partial,
+    )
 }
 
 fn completed_work_item(partial: &Value) -> RepoWorkItem {
-    let mut item = json!({ "id": "7", "title": "", "url": "", "body": null, "kind": "issue" });
-    for (key, value) in partial.as_object().unwrap() {
-        item[key] = value.clone();
-    }
-    read(&item)
+    read_over(json!({ "id": "7", "title": "", "url": "", "body": null, "kind": "issue" }), partial)
 }
 
 #[test]

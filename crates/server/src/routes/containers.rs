@@ -11,8 +11,8 @@ use chrono::TimeDelta;
 use crc_protocol::time::Instant;
 use crc_protocol::{
     ConfigSummary, ConfigSummaryFile, ContainerCodeStatus, CreateContainerRequest, CreateContainersRequest,
-    CreateContainersResponse, InstanceState, InstanceStatus, ManagedContainer, PromptError, ResolvedConfigFile,
-    ResolvedEnvironmentConfig,
+    CreateContainersResponse, InstanceState, InstanceStatus, ManagedContainer, PromptError, RemovalError,
+    ResolvedConfigFile, ResolvedEnvironmentConfig,
 };
 use futures_util::future::join_all;
 use futures_util::{Stream, StreamExt, stream};
@@ -20,10 +20,11 @@ use http::StatusCode;
 use http::header::{CACHE_CONTROL, CONNECTION, CONTENT_TYPE};
 use parking_lot::Mutex;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::{
     ApiError, ApiResult, JsonBody, OrFail, QueryParams, bad_request, check_batch, check_repo, conflict, not_found,
+    removal_reply,
 };
 use crate::agents::{CreateContainerOptions, LogLines, MetadataServerError};
 use crate::app::App;
@@ -214,15 +215,10 @@ async fn remove_containers(State(routes): Routes, QueryParams(query): QueryParam
     let agents = &routes.app.deps.agents;
     let removals = targets.iter().map(|container| async {
         let failure = agents.remove_container(&container.id).await.err()?;
-        Some(json!({ "id": container.id, "error": failure.to_string() }))
+        Some(RemovalError { id: container.id.clone(), error: failure.to_string() })
     });
-    let errors: Vec<Value> = join_all(removals).await.into_iter().flatten().collect();
-    if errors.is_empty() {
-        return Ok(StatusCode::NO_CONTENT.into_response());
-    }
-    eprintln!("Some containers failed to remove: {errors:?}");
-    let removed = targets.len() - errors.len();
-    Ok((StatusCode::MULTI_STATUS, Json(json!({ "removed": removed, "errors": errors }))).into_response())
+    let errors = join_all(removals).await.into_iter().flatten().collect();
+    Ok(removal_reply(targets.len(), errors))
 }
 
 async fn remove_container(State(routes): Routes, Path(id): Path<String>) -> ApiResult<StatusCode> {

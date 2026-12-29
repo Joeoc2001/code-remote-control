@@ -10,6 +10,7 @@ use crate::testing::fakes::Harness;
 use crate::testing::fixtures::{NOW, linked_task, review_request};
 
 use super::agent_world::{HarnessViews, error_of};
+use super::pipeline_support::{merged, rebased};
 
 fn merge_request() -> RepoReviewRequest {
     RepoReviewRequest { kind: ReviewRequestKind::MergeRequest, ..review_request() }
@@ -37,14 +38,6 @@ fn requested_now(head_sha: &str) -> Option<TaskForgeRebase> {
 
 fn relist(harness: &Harness, listed: RepoReviewRequest) {
     harness.edit(|world| world.snapshot = vec![listed]);
-}
-
-fn rebased(harness: &Harness) -> Vec<String> {
-    harness.read(|world| world.rebased.clone())
-}
-
-fn merged(harness: &Harness) -> Vec<String> {
-    harness.read(|world| world.merged.clone())
 }
 
 #[tokio::test]

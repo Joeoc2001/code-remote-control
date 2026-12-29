@@ -75,3 +75,15 @@ pub struct TerminalSize {
     pub cols: u16,
     pub rows: u16,
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemovalError {
+    pub id: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemovalErrors {
+    pub removed: usize,
+    pub errors: Vec<RemovalError>,
+}
