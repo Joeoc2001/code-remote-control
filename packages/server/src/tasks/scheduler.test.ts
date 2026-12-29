@@ -6066,6 +6066,27 @@ describe("scheduler: linking the PR/MR while the implement agent is still runnin
     assert.equal(task.error, null);
   });
 
+  it("sends a new closure notice when the agent finishes on a different PR/MR after the first notice", async () => {
+    const own = { id: "13", url: "https://github.com/acme/widgets/pull/13", sourceBranch: "own" };
+    const harness = implementing();
+    await finishOn(harness, PR_12);
+    assert.equal(harness.pokes.length, 1);
+
+    await finishOn(harness, own);
+
+    const task = harness.store.get("task-1")!;
+    assert.deepEqual(task.reviewRequest, own);
+    assert.equal(harness.pokes.length, 2);
+    assert.ok(harness.pokes[1].message.includes(own.url));
+    assert.notEqual(task.attempts[0].closureNotice, null);
+    assert.equal(task.activeContainerId, CONTAINER_ID);
+
+    await finishOn(harness, own);
+
+    assert.equal(harness.pokes.length, 2);
+    assert.equal(harness.store.get("task-1")?.activeContainerId, null);
+  });
+
   it("drops a link captured mid-attempt when the attempt outlives its lifetime without a PR/MR", async () => {
     const harness = implementing();
     await runTaskSchedulerTick(harness.deps);

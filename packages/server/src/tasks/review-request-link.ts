@@ -84,6 +84,7 @@ export function captureFinishedAttemptLink(
   if (found.id === task.reviewRequest?.id) return;
   if (task.reviewRequest && attempt.step !== "implement") return;
   linkReviewRequest(deps, task, found);
+  attempt.closureNotice = null;
 }
 
 export async function hasUncorroboratedLink(
