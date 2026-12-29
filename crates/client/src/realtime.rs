@@ -150,14 +150,17 @@ impl Connection {
 
     fn opened(&self) {
         self.recovery.borrow_mut().heard(now());
-        self.state.set(ConnectionState::Connected);
-        self.send(&ClientMessage::Hello(self.page.hello()));
-        self.notify(&Notice::Connected);
+        (self.socket().send)(&ClientMessage::Hello(self.page.hello()));
     }
 
     fn received(&self, message: &ServerMessage) {
         self.recovery.borrow_mut().heard(now());
-        self.notify(&Notice::Message(message));
+        if *message == ServerMessage::Welcome {
+            self.state.set(ConnectionState::Connected);
+            self.notify(&Notice::Connected);
+        } else {
+            self.notify(&Notice::Message(message));
+        }
     }
 
     fn closed(&self, code: u16) {

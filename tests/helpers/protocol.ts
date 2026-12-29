@@ -322,6 +322,7 @@ export interface TerminalSize {
 }
 
 export type ServerMessage =
+  | { type: "welcome" }
   | { type: "heartbeat" }
   | { [Type in keyof AppEvents]: { type: "app"; event: Type; payload: AppEvents[Type] } }[keyof AppEvents]
   | { type: "terminal-opened"; streamId: number }

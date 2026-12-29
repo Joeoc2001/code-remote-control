@@ -117,8 +117,7 @@ async function connected(headers?: Record<string, string>, hello: ClientMessage 
   const client = new Client(headers);
   await once(client.socket, "open");
   client.send(hello);
-  client.send({ type: "heartbeat" });
-  await until(() => client.of("heartbeat").length === 1 || client.closeCode !== null, "the first answer");
+  await until(() => client.of("welcome").length === 1 || client.closeCode !== null, "the welcome");
   assert.equal(client.closeCode, null);
   return client;
 }

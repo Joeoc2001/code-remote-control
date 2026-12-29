@@ -285,6 +285,7 @@ impl Shared {
             streams: SocketStreams::new(self.tasks.clone()),
         });
         self.peers.lock().insert(id, peer.clone());
+        peer.send(&ServerMessage::Welcome);
 
         let end = tokio::select! {
             biased;

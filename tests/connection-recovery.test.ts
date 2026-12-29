@@ -181,6 +181,35 @@ describe("a page whose connection is in trouble", { concurrency: 8 }, () => {
       await page.getByText("already-loaded").first().waitFor();
     }));
 
+  test("shows what changed while its hello was on the way to the server", () =>
+    withApp(CONTAINERS, async (harness, page) => {
+      let holding = false;
+      const held: Array<() => void> = [];
+      await page.routeWebSocket("**/api/realtime", (socket) => {
+        const server = socket.connectToServer();
+        socket.onMessage((message) => {
+          if (holding) held.push(() => server.send(message));
+          else server.send(message);
+        });
+      });
+      await page.goto(harness.origin, { waitUntil: "networkidle" });
+      await page.getByText("already-loaded").first().waitFor();
+      await until(() => connects(harness).length === 1, "the connection");
+
+      holding = true;
+      harness.setReachable(false);
+      harness.setReachable(true);
+      await until(() => held.length > 0, "the hello");
+      await page.waitForTimeout(1000);
+      assert.equal(connects(harness).length, 1);
+      harness.setStub("/api/containers", [makeContainer("changed-meanwhile", CREATED_AT, "exited")]);
+      holding = false;
+      for (const release of held) release();
+      await until(() => connects(harness).length === 2, "the reconnect");
+      await page.getByText("changed-meanwhile").first().waitFor({ timeout: 5000 });
+      assert.equal(await page.getByText("already-loaded").count(), 0);
+    }));
+
   test("leaves a task that was deleted while the page was disconnected", () =>
     withApp({}, async (harness, page) => {
       const task = "/api/tasks/task-1";
