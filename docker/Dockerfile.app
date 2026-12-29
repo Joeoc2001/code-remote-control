@@ -1,4 +1,4 @@
-FROM node:22-alpine AS font
+FROM alpine:3.23 AS font
 ARG NERD_FONT_VERSION
 
 RUN apk add --no-cache woff2 \
@@ -7,56 +7,61 @@ RUN apk add --no-cache woff2 \
   && woff2_compress /fonts/JetBrainsMonoNerdFontMono-Regular.ttf \
   && rm /tmp/nerdfont.zip /fonts/JetBrainsMonoNerdFontMono-Regular.ttf
 
-FROM node:22-alpine AS build
+FROM rust:1.101.0-alpine3.23 AS server
+WORKDIR /build
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates/protocol/Cargo.toml ./crates/protocol/
+COPY crates/server/Cargo.toml ./crates/server/
+COPY crates/client/Cargo.toml ./crates/client/
+RUN mkdir crates/protocol/src crates/server/src crates/client/src \
+  && touch crates/protocol/src/lib.rs crates/server/src/lib.rs crates/client/src/lib.rs \
+  && cargo build --release --locked --target x86_64-unknown-linux-musl --package crc-server --lib \
+  && rm -r crates
+
+COPY crates/ ./crates/
+RUN touch crates/protocol/src/lib.rs crates/server/src/lib.rs \
+  && cargo build --release --locked --target x86_64-unknown-linux-musl --package crc-server --bin crc-server
+
+FROM rust:1.101.0-slim-trixie AS client
+WORKDIR /build
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends curl \
+  && rm -rf /var/lib/apt/lists/* \
+  && rustup target add wasm32-unknown-unknown
+
+COPY docker/client-build.sh ./docker/
+RUN docker/client-build.sh install-tools /usr/local/bin
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates/protocol/Cargo.toml ./crates/protocol/
+COPY crates/server/Cargo.toml ./crates/server/
+COPY crates/client/Cargo.toml ./crates/client/
+RUN mkdir crates/protocol/src crates/server/src crates/client/src \
+  && touch crates/protocol/src/lib.rs crates/server/src/lib.rs crates/client/src/lib.rs \
+  && cargo build --release --locked --target wasm32-unknown-unknown --package crc-client --lib \
+  && rm -r crates
+
+COPY crates/ ./crates/
+RUN touch crates/protocol/src/lib.rs \
+  && find crates/client/src -name '*.rs' -exec touch {} + \
+  && docker/client-build.sh build /dist
+
+FROM alpine:3.23
+
+RUN apk add --no-cache ca-certificates
+
+WORKDIR /app
+
+COPY --from=server /build/target/x86_64-unknown-linux-musl/release/crc-server ./crc-server
+COPY --from=client /dist/ ./client/
+COPY --from=font /fonts/ ./client/fonts/
+
 ARG BUILD_ID=unknown
-
-WORKDIR /app
-
-COPY package.json package-lock.json* ./
-COPY packages/shared/package.json ./packages/shared/
-COPY packages/container-metadata-types/package.json ./packages/container-metadata-types/
-COPY packages/client/package.json ./packages/client/
-COPY packages/server/package.json ./packages/server/
-
-RUN npm ci \
-  --workspace packages/shared \
-  --workspace packages/container-metadata-types \
-  --workspace packages/client \
-  --workspace packages/server
-
-COPY tsconfig.base.json ./
-COPY packages/shared/ ./packages/shared/
-COPY packages/container-metadata-types/ ./packages/container-metadata-types/
-COPY packages/client/ ./packages/client/
-COPY packages/server/ ./packages/server/
-COPY --from=font /fonts/ ./packages/client/public/fonts/
-
-RUN echo "{\"buildId\":\"${BUILD_ID}\"}" > packages/server/build-info.json
-
-RUN npm run build
-
-FROM node:22-alpine
-
-WORKDIR /app
-
-COPY package.json package-lock.json* ./
-COPY packages/shared/package.json ./packages/shared/
-COPY packages/container-metadata-types/package.json ./packages/container-metadata-types/
-COPY packages/server/package.json ./packages/server/
-COPY packages/client/package.json ./packages/client/
-
-RUN npm ci --omit=dev \
-  --workspace packages/shared \
-  --workspace packages/container-metadata-types \
-  --workspace packages/server \
-  --workspace packages/client
-
-COPY packages/shared/ ./packages/shared/
-COPY packages/container-metadata-types/ ./packages/container-metadata-types/
-COPY --from=build /app/packages/server/dist/ ./packages/server/dist/
-COPY --from=build /app/packages/server/build-info.json ./packages/server/build-info.json
-COPY --from=build /app/packages/client/dist/ ./packages/client/dist/
+ENV CRC_BUILD_ID=${BUILD_ID} \
+  CRC_CLIENT_DIST=/app/client
 
 EXPOSE 3000
 
-CMD ["node", "packages/server/dist/index.js"]
+CMD ["/app/crc-server"]

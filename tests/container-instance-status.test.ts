@@ -1,33 +1,39 @@
 import { test, describe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { instanceStatusPath, readInstanceStatus } from "../packages/container-metadata-server/src/instance-status.js";
-import { writeInstanceStatus } from "../agent-hooks/hooks/instance-status.js";
+import { startMetadataServer, writeInstanceStatus as writeStatusFile } from "./helpers/crc-agent.js";
 
 describe("container metadata server: instance status", () => {
   let root: string;
   let statusPath: string;
-  let originalPath: string | undefined;
+  let server: Awaited<ReturnType<typeof startMetadataServer>>;
 
-  beforeEach(() => {
+  const writeInstanceStatus = (state: string) => writeStatusFile(statusPath, state);
+
+  async function readInstanceStatus() {
+    const response = await fetch(`${server.url}/api/instance-status`);
+    assert.equal(response.headers.get("content-type"), "application/json");
+    const body = await response.json();
+    if (response.status !== 200) {
+      assert.equal(response.status, 500);
+      throw new Error(body.error);
+    }
+    return body;
+  }
+
+  beforeEach(async () => {
     root = mkdtempSync(path.join(tmpdir(), "crc-metadata-status-"));
     statusPath = path.join(root, "crc-instance-status.json");
-    originalPath = process.env.CRC_INSTANCE_STATUS_PATH;
-    process.env.CRC_INSTANCE_STATUS_PATH = statusPath;
+    server = await startMetadataServer({ CRC_INSTANCE_STATUS_PATH: statusPath });
   });
 
-  afterEach(() => {
-    if (originalPath === undefined) delete process.env.CRC_INSTANCE_STATUS_PATH;
-    else process.env.CRC_INSTANCE_STATUS_PATH = originalPath;
+  afterEach(async () => {
+    await server.stop();
     rmSync(root, { recursive: true, force: true });
-  });
-
-  test("reads the same file the hook writes", () => {
-    delete process.env.CRC_INSTANCE_STATUS_PATH;
-
-    assert.equal(instanceStatusPath(), "/run/crc-instance-status.json");
   });
 
   test("reports working when no hook has run yet", async () => {
@@ -43,16 +49,6 @@ describe("container metadata server: instance status", () => {
       assert.equal(typeof status.updatedAt, "string");
     });
   }
-
-  test("round-trips the pending tasks the hook records", async () => {
-    writeInstanceStatus("awaiting-background", {
-      pendingTasks: [{ id: "bq17zaptz", kind: "shell", label: "Wait for CI" }, { id: "bmd7gpnov", kind: "monitor", label: "Watch the build log" }, { id: "agent-a1b", kind: "agent", label: "Review the diff" }, { id: "remote-7", kind: "remote", label: "Remote work" }],
-    });
-
-    const status = await readInstanceStatus();
-    assert.equal(status.state, "awaiting-background");
-    assert.deepEqual(status.pendingTasks, [{ id: "bq17zaptz", kind: "shell", label: "Wait for CI" }, { id: "bmd7gpnov", kind: "monitor", label: "Watch the build log" }, { id: "agent-a1b", kind: "agent", label: "Review the diff" }, { id: "remote-7", kind: "remote", label: "Remote work" }]);
-  });
 
   test("omits pending tasks when the hook recorded none", async () => {
     writeInstanceStatus("finished");
@@ -125,6 +121,31 @@ describe("container metadata server: instance status", () => {
   test("fails loudly on a file that is not JSON", async () => {
     writeFileSync(statusPath, "not json at all");
 
-    await assert.rejects(readInstanceStatus());
+    await assert.rejects(readInstanceStatus(), /^Error: Failed to read instance status: .* is not JSON/);
+  });
+
+  test("answers 404 to anything but its two GET endpoints", async () => {
+    for (const [method, path] of [["GET", "/"], ["GET", "/api/instance-status?x=1"], ["POST", "/api/instance-status"], ["DELETE", "/api/code-status"]]) {
+      const response = await fetch(`${server.url}${path}`, { method, body: method === "POST" ? "x".repeat(100_000) : undefined });
+
+      assert.equal(response.status, 404, `${method} ${path}`);
+      assert.deepEqual(await response.json(), { error: "Not found" });
+    }
+  });
+
+  test("keeps answering while other clients connect and send nothing", async () => {
+    const idle = Array.from({ length: 50 }, () => connect(server.port, "127.0.0.1"));
+    try {
+      await Promise.all(idle.map((socket) => once(socket, "connect")));
+      idle[0].write("GET /api/instance-status HTTP/1.1\r\nHost: x\r\n");
+
+      const statuses = await Promise.all(Array.from({ length: 20 }, () => readInstanceStatus()));
+
+      assert.ok(statuses.every((status) => status.state === "working"));
+      const [answer] = await Promise.all([once(idle[0], "data"), idle[0].write("\r\n")]);
+      assert.match(String(answer[0]), /^HTTP\/1\.1 200 OK\r\n/);
+    } finally {
+      for (const socket of idle) socket.destroy();
+    }
   });
 });

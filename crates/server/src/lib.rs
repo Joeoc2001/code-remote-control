@@ -1,3 +1,4 @@
+pub mod agent;
 #[cfg(feature = "server")]
 pub mod agent_poke;
 #[cfg(feature = "server")]

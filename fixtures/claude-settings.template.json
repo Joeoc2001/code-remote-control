@@ -1,0 +1,28 @@
+{
+  "permissions": {
+    "defaultMode": "bypassPermissions",
+    "allow": ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "WebFetch", "WebSearch"]
+  },
+  "skipDangerousModePermissionPrompt": true,
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "/usr/local/bin/crc-agent hook task-description" }] },
+      { "hooks": [{ "type": "command", "command": "/usr/local/bin/crc-agent hook instance-status working" }] }
+    ],
+    "PreToolUse": [
+      { "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "/usr/local/bin/crc-agent hook instance-status waiting" }] }
+    ],
+    "Notification": [
+      { "matcher": "permission_prompt", "hooks": [{ "type": "command", "command": "/usr/local/bin/crc-agent hook instance-status waiting" }] }
+    ],
+    "PostToolUse": [
+      { "hooks": [{ "type": "command", "command": "/usr/local/bin/crc-agent hook instance-status working" }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "/usr/local/bin/crc-agent hook git-hygiene", "timeout": 1230 }] }
+    ],
+    "SessionEnd": [
+      { "hooks": [{ "type": "command", "command": "/usr/local/bin/crc-agent hook instance-status finished" }] }
+    ]
+  }
+}

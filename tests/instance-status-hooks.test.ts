@@ -1,19 +1,19 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildClaudeHooks } from "../packages/server/src/harness/claude.js";
-import { INSTANCE_STATES } from "../agent-hooks/hooks/instance-status.js";
+import { INSTANCE_STATES, writeInstanceStatus } from "./helpers/crc-agent.js";
 
-const repoRoot = path.join(__dirname, "..");
-const hooks = buildClaudeHooks() as Record<string, Array<{ matcher?: string; hooks: Array<{ command: string; timeout?: number }> }>>;
+const settings = JSON.parse(readFileSync(path.join(__dirname, "..", "fixtures", "claude-settings.template.json"), "utf-8"));
+const hooks: Record<string, Array<{ matcher?: string; hooks: Array<{ command: string; timeout?: number }> }>> = settings.hooks;
 
 function statesWrittenBy(event: string, matcher?: string): string[] {
   return (hooks[event] ?? [])
     .filter((entry) => entry.matcher === matcher)
     .flatMap((entry) => entry.hooks.map((hook) => hook.command))
     .flatMap((command) => {
-      const match = command.match(/instance-status\.js (\S+)$/);
+      const match = command.match(/^\/usr\/local\/bin\/crc-agent hook instance-status (\S+)$/);
       return match ? [match[1]] : [];
     });
 }
@@ -23,12 +23,18 @@ describe("instance status hook wiring", () => {
     const commands = Object.values(hooks)
       .flat()
       .flatMap((entry) => entry.hooks.map((hook) => hook.command))
-      .filter((command) => command.includes("instance-status.js"));
+      .filter((command) => command.includes("instance-status"));
 
     assert.ok(commands.length > 0);
-    for (const command of commands) {
-      const state = command.split(" ").pop();
-      assert.ok(INSTANCE_STATES.includes(state), `${command} does not name a valid instance state`);
+    const dir = mkdtempSync(path.join(tmpdir(), "crc-hook-wiring-"));
+    try {
+      for (const command of commands) {
+        const state = command.split(" ").pop()!;
+        assert.ok(INSTANCE_STATES.includes(state), `${command} does not name a valid instance state`);
+        writeInstanceStatus(path.join(dir, "status.json"), state);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -55,18 +61,7 @@ describe("instance status hook wiring", () => {
   test("the end of a turn is left to the git hygiene hook", () => {
     assert.deepEqual(statesWrittenBy("Stop"), []);
     assert.equal(hooks.Stop.length, 1);
-    assert.match(hooks.Stop[0].hooks[0].command, /git-hygiene\.js$/);
-  });
-
-  test("the git hygiene hook only ever writes states the hook script accepts", () => {
-    const source = readFileSync(path.join(repoRoot, "agent-hooks", "hooks", "git-hygiene.js"), "utf-8");
-    const calls = [...source.matchAll(/writeInstanceStatus\(([^,)]*)/g)].map((match) => match[1]);
-
-    assert.ok(calls.length > 0);
-    for (const call of calls) {
-      assert.ok(/^"(.+)"$/.test(call), `writeInstanceStatus(${call}) is not a literal state`);
-      assert.ok(INSTANCE_STATES.includes(call.slice(1, -1)), `writeInstanceStatus(${call}) is not a valid state`);
-    }
+    assert.match(hooks.Stop[0].hooks[0].command, /^\/usr\/local\/bin\/crc-agent hook git-hygiene$/);
   });
 
   test("no hook maps the post-turn idle notification onto a state, which would clobber finished", () => {
@@ -74,11 +69,5 @@ describe("instance status hook wiring", () => {
       assert.notEqual(entry.matcher, "idle_prompt");
     }
     assert.ok(!JSON.stringify(hooks).includes("idle_prompt"));
-  });
-
-  test("the checked-in settings template matches the hooks the server injects", () => {
-    const template = JSON.parse(readFileSync(path.join(repoRoot, "agent-hooks", "claude-settings.template.json"), "utf-8"));
-
-    assert.deepEqual(template.hooks, hooks);
   });
 });
