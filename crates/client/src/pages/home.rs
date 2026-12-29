@@ -8,7 +8,8 @@ use crate::api;
 use crate::browser::keep_until_cleanup;
 use crate::components::confirm_delete::ConfirmDeleteModal;
 use crate::components::container_card::{ContainerCard, short_name};
-use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, PageSpinner, StaleNotice};
+use crate::components::feedback::{EmptyState, Spinner};
+use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, StaleNotice};
 use crate::components::new_container::NewContainerModal;
 use crate::container_order::sort_containers;
 use crate::hooks::{LoadState, every_while_visible, item_by_key, use_page_load, use_polled_container_data};
@@ -174,23 +175,23 @@ pub fn Home() -> impl IntoView {
     };
 
     view! {
-        <div class="min-h-screen bg-slate-950 text-slate-100">
+        <div class="min-h-screen">
             <Header>
                 <button
                     on:click=move |_| delete_scope.set(Some(DeleteScope::Finished))
-                    class="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-rose-200 rounded-lg text-sm font-medium transition-colors border border-slate-700"
+                    class="btn btn-soft btn-sm"
                 >
                     "Delete Finished"
                 </button>
                 <button
                     on:click=move |_| delete_scope.set(Some(DeleteScope::All))
-                    class="px-3.5 py-2 bg-rose-900/70 hover:bg-rose-800 text-rose-100 rounded-lg text-sm font-medium transition-colors border border-rose-800"
+                    class="btn btn-soft btn-error btn-sm"
                 >
                     "Delete All"
                 </button>
                 <button
                     on:click=move |_| show_modal.set(true)
-                    class="px-3.5 py-2 bg-slate-700 hover:bg-slate-600 text-slate-100 rounded-lg text-sm font-semibold transition-colors border border-slate-600"
+                    class="btn btn-primary btn-sm"
                 >
                     "New Container"
                 </button>
@@ -199,16 +200,11 @@ pub fn Home() -> impl IntoView {
             <main class="max-w-7xl mx-auto px-4 py-8">
                 <StaleNotice page=page />
                 {move || match state.get() {
-                    PageState::Loading => view! { <PageSpinner /> }.into_any(),
+                    PageState::Loading => view! { <Spinner /> }.into_any(),
                     PageState::Failed(message) => view! { <PageError message=message on_retry=page.load /> }.into_any(),
                     PageState::Empty => {
                         view! {
-                            <div class="text-center py-24 rounded-2xl border border-slate-800 bg-slate-900/50 text-slate-400">
-                                <p class="text-lg text-slate-200">"No containers running"</p>
-                                <p class="mt-2 text-sm">
-                                    "Click \"New Container\" to spawn a development environment."
-                                </p>
-                            </div>
+                            <EmptyState title="No containers running">"Click \"New Container\" to spawn a development environment."</EmptyState>
                         }
                             .into_any()
                     }

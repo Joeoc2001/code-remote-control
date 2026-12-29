@@ -72,15 +72,15 @@ pub fn ContainerLogs() -> impl IntoView {
     let has_logs = Memo::new(move |_| logs.with(|logs| !logs.is_empty()));
 
     view! {
-        <div class="min-h-screen bg-slate-950 text-slate-100">
-            <header class="border-b border-slate-800 bg-slate-950/80 backdrop-blur">
+        <div class="min-h-screen">
+            <header class="border-b border-base-content/10 bg-base-200">
                 <div class="max-w-7xl mx-auto px-4 py-4 flex items-center gap-4">
-                    <Link to="/" attr:class="text-slate-400 hover:text-slate-100 transition-colors">
+                    <Link to="/" attr:class="link link-hover shrink-0 text-sm">
                         "← Back"
                     </Link>
                     <h1 class="text-xl font-semibold">"Container Logs"</h1>
                     <Show when=move || !connected.get()>
-                        <span class="ml-auto text-sm text-amber-300">
+                        <span class="ml-auto text-sm text-warning">
                             {move || error.get().unwrap_or_else(|| "Disconnected".to_owned())}
                         </span>
                     </Show>
@@ -88,12 +88,12 @@ pub fn ContainerLogs() -> impl IntoView {
             </header>
             <ConnectionBanner />
             <main class="max-w-7xl mx-auto px-4 py-6">
-                <div class="bg-slate-900/80 border border-slate-800 rounded-xl p-4 font-mono text-sm overflow-auto shadow-[0_18px_45px_-32px_rgba(0,0,0,1)]">
+                <div class="card card-border bg-base-200 p-4 font-mono text-sm overflow-auto">
                     <Show
                         when=move || has_logs.get()
                         fallback=move || {
                             view! {
-                                <div class="text-slate-500 text-center py-8">
+                                <div class="text-base-content/60 text-center py-8">
                                     {move || if connected.get() { "Waiting for logs..." } else { "No logs available" }}
                                 </div>
                             }
@@ -101,7 +101,7 @@ pub fn ContainerLogs() -> impl IntoView {
                     >
                         <div class="space-y-1">
                             <For each=move || logs.get() key=|line| line.key let:line>
-                                <div class="text-slate-300 whitespace-pre-wrap break-all">{strip_ansi(line.text)}</div>
+                                <div class="whitespace-pre-wrap break-all">{strip_ansi(line.text)}</div>
                             </For>
                             <div node_ref=logs_end></div>
                         </div>

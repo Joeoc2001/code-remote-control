@@ -1,6 +1,6 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import type { Page, Route } from "playwright";
+import type { Locator, Page, Route } from "playwright";
 import type { CreateWatchedRepoRequest, Task, TaskStep, UpdateWatchedRepoRequest, WatchedRepo } from "./helpers/protocol.js";
 import { TASK_STEPS } from "./helpers/protocol.js";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
@@ -160,6 +160,28 @@ describe("Watched page", () => {
     }
   });
 
+  test("marks the selected and hovered repositories with colours that differ from the card", async () => {
+    const { page } = await open([]);
+    try {
+      const background = (locator: Locator) => locator.evaluate((node) => getComputedStyle(node).backgroundColor);
+      const card = await background(page.getByRole("region", { name: "Watch a repository" }));
+      const selected = page.getByRole("button", { name: /example\/other/ });
+      const hovered = page.getByRole("button", { name: /example\/repo/ });
+      assert.equal(await selected.getAttribute("aria-pressed"), "false");
+      const idle = await background(hovered);
+
+      await selected.click();
+      await hovered.hover();
+
+      assert.equal(await selected.getAttribute("aria-pressed"), "true");
+      assert.equal(await hovered.getAttribute("aria-pressed"), "false");
+      const colours = [card, idle, await background(selected), await background(hovered)];
+      assert.equal(new Set(colours).size, colours.length, `expected distinct colours, got ${colours.join(", ")}`);
+    } finally {
+      await page.close();
+    }
+  });
+
   test("shows the server's error when a repository cannot be watched", async () => {
     const { page } = await open([]);
     try {
@@ -219,7 +241,7 @@ describe("Watched page", () => {
       const page = await harness.browser.newPage();
       page.setDefaultTimeout(10_000);
       try {
-        await installBackend(page, [makeWatch("a")]);
+        await installBackend(page, [makeWatch("a"), makeWatch("b", { repoFullName: "example/other" })]);
         await page.goto(`${harness.origin}${path}`, { waitUntil: "networkidle" });
         await page.getByRole("heading", { name: "PR #12 feature" }).waitFor();
         if (path !== "/tasks") {
@@ -231,7 +253,10 @@ describe("Watched page", () => {
         await page.locator("main").getByRole("link", { name: "Watched", exact: true }).click();
         await page.waitForURL((url) => url.pathname === "/watched-repos" && url.hash === "#a");
         await row(page, "example/repo").waitFor();
-        assert.match((await row(page, "example/repo").getAttribute("class"))!, /border-indigo-500/);
+        assert.deepEqual(
+          await page.locator("article[data-highlighted]").evaluateAll((rows) => rows.map((highlighted) => highlighted.id)),
+          ["a"],
+        );
       } finally {
         await page.close();
       }

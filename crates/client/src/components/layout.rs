@@ -3,7 +3,9 @@ use leptos::task::spawn_local;
 use leptos_router::hooks::use_location;
 
 use crate::api;
+use crate::components::feedback::ConnectionNotice;
 use crate::components::link::Link;
+use crate::components::tabs::tab_class;
 use crate::hooks::{PageLoad, use_connection_state};
 use crate::realtime::ConnectionState;
 
@@ -31,14 +33,7 @@ pub fn Header(#[prop(optional)] children: Option<Children>) -> impl IntoView {
                 <Link
                     to=to
                     attr:aria-current=move || active().then_some("page")
-                    attr:class=move || {
-                        let colours = if active() {
-                            "bg-slate-700 text-slate-100"
-                        } else {
-                            "bg-slate-900 text-slate-400 hover:bg-slate-800"
-                        };
-                        format!("px-3 py-1.5 text-sm whitespace-nowrap transition-colors {colours}")
-                    }
+                    attr:class=move || tab_class(active())
                 >
                     {label}
                 </Link>
@@ -47,14 +42,14 @@ pub fn Header(#[prop(optional)] children: Option<Children>) -> impl IntoView {
         .collect_view();
 
     view! {
-        <header class="border-b border-slate-800/90 bg-slate-950/80 backdrop-blur">
+        <header class="border-b border-base-content/10 bg-base-200">
             <div class="max-w-7xl mx-auto px-4 py-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
                 <div class="flex flex-wrap items-center gap-x-5 gap-y-3">
                     <div>
-                        <h1 class="text-xl font-semibold text-slate-100">"Code Remote Control"</h1>
-                        <p class="text-xs text-slate-400 mt-0.5">"Manage coding agent containers on your host"</p>
+                        <h1 class="text-xl font-semibold">"Code Remote Control"</h1>
+                        <p class="text-xs text-base-content/60">"Manage coding agent containers on your host"</p>
                     </div>
-                    <nav class="flex max-w-full flex-wrap rounded-lg border border-slate-700 overflow-hidden">
+                    <nav class="tabs tabs-box tabs-sm bg-base-300">
                         {segments}
                     </nav>
                 </div>
@@ -76,12 +71,7 @@ pub fn ConnectionBanner() -> impl IntoView {
     move || {
         message().map(|message| {
             view! {
-                <div
-                    role="status"
-                    class="shrink-0 bg-amber-900/40 border-b border-amber-700/60 px-4 py-2 text-center text-amber-200 text-sm"
-                >
-                    {message}
-                </div>
+                <ConnectionNotice message=message />
             }
         })
     }
@@ -93,7 +83,7 @@ pub fn ReloadPrompt() -> impl IntoView {
         "Safari can't reconnect this page"
         <button
             on:click=move |_| window().location().reload().expect("the page may reload itself")
-            class="ml-3 px-2 py-0.5 border border-amber-600 rounded hover:bg-amber-800/60 transition-colors"
+            class="btn btn-outline btn-warning btn-xs"
         >
             "Reload"
         </button>
@@ -104,7 +94,7 @@ pub fn ReloadPrompt() -> impl IntoView {
 pub fn StaleNotice(page: PageLoad) -> impl IntoView {
     view! {
         <Show when=move || page.is_stale()>
-            <p role="status" class="mb-4 text-center text-sm text-amber-300">
+            <p role="status" class="mb-4 text-center text-sm text-warning">
                 "Couldn't refresh this page — showing what was loaded before, and retrying"
             </p>
         </Show>
@@ -121,9 +111,9 @@ pub fn Footer() -> impl IntoView {
         build_id.get().map(|id| {
             let short_id: String = id.chars().take(SHORT_BUILD_ID_LENGTH).collect();
             view! {
-                <footer class="fixed bottom-0 left-0 right-0 bg-slate-950/75 backdrop-blur-sm border-t border-slate-800 px-4 py-2 text-center">
-                    <p class="text-xs text-slate-500">
-                        "Build: " <span class="text-slate-400 font-mono">{short_id}</span>
+                <footer class="fixed bottom-0 left-0 right-0 border-t border-base-content/10 bg-base-200 px-4 py-2 text-center">
+                    <p class="text-xs text-base-content/60">
+                        "Build: " <span class="font-mono">{short_id}</span>
                     </p>
                 </footer>
             }
@@ -132,31 +122,13 @@ pub fn Footer() -> impl IntoView {
 }
 
 #[component]
-pub fn PageSpinner() -> impl IntoView {
-    view! {
-        <div class="flex justify-center py-20">
-            <div class="animate-spin h-8 w-8 border-2 border-slate-500 border-t-transparent rounded-full"></div>
-        </div>
-    }
-}
-
-#[component]
-pub fn PanelSpinner() -> impl IntoView {
-    view! {
-        <div class="flex justify-center py-4">
-            <div class="animate-spin h-5 w-5 border-2 border-slate-500 border-t-transparent rounded-full"></div>
-        </div>
-    }
-}
-
-#[component]
 pub fn PageError(#[prop(into)] message: String, on_retry: Callback<()>) -> impl IntoView {
     view! {
         <div class="text-center py-20">
-            <p class="text-rose-300 text-lg">{message}</p>
+            <p class="text-lg text-error">{message}</p>
             <button
                 on:click=move |_| on_retry.run(())
-                class="mt-4 px-4 py-2 text-sm text-slate-300 hover:text-white border border-slate-700 rounded-lg transition-colors"
+                class="btn btn-soft btn-sm mt-4"
             >
                 "Retry"
             </button>

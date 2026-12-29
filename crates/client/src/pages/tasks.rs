@@ -10,7 +10,8 @@ use leptos_router::hooks::{use_navigate, use_query_map};
 use crate::api;
 use crate::browser::{clock_time, confirm, keep_until_cleanup, now};
 use crate::components::confirm_delete::ConfirmDeleteModal;
-use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, PageSpinner, StaleNotice};
+use crate::components::feedback::{EmptyState, ErrorAlert, Spinner};
+use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, StaleNotice};
 use crate::components::new_task::NewTaskModal;
 use crate::components::select::SelectOption;
 use crate::components::task_card::TaskCard;
@@ -109,13 +110,13 @@ fn RepoFilter(list: TaskList) -> impl IntoView {
     };
     view! {
         <div class="mb-6 flex flex-wrap items-center gap-3">
-            <label for="task-repo-filter" class="text-sm text-slate-400">
+            <label for="task-repo-filter" class="text-sm text-base-content/60">
                 "Repository"
             </label>
             <select
                 id="task-repo-filter"
                 on:change:target=move |event| select(event.target().value())
-                class="min-w-0 max-w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100"
+                class="select w-auto min-w-0 max-w-full"
             >
                 <SelectOption value="" label="All repositories" current=current />
                 <For each=move || repos.get() key=Clone::clone let:repo>
@@ -158,21 +159,15 @@ fn ReleaseStack(list: TaskList, #[prop(into)] releasing: Signal<bool>) -> impl I
             <li data-in-slice=move || in_slice.get().to_string() class="flex items-stretch gap-3">
                 <div class="flex w-8 shrink-0 flex-col items-center">
                     <span class=move || {
-                        let colours = if in_slice.get() {
-                            "border-teal-800/80 bg-teal-500/10 text-teal-300"
-                        } else {
-                            "border-slate-700/80 bg-slate-800/60 text-slate-400"
-                        };
-                        format!(
-                            "flex h-8 w-8 items-center justify-center rounded-full border text-sm font-semibold {colours}",
-                        )
+                        let tone = if in_slice.get() { "badge-accent" } else { "" };
+                        format!("badge badge-soft h-8 w-8 rounded-full font-semibold {tone}")
                     }>{move || index.get() + 1}</span>
                     <Show when=move || index.get() + 1 < stack_size.get()>
                         <span class=move || {
                             let colour = if index.get() + 1 < slice_size.get() {
-                                "bg-teal-800/60"
+                                "bg-accent/60"
                             } else {
-                                "bg-slate-700/60"
+                                "bg-base-content/20"
                             };
                             format!("mt-1 w-px flex-1 {colour}")
                         }></span>
@@ -188,13 +183,10 @@ fn ReleaseStack(list: TaskList, #[prop(into)] releasing: Signal<bool>) -> impl I
                 data-testid="release-threshold"
                 data-slice-size=move || slice_size.get().to_string()
                 role="separator"
-                class="flex items-center gap-3 text-xs font-semibold uppercase tracking-wide text-teal-300"
+                class="divider divider-accent my-0 h-auto text-center text-sm whitespace-normal text-accent"
             >
-                <span class="h-px flex-1 bg-teal-500/70"></span>
-                <span>
-                    {move || release_threshold_text(slice_size.get(), stack_size.get(), releasing.get())}
+                <span class="max-w-2/3 shrink-0">{move || release_threshold_text(slice_size.get(), stack_size.get(), releasing.get())}
                 </span>
-                <span class="h-px flex-1 bg-teal-500/70"></span>
             </li>
         }
     };
@@ -255,11 +247,11 @@ fn ReleaseCandidates(list: TaskList) -> impl IntoView {
         <section aria-labelledby="release-candidates-heading" class="mb-8">
             <h2
                 id="release-candidates-heading"
-                class="text-sm font-semibold uppercase tracking-wide text-teal-300"
+                class="text-lg font-semibold"
             >
                 "Release candidates"
             </h2>
-            <p class="mt-1 text-sm text-slate-400">
+            <p class="mt-1 text-sm text-base-content/60">
                 {format!(
                     "Stacked in release order: each PR/MR builds on the one before it. Once every member has settled (ready, awaiting approval, failed, paused or blocked behind one of those), the approved and ready members at the front of the chain merge into the main branch in one go after their {RELEASE_COOLDOWN_MINUTES} minute approval cooldown, from the top of this list down to the line. Everything below the line stays in the pool for a later release.",
                 )}
@@ -268,7 +260,7 @@ fn ReleaseCandidates(list: TaskList) -> impl IntoView {
                 when=move || has_candidates.get()
                 fallback=|| {
                     view! {
-                        <p data-testid="release-candidates-empty" class="mt-4 text-sm text-slate-500">
+                        <p data-testid="release-candidates-empty" class="mt-4 text-sm text-base-content/60">
                             "No release candidates: a task joins the chain when its PR/MR is approved."
                         </p>
                     }
@@ -278,7 +270,7 @@ fn ReleaseCandidates(list: TaskList) -> impl IntoView {
                     <p
                         data-testid="release-chain-status"
                         data-status=move || status.with(|status| status.as_ref().map(status_kind))
-                        class="inline-flex rounded-lg border border-teal-800/80 bg-teal-500/10 px-3 py-1.5 text-sm text-teal-300"
+                        class="text-sm text-accent"
                     >
                         {move || {
                             let positions = list.positions.get();
@@ -293,21 +285,11 @@ fn ReleaseCandidates(list: TaskList) -> impl IntoView {
                         on:click=release_now
                         disabled=move || releasing_now.get() || releasing.get() || slice_size() == 0
                         title="Merge the release candidates above the line now, without waiting for the cooldown or for the other tasks to settle"
-                        class="px-3 py-1.5 bg-teal-700 hover:bg-teal-600 text-teal-50 rounded-lg text-sm font-semibold transition-colors border border-teal-600 disabled:cursor-not-allowed disabled:opacity-50"
+                        class="btn btn-accent btn-sm"
                     >
                         "Release immediately"
                     </button>
-                    {move || {
-                        release_error
-                            .get()
-                            .map(|error| {
-                                view! {
-                                    <p data-testid="release-now-error" class="text-sm text-rose-300">
-                                        {error}
-                                    </p>
-                                }
-                            })
-                    }}
+                    <ErrorAlert error=release_error test_id="release-now-error" />
                 </div>
                 <ReleaseStack list=list releasing=releasing />
             </Show>
@@ -320,14 +302,14 @@ fn OtherTasks(list: TaskList) -> impl IntoView {
     let has_others = Memo::new(move |_| list.arranged.with(|arranged| !arranged.others.is_empty()));
     view! {
         <section aria-labelledby="other-tasks-heading">
-            <h2 id="other-tasks-heading" class="text-sm font-semibold uppercase tracking-wide text-slate-400">
+            <h2 id="other-tasks-heading" class="text-lg font-semibold">
                 "Other tasks"
             </h2>
             <Show
                 when=move || has_others.get()
                 fallback=|| {
                     view! {
-                        <p data-testid="other-tasks-empty" class="mt-4 text-sm text-slate-500">
+                        <p data-testid="other-tasks-empty" class="mt-4 text-sm text-base-content/60">
                             "No other tasks in this repository."
                         </p>
                     }
@@ -399,17 +381,17 @@ pub fn Tasks() -> impl IntoView {
     let by_repo = Memo::new(move |_| selected_repo.with(|repo| repo.as_ref().map(ref_key)));
 
     view! {
-        <div class="min-h-screen bg-slate-950 text-slate-100">
+        <div class="min-h-screen">
             <Header>
                 <button
                     on:click=move |_| show_delete_merged.set(true)
-                    class="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-rose-200 rounded-lg text-sm font-medium transition-colors border border-slate-700"
+                    class="btn btn-soft btn-sm"
                 >
                     "Delete Merged"
                 </button>
                 <button
                     on:click=move |_| show_modal.set(true)
-                    class="px-3.5 py-2 bg-slate-700 hover:bg-slate-600 text-slate-100 rounded-lg text-sm font-semibold transition-colors border border-slate-600"
+                    class="btn btn-primary btn-sm"
                 >
                     "New Task"
                 </button>
@@ -418,16 +400,11 @@ pub fn Tasks() -> impl IntoView {
             <main class="max-w-7xl mx-auto px-4 py-8">
                 <StaleNotice page=page />
                 {move || match state.get() {
-                    PageState::Loading => view! { <PageSpinner /> }.into_any(),
+                    PageState::Loading => view! { <Spinner /> }.into_any(),
                     PageState::Failed(message) => view! { <PageError message=message on_retry=page.load /> }.into_any(),
                     PageState::Empty => {
                         view! {
-                            <div class="text-center py-24 rounded-2xl border border-slate-800 bg-slate-900/50 text-slate-400">
-                                <p class="text-lg text-slate-200">"No tasks yet"</p>
-                                <p class="mt-2 text-sm">
-                                    "Click \"New Task\" to shepherd a work item from issue to merged PR/MR."
-                                </p>
-                            </div>
+                            <EmptyState title="No tasks yet">"Click \"New Task\" to shepherd a work item from issue to merged PR/MR."</EmptyState>
                         }
                             .into_any()
                     }

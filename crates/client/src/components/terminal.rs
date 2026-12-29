@@ -9,6 +9,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{HtmlDocument, HtmlElement, ResizeObserver};
 
 use crate::browser::keep_until_cleanup;
+use crate::components::feedback::ConnectionNotice;
 use crate::components::layout::ReloadPrompt;
 use crate::hooks::use_connection_state;
 use crate::js;
@@ -277,11 +278,8 @@ pub fn Terminal(container_id: String) -> impl IntoView {
                 notice()
                     .map(|notice| {
                         view! {
-                            <div
-                                role="status"
-                                class="absolute inset-x-0 top-0 z-10 bg-amber-900/90 px-4 py-2 text-center text-sm text-amber-200"
-                            >
-                                {notice}
+                            <div class="absolute inset-x-0 top-0 z-10">
+                                <ConnectionNotice message=notice />
                             </div>
                         }
                     })

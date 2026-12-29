@@ -15,7 +15,7 @@ pub fn ProseTextArea(value: RwSignal<String>, placeholder: &'static str, rows: u
             autocomplete="on"
             inputmode="text"
             enterkeyhint="enter"
-            class="w-full bg-slate-800 border border-slate-700 text-slate-100 rounded-lg px-3 py-2 text-base sm:text-sm resize-y"
+            class="textarea w-full text-base sm:text-sm"
         ></textarea>
     }
 }

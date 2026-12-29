@@ -5,30 +5,15 @@ use leptos::prelude::*;
 
 use crate::api;
 use crate::browser::confirm;
+use crate::components::badges::{Badge, Tone};
 use crate::components::config_picker::ConfigStepGrid;
-use crate::components::layout::{Footer, Header, PageError, PageSpinner};
-use crate::components::stored_config::{ROW_BUTTON_CLASS, ROW_DELETE_BUTTON_CLASS};
+use crate::components::feedback::{ErrorAlert, Spinner};
+use crate::components::layout::{Footer, Header, PageError};
 use crate::config_choice::config_option_label;
 use crate::hooks::{LoadState, Submission, item_by_key, upsert_by_id, use_page_load};
 use crate::task_text::step_label;
 
-const CARD_CLASS: &str = "rounded-xl border border-slate-800/80 bg-slate-900/70 p-4 flex flex-col gap-3";
-
-#[component]
-fn AlertMessage(error: RwSignal<Option<String>>) -> impl IntoView {
-    move || {
-        error.get().map(|error| {
-            view! {
-                <p
-                    role="alert"
-                    class="text-xs text-rose-300 bg-rose-900/20 border border-rose-800 rounded-lg px-2.5 py-1.5"
-                >
-                    {error}
-                </p>
-            }
-        })
-    }
-}
+const CARD_CLASS: &str = "card card-border bg-base-200 p-4 gap-3";
 
 #[component]
 fn TemplateEditor<F, Fut>(
@@ -57,7 +42,7 @@ where
                 type="button"
                 on:click=move |_| on_cancel.run(())
                 disabled=submission.busy
-                class=ROW_BUTTON_CLASS
+                class="btn btn-soft btn-sm"
             >
                 "Cancel"
             </button>
@@ -66,12 +51,12 @@ where
 
     view! {
         <div class="space-y-2">
-            <label class="block text-xs text-slate-400">
+            <label class="block text-xs text-base-content/60">
                 "Name"
                 <input
                     prop:value=name
                     on:input:target=move |event| name.set(event.target().value())
-                    class="mt-1 w-full bg-slate-800 border border-slate-700 text-slate-100 rounded-lg px-3 py-2 text-base sm:text-sm"
+                    class="input mt-1 w-full text-base text-base-content sm:text-sm"
                 />
             </label>
             <ConfigStepGrid
@@ -82,14 +67,14 @@ where
                     config_by_step.update(|config_by_step| config_by_step[step] = name);
                 })
             />
-            <AlertMessage error=submission.error />
+            <ErrorAlert error=submission.error role="alert" />
             <div class="flex justify-end gap-2">
                 {cancel_button}
                 <button
                     type="button"
                     on:click=submit
                     disabled=move || submission.busy.get() || name.with(|name| name.trim().is_empty())
-                    class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                    class="btn btn-primary btn-sm"
                 >
                     {submit_label}
                 </button>
@@ -115,8 +100,8 @@ fn StepMapping(template: Memo<ConfigTemplate>, configs: RwSignal<Vec<ConfigSumma
                 .map(|&step| {
                     view! {
                         <div class="contents">
-                            <dt class="text-slate-500">{step_label(step)}</dt>
-                            <dd class="text-slate-300 break-words">
+                            <dt class="text-base-content/60">{step_label(step)}</dt>
+                            <dd class="break-words">
                                 {move || template.with(|template| label_for(&template.config_by_step[step]))}
                             </dd>
                         </div>
@@ -168,10 +153,8 @@ fn BuiltInTemplateCard(list: TemplateList, id: String) -> impl IntoView {
     view! {
         <article aria-label=name class=CARD_CLASS>
             <div class="flex items-center justify-between gap-3">
-                <h3 class="text-sm font-semibold text-slate-100 break-words min-w-0">{name}</h3>
-                <span class="shrink-0 text-[10px] uppercase tracking-wide text-slate-300 border border-slate-600 rounded px-1.5 py-0.5">
-                    "Built-in"
-                </span>
+                <h3 class="text-sm font-semibold break-words min-w-0">{name}</h3>
+                <Badge tone=Tone::Neutral>"Built-in"</Badge>
             </div>
             <StepMapping template=template configs=list.configs />
         </article>
@@ -217,13 +200,13 @@ fn TemplateCard(list: TemplateList, id: String) -> impl IntoView {
     view! {
         <article aria-label=name class=CARD_CLASS>
             <div class="flex items-center justify-between gap-3">
-                <h3 class="text-sm font-semibold text-slate-100 break-words min-w-0">{name}</h3>
+                <h3 class="text-sm font-semibold break-words min-w-0">{name}</h3>
                 <Show when=move || !editing.get()>
                     <div class="flex shrink-0 gap-2">
-                        <button type="button" on:click=move |_| editing.set(true) class=ROW_BUTTON_CLASS>
+                        <button type="button" on:click=move |_| editing.set(true) class="btn btn-soft btn-sm">
                             "Edit"
                         </button>
-                        <button type="button" on:click=delete class=ROW_DELETE_BUTTON_CLASS>
+                        <button type="button" on:click=delete class="btn btn-soft btn-error btn-sm">
                             "Delete"
                         </button>
                     </div>
@@ -235,7 +218,7 @@ fn TemplateCard(list: TemplateList, id: String) -> impl IntoView {
             >
                 {editor}
             </Show>
-            <AlertMessage error=deletion.error />
+            <ErrorAlert error=deletion.error role="alert" />
         </article>
     }
 }
@@ -249,9 +232,9 @@ fn NewTemplate(list: TemplateList) -> impl IntoView {
         Ok(())
     };
     view! {
-        <section aria-label="New template" class="rounded-2xl border border-slate-800 bg-slate-900/50 p-4 space-y-3">
-            <h2 class="text-sm font-semibold text-slate-300">"New template"</h2>
-            <p class="text-xs text-slate-500">
+        <section aria-label="New template" class=CARD_CLASS>
+            <h2 class="text-sm font-semibold">"New template"</h2>
+            <p class="text-xs text-base-content/60">
                 "A template picks a configuration for each task step. Choose one when creating a task; tasks keep the mapping they were created with even if the template later changes."
             </p>
             {move || {
@@ -285,10 +268,10 @@ fn TemplateSections(list: TemplateList) -> impl IntoView {
     view! {
         <NewTemplate list=list />
         <section aria-label="Templates" class="space-y-3">
-            <h2 class="text-sm font-semibold text-slate-300">"Templates"</h2>
+            <h2 class="text-sm font-semibold">"Templates"</h2>
             <Show
                 when=move || user_templates.with(|ids| !ids.is_empty())
-                fallback=|| view! { <p class="text-sm text-slate-400">"No templates saved yet."</p> }
+                fallback=|| view! { <p class="text-sm text-base-content/60">"No templates saved yet."</p> }
             >
                 <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
                     <For each=move || user_templates.get() key=Clone::clone let:id>
@@ -298,8 +281,8 @@ fn TemplateSections(list: TemplateList) -> impl IntoView {
             </Show>
         </section>
         <section aria-label="Built-in templates" class="space-y-3">
-            <h2 class="text-sm font-semibold text-slate-300">"Built-in"</h2>
-            <p class="text-xs text-slate-500">"One per configuration, using it for every step."</p>
+            <h2 class="text-sm font-semibold">"Built-in"</h2>
+            <p class="text-xs text-base-content/60">"One per configuration, using it for every step."</p>
             <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 <For each=move || built_ins.get() key=Clone::clone let:id>
                     <BuiltInTemplateCard list=list id=id />
@@ -324,11 +307,11 @@ pub fn ConfigTemplates() -> impl IntoView {
     page.load.run(());
 
     view! {
-        <div class="min-h-screen bg-slate-950 text-slate-100">
+        <div class="min-h-screen">
             <Header />
             <main class="max-w-7xl mx-auto px-4 py-8 space-y-6">
                 {move || match page.state() {
-                    LoadState::Loading => view! { <PageSpinner /> }.into_any(),
+                    LoadState::Loading => view! { <Spinner /> }.into_any(),
                     LoadState::Failed(message) => {
                         view! { <PageError message=message on_retry=page.load /> }.into_any()
                     }

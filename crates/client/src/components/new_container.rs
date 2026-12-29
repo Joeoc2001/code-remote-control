@@ -7,11 +7,14 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api::{self, RepoEntry, RepoList};
+use crate::components::feedback::{ErrorAlert, Spinner};
+use crate::components::modal::Modal;
+use crate::components::pick_list::{CheckRow, PickList, SelectAll};
 use crate::components::prose::ProseTextArea;
 use crate::components::repo_picker::RepoPicker;
 use crate::components::select::SelectOption;
+use crate::components::tabs::ModeTabs;
 use crate::config_choice::config_option_label;
-use crate::hooks::use_modal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpawnManyMode {
@@ -23,7 +26,7 @@ enum SpawnManyMode {
     Text,
 }
 
-const SPAWN_MANY_MODES: [(SpawnManyMode, &str); 6] = [
+static SPAWN_MANY_MODES: [(SpawnManyMode, &str); 6] = [
     (SpawnManyMode::Issues, "Issues"),
     (SpawnManyMode::ReviewRequests, "Review PR/MRs"),
     (SpawnManyMode::ReviewComments, "Fix Comments"),
@@ -140,8 +143,6 @@ async fn spawn_items(mode: SpawnManyMode, repo: &RepoRef, pasted: &str) -> api::
     }
 }
 
-const PRIMARY_BUTTON_CLASS: &str = "w-full px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed";
-
 #[component]
 pub fn NewContainerModal(on_close: Callback<()>, on_created: Callback<Vec<ManagedContainer>>) -> impl IntoView {
     let configs = RwSignal::new(Vec::<ConfigSummary>::new());
@@ -155,7 +156,6 @@ pub fn NewContainerModal(on_close: Callback<()>, on_created: Callback<Vec<Manage
     let mode = RwSignal::new(SpawnManyMode::Issues);
     let pasted_text = RwSignal::new(String::new());
     let items = RwSignal::new(None::<Vec<SpawnItem>>);
-    use_modal(move || spawning.get_untracked(), on_close);
 
     spawn_local(async move {
         match futures::try_join!(api::fetch_configs(), api::fetch_repos()) {
@@ -256,65 +256,39 @@ pub fn NewContainerModal(on_close: Callback<()>, on_created: Callback<Vec<Manage
         items.update(|items| items.iter_mut().flatten().for_each(|item| item.selected = selected));
     };
     let item_row = move |index: usize| {
-        let label = items.with_untracked(|items| items.as_ref().map(|items| items[index].label.clone()));
+        let label =
+            items.with_untracked(|items| items.as_ref().map(|items| items[index].label.clone()).unwrap_or_default());
         let checked = move || {
             items.with(|items| items.as_ref().and_then(|items| items.get(index)).is_some_and(|item| item.selected))
         };
-        view! {
-            <label class="flex items-start gap-2 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800 cursor-pointer">
-                <input
-                    type="checkbox"
-                    prop:checked=checked
-                    on:change:target=move |event| {
-                        let selected = event.target().checked();
-                        items.update(|items| items.iter_mut().flatten().nth(index).into_iter().for_each(|item| item.selected = selected));
-                    }
-                    class="mt-0.5 accent-indigo-500"
-                />
-                <span class="break-words">{label}</span>
-            </label>
-        }
+        let select = move |selected: bool| {
+            items.update(|items| {
+                items.iter_mut().flatten().nth(index).into_iter().for_each(|item| item.selected = selected);
+            });
+        };
+        view! { <CheckRow label=label checked=Signal::derive(checked) on_change=Callback::new(select) /> }
     };
     let item_count = Memo::new(move |_| items.with(|items| items.as_ref().map(Vec::len)));
 
     let preview = move || match item_count.get() {
         None => view! {
-            <button type="button" on:click=prepare disabled=blocked class=PRIMARY_BUTTON_CLASS>
+            <button type="button" on:click=prepare disabled=blocked class="btn btn-primary btn-sm btn-block">
                 {move || if spawning.get() { "Loading..." } else { prepare_label(mode.get()) }}
             </button>
         }
         .into_any(),
         Some(count) => view! {
             <div class="space-y-2">
-                <div class="flex items-center justify-between">
-                    <span class="text-xs text-slate-400">
-                        {move || format!("{} of {count} selected", selected_count())}
-                    </span>
-                    <div class="flex gap-2">
-                        <button
-                            type="button"
-                            on:click=move |_| select_all(true)
-                            class="text-xs text-slate-400 hover:text-slate-100"
-                        >
-                            "Select all"
-                        </button>
-                        <button
-                            type="button"
-                            on:click=move |_| select_all(false)
-                            class="text-xs text-slate-400 hover:text-slate-100"
-                        >
-                            "Deselect all"
-                        </button>
-                    </div>
-                </div>
-                <div class="max-h-48 overflow-y-auto border border-slate-700 rounded-lg divide-y divide-slate-800">
-                    {(0..count).map(item_row).collect_view()}
-                </div>
+                <SelectAll
+                    summary=Signal::derive(move || format!("{} of {count} selected", selected_count()))
+                    on_select=Callback::new(select_all)
+                />
+                <PickList>{(0..count).map(item_row).collect_view()}</PickList>
                 <button
                     type="button"
                     on:click=spawn_many
                     disabled=move || blocked() || selected_count() == 0
-                    class=PRIMARY_BUTTON_CLASS
+                    class="btn btn-primary btn-sm btn-block"
                 >
                     {move || {
                         let count = selected_count();
@@ -332,38 +306,21 @@ pub fn NewContainerModal(on_close: Callback<()>, on_created: Callback<Vec<Manage
 
     let spawn_many_panel = move || {
         view! {
-            <div class="border border-slate-700 rounded-xl bg-slate-950/40 p-4 space-y-3">
+            <div class="space-y-3 rounded-box border border-base-content/20 p-4">
                 <div>
-                    <h3 class="text-sm font-semibold text-slate-100">"Spawn Many"</h3>
-                    <p class="text-xs text-slate-500 mt-0.5">
+                    <h3 class="text-sm font-semibold">"Spawn Many"</h3>
+                    <p class="text-xs text-base-content/60">
                         "Creates one container per selected input using the repository above."
                     </p>
                 </div>
-                <div class="grid grid-cols-2 sm:grid-cols-3 gap-px bg-slate-700 border border-slate-700 rounded-lg overflow-hidden">
-                    {SPAWN_MANY_MODES
-                        .map(|(option, label)| {
-                            view! {
-                                <button
-                                    type="button"
-                                    on:click=move |_| mode.set(option)
-                                    class=move || {
-                                        let colours = if mode.get() == option {
-                                            "bg-slate-700 text-slate-100"
-                                        } else {
-                                            "bg-slate-900 text-slate-400 hover:bg-slate-800"
-                                        };
-                                        format!("px-3 py-1.5 text-xs {colours}")
-                                    }
-                                >
-                                    {label}
-                                </button>
-                            }
-                        })
-                        .collect_view()}
-                </div>
+                <ModeTabs
+                    modes=&SPAWN_MANY_MODES
+                    current=mode
+                    on_select=Callback::new(move |option| mode.set(option))
+                />
                 {move || match mode_description(mode.get(), source()) {
                     Some(description) => {
-                        view! { <p class="text-sm text-slate-400">{description}</p> }.into_any()
+                        view! { <p class="text-sm text-base-content/60">{description}</p> }.into_any()
                     }
                     None => {
                         view! { <ProseTextArea value=pasted_text placeholder="One prompt per line..." rows=6 /> }
@@ -376,93 +333,49 @@ pub fn NewContainerModal(on_close: Callback<()>, on_created: Callback<Vec<Manage
     };
 
     view! {
-        <div
-            class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm"
-            on:mousedown=move |event| {
-                if event.target() == event.current_target() && !spawning.get_untracked() {
-                    on_close.run(());
-                }
-            }
-        >
-            <div class="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-2xl mx-4">
-                <div class="flex items-center justify-between p-5 border-b border-slate-800">
-                    <h2 class="text-lg font-semibold text-slate-100">"New Container"</h2>
-                    <button
-                        on:click=move |_| on_close.run(())
-                        class="text-slate-400 hover:text-slate-100 text-xl leading-none"
-                    >
-                        "×"
-                    </button>
-                </div>
-                <div class="p-5 space-y-4">
-                    <Show
-                        when=move || !loading.get()
-                        fallback=|| {
-                            view! {
-                                <div class="flex justify-center py-8">
-                                    <div class="animate-spin h-6 w-6 border-2 border-slate-500 border-t-transparent rounded-full"></div>
-                                </div>
-                            }
-                        }
-                    >
-                        <div>
-                            <label class="block text-sm font-medium text-slate-300 mb-1">"Configuration"</label>
-                            <select
-                                on:change:target=move |event| selected_config.set(event.target().value())
-                                class="w-full bg-slate-800 border border-slate-700 text-slate-100 rounded-lg px-3 py-2 text-sm"
-                            >
-                                {move || {
-                                    configs
-                                        .get()
-                                        .into_iter()
-                                        .map(|config| {
-                                            let label = config_option_label(&config);
-                                            view! {
-                                                <SelectOption value=config.name label=label current=selected_config />
-                                            }
-                                        })
-                                        .collect_view()
-                                }}
-                            </select>
-                        </div>
-                        <RepoPicker repos=repos selected=selected_repo />
-                        <Show when=move || show_spawn_many.get()>{spawn_many_panel}</Show>
-                        {move || {
-                            error
-                                .get()
-                                .map(|error| {
-                                    view! {
-                                        <div class="text-rose-300 text-sm bg-rose-900/20 border border-rose-800 rounded-lg p-3">
-                                            {error}
-                                        </div>
-                                    }
-                                })
-                        }}
-                    </Show>
-                </div>
-                <div class="flex justify-end gap-3 p-5 border-t border-slate-800">
-                    <button
-                        on:click=move |_| on_close.run(())
-                        class="px-4 py-2 text-sm text-slate-400 hover:text-slate-100 transition-colors"
-                    >
-                        "Cancel"
-                    </button>
-                    <button
-                        on:click=move |_| show_spawn_many.update(|show| *show = !*show)
-                        disabled=blocked
-                        class="px-4 py-2 text-sm text-slate-300 hover:text-slate-100 border border-slate-700 hover:bg-slate-800 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                        "Spawn Many"
-                    </button>
-                    <button
-                        on:click=spawn_one
-                        disabled=blocked
-                        class="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-slate-100 rounded-lg text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                        {move || if spawning.get() { "Spawning..." } else { "Spawn" }}
-                    </button>
-                </div>
+        <Modal title="New Container" wide=true busy=spawning on_close=on_close>
+            <div class="space-y-4">
+                <Show when=move || !loading.get() fallback=Spinner>
+                    <div>
+                        <label class="block text-sm font-medium mb-1">"Configuration"</label>
+                        <select
+                            on:change:target=move |event| selected_config.set(event.target().value())
+                            class="select w-full"
+                        >
+                            {move || {
+                                configs
+                                    .get()
+                                    .into_iter()
+                                    .map(|config| {
+                                        let label = config_option_label(&config);
+                                        view! {
+                                            <SelectOption value=config.name label=label current=selected_config />
+                                        }
+                                    })
+                                    .collect_view()
+                            }}
+                        </select>
+                    </div>
+                    <RepoPicker repos=repos selected=selected_repo />
+                    <Show when=move || show_spawn_many.get()>{spawn_many_panel}</Show>
+                    <ErrorAlert error=error />
+                </Show>
             </div>
-        </div>
+            <div class="modal-action">
+                <button on:click=move |_| on_close.run(()) class="btn btn-ghost btn-sm">
+                    "Cancel"
+                </button>
+                <button
+                    on:click=move |_| show_spawn_many.update(|show| *show = !*show)
+                    disabled=blocked
+                    class="btn btn-soft btn-sm"
+                >
+                    "Spawn Many"
+                </button>
+                <button on:click=spawn_one disabled=blocked class="btn btn-primary btn-sm">
+                    {move || if spawning.get() { "Spawning..." } else { "Spawn" }}
+                </button>
+            </div>
+        </Modal>
     }
 }

@@ -2,6 +2,7 @@ use crc_protocol::RepoSource;
 use leptos::prelude::*;
 
 use crate::api::{RepoEntry, RepoList};
+use crate::components::pick_list::PickList;
 use crate::components::select::SelectOption;
 use crate::task_order::ref_key;
 
@@ -12,7 +13,7 @@ pub fn SourceTag(source: RepoSource) -> impl IntoView {
         RepoSource::Github => "GH",
     };
     view! {
-        <span class="mr-2 text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-slate-700 text-slate-300">
+        <span class="badge badge-neutral badge-xs mr-2 font-semibold">
             {label}
         </span>
     }
@@ -24,30 +25,27 @@ fn repo_button(entry: RepoEntry, selected: RwSignal<Option<RepoEntry>>) -> impl 
         let repo = repo.clone();
         move |_| selected.with(|selected| selected.as_ref().is_some_and(|selected| selected.repo == repo))
     });
-    let (tag, tag_colours) = match repo.repo_source {
-        RepoSource::Gitlab => ("GL", "bg-orange-900/40 text-orange-300"),
-        RepoSource::Github => ("GH", "bg-slate-700 text-slate-300"),
-    };
     view! {
         <button
             on:click=move |_| selected.set(Some(entry.clone()))
+            aria-pressed=move || is_selected.get().to_string()
             class=move || {
                 let colours = if is_selected.get() {
-                    "bg-slate-700/40 text-slate-100"
+                    "bg-primary/20"
                 } else {
-                    "text-slate-300 hover:bg-slate-800"
+                    "hover:bg-base-content/10"
                 };
-                format!("w-full text-left px-3 py-2 text-sm border-b border-slate-800 last:border-0 transition-colors {colours}")
+                format!("w-full cursor-pointer px-3 py-2 text-left text-sm {colours}")
             }
         >
-            <div class="flex items-center gap-2">
-                <span class=format!("text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded {tag_colours}")>{tag}</span>
+            <div class="flex items-center">
+                <SourceTag source=repo.repo_source />
                 <span class="font-medium">{repo.repo_full_name}</span>
             </div>
             {description
                 .filter(|description| !description.is_empty())
                 .map(|description| {
-                    view! { <div class="text-xs text-slate-500 mt-0.5 truncate ml-8">{description}</div> }
+                    view! { <div class="mt-0.5 truncate text-xs text-base-content/60">{description}</div> }
                 })}
         </button>
     }
@@ -74,7 +72,7 @@ pub fn RepoPicker(#[prop(into)] repos: Signal<RepoList>, selected: RwSignal<Opti
 
     view! {
         <div>
-            <label class="block text-sm font-medium text-slate-300 mb-1">"Repository"</label>
+            <label class="block text-sm font-medium mb-1">"Repository"</label>
             <div class="flex gap-2 mb-2">
                 <input
                     {..leptos::attr::custom::custom_attribute("autocorrect", "off")}
@@ -86,12 +84,12 @@ pub fn RepoPicker(#[prop(into)] repos: Signal<RepoList>, selected: RwSignal<Opti
                     spellcheck="false"
                     autocomplete="off"
                     enterkeyhint="search"
-                    class="flex-1 min-w-0 bg-slate-800 border border-slate-700 text-slate-100 rounded-lg px-3 py-2 text-base sm:text-sm"
+                    class="input min-w-0 flex-1 text-base sm:text-sm"
                 />
                 <Show when=move || gitlab_configured.get()>
                     <select
                         on:change:target=move |event| source_filter.set(event.target().value())
-                        class="bg-slate-800 border border-slate-700 text-slate-100 rounded-lg px-3 py-2 text-sm"
+                        class="select w-auto"
                     >
                         <SelectOption value="all" label="All" current=source_filter />
                         <SelectOption value="github" label="GitHub" current=source_filter />
@@ -99,10 +97,10 @@ pub fn RepoPicker(#[prop(into)] repos: Signal<RepoList>, selected: RwSignal<Opti
                     </select>
                 </Show>
             </div>
-            <div class="max-h-48 overflow-y-auto border border-slate-700 rounded-lg">
+            <PickList>
                 <Show
                     when=move || filtered.with(|filtered| !filtered.is_empty())
-                    fallback=|| view! { <div class="p-3 text-sm text-slate-500">"No repositories found"</div> }
+                    fallback=|| view! { <div class="p-3 text-sm text-base-content/60">"No repositories found"</div> }
                 >
                     <For
                         each=move || filtered.get()
@@ -110,7 +108,7 @@ pub fn RepoPicker(#[prop(into)] repos: Signal<RepoList>, selected: RwSignal<Opti
                         children=move |entry| repo_button(entry, selected)
                     />
                 </Show>
-            </div>
+            </PickList>
         </div>
     }
 }

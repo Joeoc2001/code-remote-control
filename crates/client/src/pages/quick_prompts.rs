@@ -5,12 +5,12 @@ use crate::api::{self, RepoEntry, RepoList};
 use crate::browser::{confirm, format_timestamp, keep_until_cleanup};
 use crate::collation::locale_compare;
 use crate::components::badges::TaskPhaseBadge;
-use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, PageSpinner, StaleNotice};
+use crate::components::feedback::{EmptyState, ErrorAlert, Spinner};
+use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, StaleNotice};
 use crate::components::link::Link;
 use crate::components::repo_picker::{RepoPicker, SourceTag};
 use crate::components::stored_config::{
-    AvailableConfigs, ROW_BUTTON_CLASS, ROW_DELETE_BUTTON_CLASS, RowError, StoredConfigEditor, StoredSwitch,
-    use_config_choice, use_stored_config_picker,
+    AvailableConfigs, StoredConfigEditor, StoredSwitch, use_config_choice, use_stored_config_picker,
 };
 use crate::config_choice::describe_config;
 use crate::hooks::{LoadState, Submission, item_by_key, upsert_by_id, use_highlighted_id, use_page_load};
@@ -150,13 +150,11 @@ fn QuickPromptRow(list: PromptList, id: String, highlighted: Memo<Option<String>
         <article
             id=prompt_id.get_value()
             aria-label=text
-            class=move || {
-                let border = if is_highlighted() { "border-indigo-500" } else { "border-slate-800/80" };
-                format!("rounded-xl border bg-slate-900/70 p-4 flex flex-col gap-3 {border}")
-            }
+            data-highlighted=move || is_highlighted().then_some("")
+            class="card card-border bg-base-200 p-4 gap-3 data-highlighted:border-primary"
         >
             <div class="flex items-start justify-between gap-3">
-                <p class="text-sm text-slate-100 whitespace-pre-wrap break-words min-w-0">{text}</p>
+                <p class="text-sm whitespace-pre-wrap break-words min-w-0">{text}</p>
                 <StoredSwitch
                     label="Perpetual"
                     aria_label=Some("Perpetual")
@@ -166,18 +164,18 @@ fn QuickPromptRow(list: PromptList, id: String, highlighted: Memo<Option<String>
                 />
             </div>
             <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-                <dt class="text-slate-500">"Configuration"</dt>
-                <dd class="text-slate-300 break-words" data-testid="stored-config">
+                <dt class="text-base-content/60">"Configuration"</dt>
+                <dd class="break-words" data-testid="stored-config">
                     {move || stored.with(|stored| describe_config(stored.as_ref()))}
                 </dd>
-                <dt class="text-slate-500">"Last task"</dt>
-                <dd class="text-slate-300 min-w-0">
+                <dt class="text-base-content/60">"Last task"</dt>
+                <dd class="min-w-0">
                     {move || match last_instance.get() {
                         None => "None".into_any(),
                         Some(TaskLink { path, title, phase }) => {
                             view! {
                                 <span class="flex flex-wrap items-center gap-2">
-                                    <Link to=path attr:class="text-indigo-300 hover:text-indigo-200 truncate">
+                                    <Link to=path attr:class="link truncate">
                                         {title}
                                     </Link>
                                     <TaskPhaseBadge phase=Signal::stored(phase) />
@@ -187,8 +185,8 @@ fn QuickPromptRow(list: PromptList, id: String, highlighted: Memo<Option<String>
                         }
                     }}
                 </dd>
-                <dt class="text-slate-500">"Last launched"</dt>
-                <dd class="text-slate-300">
+                <dt class="text-base-content/60">"Last launched"</dt>
+                <dd>
                     {move || {
                         prompt
                             .with(|prompt| {
@@ -208,17 +206,17 @@ fn QuickPromptRow(list: PromptList, id: String, highlighted: Memo<Option<String>
                                     <Link
                                         to=task.path
                                         attr:aria-label="Blocking task"
-                                        attr:class="text-indigo-300 underline hover:text-indigo-200"
+                                        attr:class="link"
                                     >
                                         {task.title}
                                     </Link>
                                 }
                             });
-                        view! { <p class="text-xs text-indigo-200">{text} {blocking}</p> }
+                        view! { <p class="text-xs text-info">{text} {blocking}</p> }
                     })
             }}
-            <RowError error=Signal::derive(move || prompt.with(|prompt| prompt.error.clone())) role=None />
-            <RowError error=submission.error role=Some("alert") />
+            <ErrorAlert error=Signal::derive(move || prompt.with(|prompt| prompt.error.clone())) />
+            <ErrorAlert error=submission.error role="alert" />
             <StoredConfigEditor
                 available=list.available
                 picker=picker
@@ -231,11 +229,11 @@ fn QuickPromptRow(list: PromptList, id: String, highlighted: Memo<Option<String>
                     type="button"
                     on:click=launch
                     disabled=move || submission.busy.get() || choice.with(Option::is_none)
-                    class=ROW_BUTTON_CLASS
+                    class="btn btn-soft btn-sm"
                 >
                     "Launch now"
                 </button>
-                <button type="button" on:click=delete disabled=submission.busy class=ROW_DELETE_BUTTON_CLASS>
+                <button type="button" on:click=delete disabled=submission.busy class="btn btn-soft btn-error btn-sm">
                     "Delete"
                 </button>
             </div>
@@ -264,7 +262,7 @@ fn NewQuickPrompt(list: PromptList, repo_filter: RwSignal<Option<RepoEntry>>, te
             <button
                 type="button"
                 on:click=move |_| repo_filter.set(None)
-                class="text-xs text-slate-400 hover:text-slate-100"
+                class="btn btn-ghost btn-xs"
             >
                 "Show all repositories"
             </button>
@@ -274,17 +272,15 @@ fn NewQuickPrompt(list: PromptList, repo_filter: RwSignal<Option<RepoEntry>>, te
                 placeholder=placeholder
                 aria-label="New quick-prompt"
                 rows="3"
-                class="w-full bg-slate-800 border border-slate-700 text-slate-100 rounded-lg px-3 py-2 text-base sm:text-sm resize-y"
+                class="textarea w-full text-base sm:text-sm"
             ></textarea>
-            {move || {
-                submission.error.get().map(|error| view! { <p class="text-xs text-rose-300">{error}</p> })
-            }}
+            <ErrorAlert error=submission.error />
             <div class="flex justify-end">
                 <button
                     type="button"
                     on:click=add
                     disabled=move || submission.busy.get() || text.with(|text| text.trim().is_empty())
-                    class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                    class="btn btn-primary btn-sm"
                 >
                     "Save prompt"
                 </button>
@@ -332,7 +328,7 @@ fn PromptGroups(
         });
         view! {
             <section aria-label=label class="space-y-3">
-                <h2 class="text-sm font-semibold text-slate-300">
+                <h2 class="text-sm font-semibold">
                     <SourceTag source=repo_source />
                     {repo_full_name}
                 </h2>
@@ -349,10 +345,7 @@ fn PromptGroups(
             when=move || groups.with(|groups| !groups.is_empty())
             fallback=move || {
                 view! {
-                    <div class="text-center py-24 rounded-2xl border border-slate-800 bg-slate-900/50 text-slate-400">
-                        <p class="text-lg text-slate-200">"No quick-prompts yet"</p>
-                        <p class="mt-2 text-sm">{empty_hint}</p>
-                    </div>
+                    <EmptyState title="No quick-prompts yet">{empty_hint}</EmptyState>
                 }
             }
         >
@@ -412,19 +405,19 @@ pub fn QuickPrompts() -> impl IntoView {
     let has_filter = Memo::new(move |_| repo_filter.with(Option::is_some));
 
     view! {
-        <div class="min-h-screen bg-slate-950 text-slate-100">
+        <div class="min-h-screen">
             <Header />
             <ConnectionBanner />
             <main class="max-w-7xl mx-auto px-4 py-8 space-y-6">
                 <StaleNotice page=page />
                 {move || match state.get() {
-                    LoadState::Loading => view! { <PageSpinner /> }.into_any(),
+                    LoadState::Loading => view! { <Spinner /> }.into_any(),
                     LoadState::Failed(message) => {
                         view! { <PageError message=message on_retry=page.load /> }.into_any()
                     }
                     LoadState::Loaded => {
                         view! {
-                            <section class="rounded-2xl border border-slate-800 bg-slate-900/50 p-4 space-y-3">
+                            <section class="card card-border bg-base-200 p-4 gap-3">
                                 <RepoPicker repos=repos selected=repo_filter />
                                 <Show when=move || has_filter.get()>
                                     <NewQuickPrompt list=list repo_filter=repo_filter text=new_prompt_text />

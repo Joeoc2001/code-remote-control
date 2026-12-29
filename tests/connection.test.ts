@@ -73,10 +73,26 @@ describe("the browser's connection to the server", () => {
       await page.waitForURL(`${harness.origin}${path}`);
       await (await loaded).finished();
     }
-    await page.locator("main .animate-spin").waitFor({ state: "detached" });
+    await page.locator("main").getByTestId("spinner").waitFor({ state: "detached" });
     harness.sendEvent("container-updated", makeContainer("delivered-live", CREATED_AT, "exited"));
     await page.getByText("delivered-live").first().waitFor();
     assert.equal(connects().length, before);
+  });
+
+  test("shows a spinner until the containers have loaded", async () => {
+    const page = await harness.browser.newPage();
+    pages.push(page);
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    await page.route("**/api/containers", async (route) => {
+      await held;
+      await route.continue();
+    });
+    await page.goto(`${harness.origin}/`);
+    const spinner = page.locator("main").getByTestId("spinner");
+    await spinner.waitFor();
+    release();
+    await spinner.waitFor({ state: "detached" });
   });
 
   test("shows the banner while the server is unreachable, then refetches", async () => {
