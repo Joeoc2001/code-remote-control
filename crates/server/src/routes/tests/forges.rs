@@ -4,7 +4,7 @@ use super::*;
 use crate::testing::fakes::Op;
 
 fn repo() -> Repo {
-    Repo { full_name: "acme/widgets".into(), description: None, private: true, default_branch: "main".into() }
+    Repo { full_name: "acme/widgets".into(), description: None, private: true, default_branch: Some("main".into()) }
 }
 
 #[tokio::test]
