@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use crc_protocol::time::{Instant, parse_iso};
 use crc_protocol::{
     AppEvent, ClaudeOauth, ContainerCodeStatus, GitConfig, InstanceStatus, ManagedContainer, QuickPrompt, Repo,
     RepoRef, RepoReviewRequest, RepoSource, RepoWorkItem, ResolvedAgent, ResolvedConfigFile, ResolvedEnvironmentConfig,
-    Task, TerminalSize, WatchedRepo,
+    ReviewRequestCiState, Task, TerminalSize, WatchedRepo,
 };
 use futures_util::{StreamExt, stream};
 use indexmap::IndexMap;
@@ -81,7 +81,30 @@ pub struct Launched {
 
 pub type Hook = Arc<dyn Fn(&Deps) + Send + Sync>;
 
+pub struct SimulatedForge {
+    pub settles_retargets: bool,
+    pub settles_restacks: bool,
+    pub conflicts_after_merge: bool,
+    pub restack_dismisses_approval: bool,
+    pub refuses_merge: fn(&RepoReviewRequest) -> bool,
+    pub carrying_merged_commits: HashSet<String>,
+}
+
+impl Default for SimulatedForge {
+    fn default() -> Self {
+        SimulatedForge {
+            settles_retargets: true,
+            settles_restacks: true,
+            conflicts_after_merge: false,
+            restack_dismisses_approval: false,
+            refuses_merge: |_| false,
+            carrying_merged_commits: HashSet::new(),
+        }
+    }
+}
+
 pub struct WorldState {
+    pub simulated: Option<SimulatedForge>,
     pub now: Instant,
     pub config_file: ResolvedConfigFile,
     pub errors: HashMap<Op, String>,
@@ -135,6 +158,10 @@ pub struct WorldState {
 impl WorldState {
     fn tree_of(&self, sha: &str) -> String {
         self.trees.get(sha).cloned().unwrap_or_else(|| sha.to_string())
+    }
+
+    pub fn open_item(&mut self, id: &str) -> &mut RepoReviewRequest {
+        self.snapshot.iter_mut().find(|item| item.id == id).unwrap_or_else(|| panic!("#{id} is not open"))
     }
 }
 
@@ -361,7 +388,11 @@ impl Forge for FakeForge {
     async fn get_review_request(&self, _repo: &str, id: &str) -> anyhow::Result<RepoReviewRequest> {
         self.world.state.lock().single_fetches.push(id.to_string());
         self.world.enter(Op::GetReviewRequest)?;
-        let item = self.world.state.lock().single_items.get(id).cloned();
+        let mut state = self.world.state.lock();
+        if state.simulated.is_some() {
+            return Ok(state.open_item(id).clone());
+        }
+        let item = state.single_items.get(id).cloned();
         item.with_context(|| format!("No single-item fetch stubbed for {id}"))
     }
 
@@ -388,6 +419,9 @@ impl Forge for FakeForge {
         let mut state = self.world.state.lock();
         state.approved.push((id.to_string(), head_sha.to_string()));
         state.forge_approved_at.insert(id.to_string(), fixtures::NOW.to_string());
+        if state.simulated.is_some() {
+            state.open_item(id).human_approved_at = Some(fixtures::NOW.to_string());
+        }
         Ok(())
     }
 
@@ -402,6 +436,11 @@ impl Forge for FakeForge {
     async fn merge(&self, _repo: &str, id: &str) -> anyhow::Result<String> {
         self.world.enter(Op::Merge)?;
         let mut state = self.world.state.lock();
+        if let Some(refuses_merge) = state.simulated.as_ref().map(|simulated| simulated.refuses_merge)
+            && refuses_merge(state.open_item(id))
+        {
+            return Err(anyhow!("branch is not up to date"));
+        }
         state.merged.push(id.to_string());
         let merge_sha = format!("merge-of-{id}");
         let merged_head = state.snapshot.iter().find(|item| item.id == id).map(|item| item.head_sha.clone());
@@ -409,12 +448,29 @@ impl Forge for FakeForge {
             let tree = state.tree_of(&head);
             state.trees.insert(merge_sha.clone(), tree);
         }
+        let WorldState { simulated, snapshot, main_tip_sha, .. } = &mut *state;
+        if let Some(simulated) = simulated {
+            snapshot.retain(|item| item.id != id);
+            simulated.carrying_merged_commits.extend(snapshot.iter().map(|item| item.id.clone()));
+            main_tip_sha.clone_from(&merge_sha);
+        }
         Ok(merge_sha)
     }
 
     async fn retarget(&self, _repo: &str, id: &str, branch: &str) -> anyhow::Result<()> {
         self.world.enter(Op::Retarget)?;
-        self.world.state.lock().retargeted.push((id.to_string(), branch.to_string()));
+        let mut state = self.world.state.lock();
+        state.retargeted.push((id.to_string(), branch.to_string()));
+        if let Some(simulated) = &state.simulated {
+            let settles = simulated.settles_retargets;
+            let conflicts =
+                simulated.conflicts_after_merge && branch == "main" && simulated.carrying_merged_commits.contains(id);
+            let item = state.open_item(id);
+            item.target_branch = branch.to_string();
+            item.merge_state_known = settles;
+            item.has_conflicts |= conflicts;
+            item.needs_rebase |= conflicts;
+        }
         Ok(())
     }
 
@@ -442,6 +498,21 @@ impl Forge for FakeForge {
         let restacked_sha = format!("restack-{}-of-{id}", state.restacked.len());
         let tree = state.tree_of(target.head_sha);
         state.trees.insert(restacked_sha.clone(), tree);
+        assert!(state.simulated.is_none() || state.main_tip_sha == target.onto_sha);
+        if let Some(simulated) = &mut state.simulated {
+            simulated.carrying_merged_commits.remove(id);
+            let (settles, dismisses) = (simulated.settles_restacks, simulated.restack_dismisses_approval);
+            let item = state.open_item(id);
+            assert_eq!(item.head_sha, target.head_sha);
+            item.head_sha.clone_from(&restacked_sha);
+            item.has_conflicts = false;
+            item.needs_rebase = false;
+            item.ci_state = ReviewRequestCiState::Running;
+            item.merge_state_known = settles;
+            if dismisses {
+                item.human_approved_at = None;
+            }
+        }
         Ok(restacked_sha)
     }
 }
@@ -462,6 +533,7 @@ impl Harness {
     pub fn in_dir(state_dir: TempDir, tasks: impl IntoIterator<Item = Task>) -> Self {
         let world = Arc::new(World {
             state: Mutex::new(WorldState {
+                simulated: None,
                 now: parse_iso(fixtures::NOW).unwrap(),
                 config_file: config_file(),
                 errors: HashMap::new(),

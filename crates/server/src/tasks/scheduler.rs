@@ -244,7 +244,9 @@ async fn mark_review_request_merged(deps: &Deps, task_id: &str) -> anyhow::Resul
             }
         }
         if let Some(task) = book.edit(task_id) {
-            task.phase = phase_after_merge(task);
+            if task.phase != TaskPhase::Paused {
+                task.phase = phase_after_merge(task);
+            }
             task.merged_at = Some(iso(now));
             task.approval = None;
             task.release_candidate = None;
@@ -987,6 +989,10 @@ async fn pin_approval(
     let was_revoked = deps.store.transact(|book| {
         let Some(live) = book.get(&task.id) else { return false };
         if live.approval.is_none() || live.approval_cancelled_at != task.approval_cancelled_at {
+            if let Some(live) = book.edit(&task.id) {
+                live.approval = None;
+                live.approval_cancelled_at = Some(iso(now));
+            }
             return true;
         }
         if let Some(approval) = book.edit(&task.id).and_then(|task| task.approval.as_mut()) {
@@ -1199,6 +1205,7 @@ async fn land_next_member(
             repo_forge.forge.get_review_request(repo_forge.name(), linked_review_request_id(&task)?).await?;
         let Some(task) = deps.store.get(task_id).filter(can_merge_now) else { return Ok(None) };
         let (stack, _) = stack_context_for(deps, repo_forge, &task, &HashMap::new()).await?;
+        let Some(task) = deps.store.get(task_id).filter(can_merge_now) else { return Ok(None) };
         let facts = TaskFacts { deps, repo_forge, task: &task };
         let decision = decide(&task, Some(&review_request), &stack, &facts).await?;
         if decision == TaskDecision::Merge {
@@ -1368,6 +1375,7 @@ async fn advance_linked_task(
 
     let Some(task) = deps.store.get(task_id) else { return Ok(()) };
     let (stack, parent_head_sha) = stack_context_for(deps, repo_forge, &task, &pass.settled_heads).await?;
+    let Some(task) = deps.store.get(task_id).filter(is_awaiting_decision) else { return Ok(()) };
     let facts = TaskFacts { deps, repo_forge, task: &task };
     let decision = decide(&task, Some(&review_request), &stack, &facts).await?;
     if !restack_needs_agent(&task) && decision.reached_approval_stage() {
