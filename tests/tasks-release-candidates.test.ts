@@ -1,8 +1,8 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import type { ReleaseState, Task } from "./helpers/protocol.js";
-import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
-import { makeTask } from "./helpers/task-fixture.js";
+import type { ReleaseState, Task } from "./helpers/protocol.ts";
+import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
+import { makeTask } from "./helpers/task-fixture.ts";
 
 const RELEASE_COOLDOWN_MS = 15 * 60 * 1000;
 const LONG_AGO = "2026-02-04T00:00:00.000Z";

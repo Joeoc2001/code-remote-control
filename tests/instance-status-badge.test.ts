@@ -1,8 +1,8 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import type { InstanceStatus } from "./helpers/protocol.js";
-import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
-import { makeContainer } from "./helpers/container-fixture.js";
+import type { InstanceStatus } from "./helpers/protocol.ts";
+import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
+import { makeContainer } from "./helpers/container-fixture.ts";
 
 const UPDATED_AT = "2026-08-30T10:00:00.000Z";
 

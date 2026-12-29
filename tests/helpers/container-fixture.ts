@@ -1,4 +1,4 @@
-import type { ManagedContainer } from "./protocol.js";
+import type { ManagedContainer } from "./protocol.ts";
 
 export function makeContainer(id: string, createdAt: string, status = "running"): ManagedContainer {
   return {

@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { request, type IncomingMessage } from "node:http";
 import { Duplex, PassThrough } from "node:stream";
-import type { ClientMessage, ServerMessage, TerminalSize } from "./helpers/protocol.js";
-import { startUiStub, type StreamSources, type UiStub } from "./helpers/ui-stub.js";
+import type { ClientMessage, ServerMessage, TerminalSize } from "./helpers/protocol.ts";
+import { startUiStub, type StreamSources, type UiStub } from "./helpers/ui-stub.ts";
 
 const MAX_UNACKNOWLEDGED_CHUNKS = 32;
 const ACCESS_TOKEN = "s3cret";

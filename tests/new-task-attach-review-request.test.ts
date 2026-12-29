@@ -6,9 +6,9 @@ import type {
   CreateTaskFromReviewRequestRequest,
   RepoReviewRequest,
   RepoWorkItem,
-} from "./helpers/protocol.js";
-import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
-import { makeTask } from "./helpers/task-fixture.js";
+} from "./helpers/protocol.ts";
+import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
+import { makeTask } from "./helpers/task-fixture.ts";
 
 function workItem(number: number): RepoWorkItem {
   return {

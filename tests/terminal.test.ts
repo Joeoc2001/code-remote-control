@@ -5,9 +5,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "playwright";
-import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
-import { makeContainer } from "./helpers/container-fixture.js";
-import { attachTmux } from "./helpers/tmux-terminal.js";
+import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
+import { makeContainer } from "./helpers/container-fixture.ts";
+import { attachTmux } from "./helpers/tmux-terminal.ts";
 
 const CONTAINER_ID = "d".repeat(64);
 const SESSION = "crc-browser-test";

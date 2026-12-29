@@ -1,4 +1,4 @@
-import type { Task, TaskPhase } from "./protocol.js";
+import type { Task, TaskPhase } from "./protocol.ts";
 
 export function makeTask(id: string, phase: TaskPhase, createdAt: string): Task {
   return {

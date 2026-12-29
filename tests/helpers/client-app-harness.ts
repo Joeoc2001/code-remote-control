@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { chromium, type Browser } from "playwright";
-import { TASK_STEPS, type AppEvents, type ConfigSummary, type ConfigTemplate, type Task, type TaskStep } from "./protocol.js";
-import { repoRoot, startUiStub, type ConnectionRecord, type StreamSources, type UiStub } from "./ui-stub.js";
+import { TASK_STEPS, type AppEvents, type ConfigSummary, type ConfigTemplate, type Task, type TaskStep } from "./protocol.ts";
+import { repoRoot, startUiStub, type ConnectionRecord, type StreamSources, type UiStub } from "./ui-stub.ts";
 
 const clientDist = process.env.CRC_CLIENT_DIST ?? join(repoRoot, "crates/client/dist");
 
