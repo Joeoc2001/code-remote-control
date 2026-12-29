@@ -12,6 +12,7 @@ console_error_panic_hook = "0.1"
 crc-protocol = { workspace = true }
 futures = { version = "0.3", default-features = false, features = ["alloc", "async-await"] }
 gloo-events = "0.3"
+gloo-net = { version = "0.6", default-features = false, features = ["http", "json"] }
 gloo-timers = "0.4"
 js-sys = "0.3"
 leptos = { version = "0.8", features = ["csr"] }
@@ -28,16 +29,13 @@ web-sys = { version = "0.3", features = [
   "Document",
   "Element",
   "FontFaceSet",
-  "Headers",
   "HtmlDocument",
   "HtmlInputElement",
   "Location",
-  "RequestInit",
+  "Request",
   "ResizeObserver",
-  "Response",
   "ScrollBehavior",
   "ScrollIntoViewOptions",
   "ScrollLogicalPosition",
-  "UrlSearchParams",
   "Window",
 ] }
