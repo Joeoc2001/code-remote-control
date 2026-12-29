@@ -7,8 +7,8 @@ import { makeContainer } from "./helpers/container-fixture.js";
 const UPDATED_AT = "2026-08-30T10:00:00.000Z";
 
 const CASES: Array<{ id: string; createdAt: string; status: InstanceStatus; label: string; colour: string }> = [
-  { id: "aaaa000000000000", createdAt: "2026-08-30T09:06:00.000Z", status: { state: "working", updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT }, label: "Working", colour: "sky" },
-  { id: "bbbb000000000000", createdAt: "2026-08-30T09:05:00.000Z", status: { state: "waiting", updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT }, label: "Waiting", colour: "amber" },
+  { id: "aaaa000000000000", createdAt: "2026-08-30T09:06:00.000Z", status: { state: "working", updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT }, label: "Working", colour: "info" },
+  { id: "bbbb000000000000", createdAt: "2026-08-30T09:05:00.000Z", status: { state: "waiting", updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT }, label: "Waiting", colour: "warning" },
   {
     id: "cccc000000000000",
     createdAt: "2026-08-30T09:04:00.000Z",
@@ -21,9 +21,9 @@ const CASES: Array<{ id: string; createdAt: string; status: InstanceStatus; labe
       updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT,
     },
     label: "Waiting on background tasks",
-    colour: "violet",
+    colour: "secondary",
   },
-  { id: "dddd000000000000", createdAt: "2026-08-30T09:03:00.000Z", status: { state: "finished", updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT }, label: "Finished", colour: "emerald" },
+  { id: "dddd000000000000", createdAt: "2026-08-30T09:03:00.000Z", status: { state: "finished", updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT }, label: "Finished", colour: "success" },
 ];
 
 const BACKGROUND_CASES: Array<{ id: string; createdAt: string; status: InstanceStatus; label: string }> = [
@@ -145,8 +145,7 @@ describe("instance status badge", () => {
       const badge = await badgeFor(entry.id);
 
       assert.equal(badge.text, entry.label);
-      assert.match(badge.className, new RegExp(`bg-${entry.colour}-500/10`));
-      assert.match(badge.className, new RegExp(`text-${entry.colour}-300`));
+      assert.match(badge.className, new RegExp(`\\bbadge-${entry.colour}\\b`));
     });
   }
 
@@ -183,7 +182,7 @@ describe("instance status badge", () => {
       const badge = await badgeFor(entry.id);
 
       assert.equal(badge.text, entry.label);
-      assert.match(badge.className, /bg-violet-500\/10/);
+      assert.match(badge.className, /\bbadge-secondary\b/);
       assert.match(badge.title, new RegExp(`^${entry.label} since `));
     });
   }

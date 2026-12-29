@@ -39,11 +39,11 @@ pub fn ConfigStepGrid(
             current.with(|current| known_names.with(|known| !known.contains(current)).then(|| current.clone()))
         });
         view! {
-            <label class="text-xs text-slate-400">
+            <label class="text-xs text-base-content/60">
                 {step_label(step)}
                 <select
                     on:change:target=move |event| on_change.run((step, event.target().value()))
-                    class="mt-1 w-full bg-slate-800 border border-slate-700 text-slate-100 rounded-lg px-2 py-1.5 text-sm"
+                    class="select mt-1 w-full text-base-content"
                 >
                     {move || {
                         missing
@@ -62,7 +62,7 @@ pub fn ConfigStepGrid(
         }
     };
     view! {
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 border border-slate-700 rounded-lg p-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 rounded-box border border-base-content/20 p-3">
             <For each=move || steps.get() key=|step| *step children=step_select />
         </div>
     }
@@ -77,15 +77,15 @@ fn CustomConfigPicker(
     let base = Memo::new(move |_| picker.with(|picker| picker.config_name.clone()));
     let customised = Memo::new(move |_| picker.with(|picker| picker.customised));
     view! {
-        <div class="mt-2 border-l-2 border-slate-700 pl-3">
+        <div class="mt-2 border-l-2 border-base-content/20 pl-3">
             <div>
-                <label class="block text-sm font-medium text-slate-300 mb-1">
+                <label class="block text-sm font-medium mb-1">
                     "Base for every step"
                     <select
                         on:change:target=move |event| {
                             picker.update(|picker| picker.config_name = event.target().value());
                         }
-                        class="mt-1 w-full bg-slate-800 border border-slate-700 text-slate-100 rounded-lg px-3 py-2 text-sm font-normal"
+                        class="select mt-1 w-full text-base-content"
                     >
                         <ConfigOptions configs=configs current=base />
                     </select>
@@ -93,7 +93,7 @@ fn CustomConfigPicker(
                 <button
                     type="button"
                     on:click=move |_| picker.update(|picker| picker.customised = !picker.customised)
-                    class="mt-2 text-xs text-slate-400 hover:text-slate-100"
+                    class="btn btn-ghost btn-xs mt-2"
                 >
                     {move || if customised.get() { "▾ Customise per step" } else { "▸ Customise per step" }}
                 </button>
@@ -169,11 +169,11 @@ pub fn ConfigTemplatePicker(
 
     view! {
         <div>
-            <label class="block text-sm font-medium text-slate-300 mb-1">
+            <label class="block text-sm font-medium mb-1">
                 "Configuration"
                 <select
                     on:change:target=move |event| select(event.target().value())
-                    class="mt-1 w-full bg-slate-800 border border-slate-700 text-slate-100 rounded-lg px-3 py-2 text-sm font-normal"
+                    class="select mt-1 w-full text-base-content"
                 >
                     <optgroup label="Built-in">
                         <For each=move || built_ins.get() key=Clone::clone let:option>
@@ -195,7 +195,7 @@ pub fn ConfigTemplatePicker(
                     .get()
                     .map(|summary| {
                         view! {
-                            <p class="mt-1 text-xs text-slate-400 break-words" data-testid="template-summary">
+                            <p class="mt-1 text-xs text-base-content/60 break-words" data-testid="template-summary">
                                 {summary}
                             </p>
                         }

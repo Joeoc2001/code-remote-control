@@ -6,11 +6,11 @@ use crate::browser::{format_timestamp, keep_until_cleanup};
 use crate::collation::locale_compare;
 use crate::components::config_picker::ConfigTemplatePicker;
 use crate::components::confirm_delete::ConfirmDeleteModal;
-use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, PageSpinner, StaleNotice};
+use crate::components::feedback::{EmptyState, ErrorAlert, Spinner};
+use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, StaleNotice};
 use crate::components::repo_picker::{RepoPicker, SourceTag};
 use crate::components::stored_config::{
-    AvailableConfigs, ROW_DELETE_BUTTON_CLASS, RowError, StoredConfigEditor, StoredSwitch, use_config_choice,
-    use_stored_config_picker,
+    AvailableConfigs, StoredConfigEditor, StoredSwitch, use_config_choice, use_stored_config_picker,
 };
 use crate::config_choice::{ConfigPickerState, default_config_picker, describe_config};
 use crate::hooks::{LoadState, Submission, item_by_key, upsert_by_id, use_highlighted_id, use_page_load};
@@ -51,19 +51,16 @@ fn WatchedRepoRow(
             Ok(())
         });
     };
-    let border = {
+    let is_highlighted = {
         let id = id.clone();
-        move || {
-            let is_highlighted = highlighted.with(|highlighted| highlighted.as_ref() == Some(&id));
-            if is_highlighted { "border-indigo-500" } else { "border-slate-800/80" }
-        }
+        move || highlighted.with(|highlighted| highlighted.as_ref() == Some(&id))
     };
     let pending = move || {
         watch.with(describe_pending).map(|pending| {
             view! {
-                <dt class="text-slate-500">"Waiting"</dt>
+                <dt class="text-base-content/60">"Waiting"</dt>
                 <dd
-                    class="text-slate-300 break-words"
+                    class="break-words"
                     data-testid="pending"
                     title="A task starts once the PR/MR has settled and no existing task could turn out to own it"
                 >
@@ -77,10 +74,11 @@ fn WatchedRepoRow(
         <article
             id=id
             aria-label=label
-            class=move || format!("rounded-xl border bg-slate-900/70 p-4 flex flex-col gap-3 {}", border())
+            data-highlighted=move || is_highlighted().then_some("")
+            class="card card-border bg-base-200 p-4 gap-3 data-highlighted:border-primary"
         >
             <div class="flex items-start justify-between gap-3">
-                <h2 class="min-w-0 break-words text-sm font-semibold text-slate-100">
+                <h2 class="min-w-0 break-words text-sm font-semibold">
                     <SourceTag source=repo_source />
                     {repo_full_name}
                 </h2>
@@ -98,12 +96,12 @@ fn WatchedRepoRow(
                 />
             </div>
             <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-                <dt class="text-slate-500">"Configuration"</dt>
-                <dd class="text-slate-300 break-words" data-testid="stored-config">
+                <dt class="text-base-content/60">"Configuration"</dt>
+                <dd class="break-words" data-testid="stored-config">
                     {move || stored.with(|stored| describe_config(stored.as_ref()))}
                 </dd>
-                <dt class="text-slate-500">"Last checked"</dt>
-                <dd class="text-slate-300">
+                <dt class="text-base-content/60">"Last checked"</dt>
+                <dd class="">
                     {move || {
                         watch.with(|watch| watch.last_checked_at.as_deref().map_or("Never".to_owned(), format_timestamp))
                     }}
@@ -111,10 +109,10 @@ fn WatchedRepoRow(
                 {pending}
             </dl>
             <Show when=move || paused.get()>
-                <p class="text-xs text-slate-400">"PRs/MRs opened while paused get a task when you unpause."</p>
+                <p class="text-xs text-base-content/60">"PRs/MRs opened while paused get a task when you unpause."</p>
             </Show>
-            <RowError error=Signal::derive(move || watch.with(|watch| watch.error.clone())) role=None />
-            <RowError error=submission.error role=Some("alert") />
+            <ErrorAlert error=Signal::derive(move || watch.with(|watch| watch.error.clone())) />
+            <ErrorAlert error=submission.error role="alert" />
             <StoredConfigEditor
                 available=available
                 picker=picker
@@ -127,7 +125,7 @@ fn WatchedRepoRow(
                     type="button"
                     on:click=move |_| on_delete.run(watch.get_untracked())
                     disabled=submission.busy
-                    class=ROW_DELETE_BUTTON_CLASS
+                    class="btn btn-soft btn-error btn-sm"
                 >
                     "Stop watching"
                 </button>
@@ -174,9 +172,9 @@ fn WatchRepoForm(
     view! {
         <section
             aria-label="Watch a repository"
-            class="rounded-2xl border border-slate-800 bg-slate-900/50 p-4 space-y-3"
+            class="card card-border bg-base-200 p-4 gap-3"
         >
-            <p class="text-sm text-slate-400">
+            <p class="text-sm text-base-content/60">
                 "Every PR/MR opened in a watched repository from now on gets its own task, unless a task already holds it. PRs/MRs from forks are skipped."
             </p>
             <RepoPicker repos=repos selected=selected_repo />
@@ -186,21 +184,10 @@ fn WatchRepoForm(
                 steps=Signal::stored(TASK_STEPS.to_vec())
                 picker=picker
             />
-            {move || {
-                submission
-                    .error
-                    .get()
-                    .map(|error| {
-                        view! {
-                            <p role="alert" class="text-xs text-rose-300 break-words">
-                                {error}
-                            </p>
-                        }
-                    })
-            }}
+            <ErrorAlert error=submission.error role="alert" />
             <div class="flex items-center justify-end gap-3">
                 <Show when=move || already_watched.get()>
-                    <p class="text-xs text-slate-400">"This repository is already watched."</p>
+                    <p class="text-xs text-base-content/60">"This repository is already watched."</p>
                 </Show>
                 <button
                     type="button"
@@ -209,7 +196,7 @@ fn WatchRepoForm(
                         submission.busy.get() || selected_repo.with(Option::is_none) || choice.with(Option::is_none)
                             || already_watched.get()
                     }
-                    class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                    class="btn btn-primary btn-sm"
                 >
                     "Watch repository"
                 </button>
@@ -291,13 +278,13 @@ pub fn WatchedRepos() -> impl IntoView {
     let state = Memo::new(move |_| page.state());
 
     view! {
-        <div class="min-h-screen bg-slate-950 text-slate-100">
+        <div class="min-h-screen">
             <Header />
             <ConnectionBanner />
             <main class="max-w-7xl mx-auto px-4 py-8 space-y-6">
                 <StaleNotice page=page />
                 {move || match state.get() {
-                    LoadState::Loading => view! { <PageSpinner /> }.into_any(),
+                    LoadState::Loading => view! { <Spinner /> }.into_any(),
                     LoadState::Failed(message) => {
                         view! { <PageError message=message on_retry=page.load /> }.into_any()
                     }
@@ -314,10 +301,7 @@ pub fn WatchedRepos() -> impl IntoView {
                                 when=move || sorted_ids.with(|ids| !ids.is_empty())
                                 fallback=|| {
                                     view! {
-                                        <div class="text-center py-24 rounded-2xl border border-slate-800 bg-slate-900/50 text-slate-400">
-                                            <p class="text-lg text-slate-200">"No watched repositories yet"</p>
-                                            <p class="mt-2 text-sm">"Pick a repository and a configuration above."</p>
-                                        </div>
+                                        <EmptyState title="No watched repositories yet">"Pick a repository and a configuration above."</EmptyState>
                                     }
                                 }
                             >

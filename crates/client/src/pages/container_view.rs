@@ -9,6 +9,7 @@ use crate::api;
 use crate::browser::confirm;
 use crate::components::badges::InstanceStatusBadge;
 use crate::components::container_card::{TrashIcon, short_name};
+use crate::components::feedback::Spinner;
 use crate::components::link::Link;
 use crate::components::terminal::Terminal;
 use crate::hooks::{every_while_visible, use_polled_container_data};
@@ -47,7 +48,7 @@ fn provider_name(provider: ForgeProvider) -> &'static str {
 fn Fact(label: &'static str, #[prop(into)] value: String) -> impl IntoView {
     view! {
         <span>
-            <span class="text-slate-400">{label}</span>
+            <span class="text-base-content/60">{label}</span>
             " "
             {value}
         </span>
@@ -57,7 +58,7 @@ fn Fact(label: &'static str, #[prop(into)] value: String) -> impl IntoView {
 fn external_link(url: Option<String>, label: &'static str) -> impl IntoView {
     url.filter(|url| !url.is_empty()).map(|url| {
         view! {
-            <a class="text-slate-300 hover:text-slate-100" href=url target="_blank" rel="noreferrer">
+            <a class="link" href=url target="_blank" rel="noreferrer">
                 {label}
             </a>
         }
@@ -83,19 +84,19 @@ fn metadata(container: ManagedContainer, status: Option<ContainerCodeStatus>, er
             <Fact label="Repo:" value=or_dash(field(repo_name)) />
             <Fact label="Branch:" value=or_dash(field(|status| Some(status.branch.clone()))) />
             <span>
-                <span class="text-slate-400">"Commit:"</span>
+                <span class="text-base-content/60">"Commit:"</span>
                 " "
                 <span class="font-mono text-xs">{commit}</span>
             </span>
             <Fact label="PR / MR:" value=review_request.unwrap_or_else(|| "No active PR/MR".to_owned()) />
             <Fact label="Pipeline:" value=pipeline.unwrap_or_else(|| "No pipeline data".to_owned()) />
         </div>
-        <div class="max-w-7xl mx-auto px-4 pb-3 text-xs text-slate-400 flex flex-wrap gap-x-4 gap-y-1">
+        <div class="max-w-7xl mx-auto px-4 pb-3 text-xs text-base-content/60 flex flex-wrap gap-x-4 gap-y-1">
             <span>{format!("Provider: {}", or_dash(provider))}</span>
             {external_link(review_request_url, "Open PR/MR")}
             {external_link(pipeline_url, "Open Pipeline")}
-            {error.map(|error| view! { <span class="text-amber-300">{error}</span> })}
-            {warning.map(|warning| view! { <span class="text-amber-300 truncate">{warning}</span> })}
+            {error.map(|error| view! { <span class="text-warning">{error}</span> })}
+            {warning.map(|warning| view! { <span class="text-warning truncate">{warning}</span> })}
         </div>
     }
 }
@@ -217,10 +218,10 @@ pub fn ContainerView() -> impl IntoView {
     let delete_label = move || if killing.get() { "Deleting container" } else { "Delete container" };
 
     view! {
-        <div class="h-screen flex flex-col bg-slate-950 text-slate-100">
-            <header class="shrink-0 border-b border-slate-800 bg-slate-950/80 backdrop-blur">
+        <div class="h-screen flex flex-col">
+            <header class="shrink-0 border-b border-base-content/10 bg-base-200">
                 <div class="max-w-7xl mx-auto px-4 py-3 flex items-center gap-4">
-                    <Link to="/" attr:class="text-slate-400 hover:text-slate-100 transition-colors">
+                    <Link to="/" attr:class="link link-hover shrink-0 text-sm">
                         "← Back"
                     </Link>
                     <h1 class="flex-1 truncate text-xl font-semibold">{title}</h1>
@@ -232,7 +233,7 @@ pub fn ContainerView() -> impl IntoView {
                                     type="button"
                                     on:click=delete_container.clone()
                                     disabled=killing
-                                    class="inline-flex h-8 w-8 items-center justify-center rounded-md border border-rose-900/80 text-rose-300 hover:text-rose-100 hover:bg-rose-500/20 transition-colors disabled:opacity-50"
+                                    class="btn btn-soft btn-error btn-sm btn-square"
                                     title=delete_label
                                     aria-label=delete_label
                                 >
@@ -241,7 +242,7 @@ pub fn ContainerView() -> impl IntoView {
                                 <button
                                     type="button"
                                     on:click=move |_| metadata_open.update(|open| *open = !*open)
-                                    class="inline-flex items-center gap-2 rounded-md border border-slate-700 px-3 py-1.5 text-xs font-medium uppercase tracking-wide text-slate-300 hover:border-slate-500 hover:text-slate-100 transition-colors"
+                                    class="btn btn-soft btn-sm"
                                 >
                                     {move || if metadata_open.get() { "Hide metadata" } else { "Show metadata" }}
                                     <span>{move || if metadata_open.get() { "v" } else { ">" }}</span>
@@ -253,7 +254,7 @@ pub fn ContainerView() -> impl IntoView {
                                     .map(|review_request| {
                                         view! {
                                             <a
-                                                class="text-xs text-sky-300 hover:text-sky-200"
+                                                class="link text-xs"
                                                 href=review_request.url
                                                 target="_blank"
                                                 rel="noreferrer"
@@ -271,7 +272,7 @@ pub fn ContainerView() -> impl IntoView {
                 PageState::Loading => {
                     view! {
                         <div class="flex-1 flex items-center justify-center">
-                            <div class="animate-spin h-8 w-8 border-2 border-slate-500 border-t-transparent rounded-full"></div>
+                            <Spinner />
                         </div>
                     }
                         .into_any()
@@ -279,14 +280,14 @@ pub fn ContainerView() -> impl IntoView {
                 PageState::Unavailable(message) => {
                     view! {
                         <div class="flex-1 flex items-center justify-center">
-                            <p class="text-rose-300 text-lg">{message}</p>
+                            <p class="text-lg text-error">{message}</p>
                         </div>
                     }
                         .into_any()
                 }
                 PageState::Attached(container_id) => {
                     view! {
-                        <section class="shrink-0 border-b border-slate-800 bg-slate-950/70">
+                        <section class="shrink-0 border-b border-base-content/10 bg-base-200">
                             {move || {
                                 container
                                     .get()

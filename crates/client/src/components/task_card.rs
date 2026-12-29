@@ -5,14 +5,13 @@ use leptos::task::spawn_local;
 use crate::api::{self, TaskChange};
 use crate::browser::confirm;
 use crate::components::badges::{
-    ApprovedCheck, PlainPill, QuickPromptBadge, ReleaseCandidateBadge, ReleaseStateBadge, ReviewRequestBadge,
-    TaskPhaseBadge, WatchedRepoBadge, WorkItemBadge,
+    ApprovedCheck, Badge, QuickPromptBadge, ReleaseCandidateBadge, ReleaseStateBadge, ReviewRequestBadge,
+    TaskPhaseBadge, Tone, WatchedRepoBadge, WorkItemBadge,
 };
 use crate::components::container_card::CardLink;
+use crate::components::feedback::ErrorAlert;
 use crate::components::link::Link;
 use crate::task_text::{review_request_state, step_label, task_title, task_work_item};
-
-const ACTION_BUTTON_CLASS: &str = "px-2.5 py-1 text-xs text-slate-300 hover:text-slate-100 border border-slate-700 hover:bg-slate-800 rounded-md transition-colors disabled:opacity-50";
 
 #[component]
 pub fn TaskOriginBadges(#[prop(into)] task: Signal<Task>) -> impl IntoView {
@@ -34,7 +33,7 @@ pub fn TaskProgressBadges(#[prop(into)] task: Signal<Task>) -> impl IntoView {
         })
     });
     view! {
-        {move || active_step.get().map(|step| view! { <PlainPill label=step_label(step) /> })}
+        {move || active_step.get().map(|step| view! { <Badge tone=Tone::Neutral>{step_label(step)}</Badge> })}
         {move || work_item.get().map(|link| view! { <WorkItemBadge link=link /> })}
         {move || {
             review_request
@@ -105,7 +104,7 @@ pub fn TaskCard(
     let action = move |shown: Signal<bool>, label: Signal<&'static str>, requested: TaskChange| {
         view! {
             <Show when=move || shown.get()>
-                <button on:click=move |_| change(requested) disabled=busy class=ACTION_BUTTON_CLASS>
+                <button on:click=move |_| change(requested) disabled=busy class="btn btn-soft btn-sm">
                     {move || label.get()}
                 </button>
             </Show>
@@ -119,16 +118,16 @@ pub fn TaskCard(
     view! {
         <CardLink
             to=format!("/tasks/{id}")
-            class="relative cursor-pointer rounded-2xl border border-slate-800/80 bg-slate-900/70 p-5 shadow-[0_18px_45px_-28px_rgba(0,0,0,0.9)] backdrop-blur-sm flex flex-col gap-3 transition-colors hover:border-slate-600/80"
+            class="card card-border cursor-pointer bg-base-200 p-5 transition-colors hover:border-base-content/30 gap-3"
         >
             <div class="min-w-0">
                 <div class="flex items-center gap-2">
-                    <h3 class="min-w-0 text-slate-100 font-semibold truncate" title=title>
+                    <h3 class="min-w-0 font-semibold truncate" title=title>
                         {title}
                     </h3>
                     <ApprovedCheck task=task />
                 </div>
-                <p class="text-slate-400 text-sm mt-1 truncate" title=repo_name>
+                <p class="text-base-content/60 text-sm mt-1 truncate" title=repo_name>
                     {repo_name}
                 </p>
             </div>
@@ -141,29 +140,18 @@ pub fn TaskCard(
                 <TaskOriginBadges task=task />
                 {move || {
                     let completed = completed_stages.get();
-                    (completed > 0).then(|| view! { <PlainPill label=format!("Stage {}", completed + 1) /> })
+                    (completed > 0).then(|| view! { <Badge tone=Tone::Neutral>{format!("Stage {}", completed + 1)}</Badge> })
                 }}
                 <TaskProgressBadges task=task />
             </div>
-            {move || {
-                error
-                    .get()
-                    .filter(|error| !error.is_empty())
-                    .map(|error| {
-                        view! {
-                            <p class="text-xs text-rose-300 bg-rose-900/20 border border-rose-800 rounded-lg px-2.5 py-1.5 break-words">
-                                {error}
-                            </p>
-                        }
-                    })
-            }}
+            <ErrorAlert error=error />
             <div class="flex flex-wrap items-center gap-2" on:click=|event| event.stop_propagation()>
                 {move || {
                     container_id
                         .get()
                         .map(|id| {
                             view! {
-                                <Link to=format!("/view/{id}") attr:class=ACTION_BUTTON_CLASS>
+                                <Link to=format!("/view/{id}") attr:class="btn btn-soft btn-sm">
                                     "Terminal"
                                 </Link>
                             }
@@ -173,14 +161,14 @@ pub fn TaskCard(
                 {action(can_resume, resume_label, TaskChange::Resume)}
                 {action(has_held_container.into(), Signal::stored("Discard & retry"), TaskChange::DiscardAndResume)}
                 <Show when=move || is_candidate.get()>
-                    <button on:click=remove_from_release disabled=busy class=ACTION_BUTTON_CLASS>
+                    <button on:click=remove_from_release disabled=busy class="btn btn-soft btn-sm">
                         "Remove from release"
                     </button>
                 </Show>
                 <button
                     on:click=delete
                     disabled=busy
-                    class="px-2.5 py-1 text-xs text-rose-300 hover:text-rose-100 border border-rose-900/80 hover:bg-rose-500/20 rounded-md transition-colors disabled:opacity-50"
+                    class="btn btn-soft btn-error btn-sm"
                 >
                     "Delete"
                 </button>

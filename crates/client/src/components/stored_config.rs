@@ -4,9 +4,6 @@ use leptos::prelude::*;
 use crate::components::config_picker::ConfigTemplatePicker;
 use crate::config_choice::{ConfigPickerState, config_choice, config_picker_for};
 
-pub const ROW_BUTTON_CLASS: &str = "px-2.5 py-1 text-xs text-slate-300 hover:text-slate-100 border border-slate-700 hover:bg-slate-800 rounded-md transition-colors disabled:opacity-50";
-pub const ROW_DELETE_BUTTON_CLASS: &str = "px-2.5 py-1 text-xs text-rose-300 hover:text-rose-100 border border-rose-900/80 hover:bg-rose-500/20 rounded-md transition-colors disabled:opacity-50";
-
 #[derive(Clone, Copy)]
 pub struct AvailableConfigs {
     pub configs: RwSignal<Vec<ConfigSummary>>,
@@ -53,7 +50,7 @@ pub fn StoredConfigEditor(
     };
     view! {
         <details>
-            <summary class="cursor-pointer text-xs text-slate-400 hover:text-slate-200">"Edit configuration"</summary>
+            <summary class="cursor-pointer text-xs text-base-content/60 hover:text-base-content">"Edit configuration"</summary>
             <div class="mt-2 space-y-2">
                 <ConfigTemplatePicker
                     configs=available.configs
@@ -65,7 +62,7 @@ pub fn StoredConfigEditor(
                     type="button"
                     on:click=save
                     disabled=move || busy.get() || choice.with(Option::is_none)
-                    class=ROW_BUTTON_CLASS
+                    class="btn btn-soft btn-sm"
                 >
                     "Save configuration"
                 </button>
@@ -83,7 +80,7 @@ pub fn StoredSwitch(
     on_toggle: Callback<()>,
 ) -> impl IntoView {
     view! {
-        <label class="flex shrink-0 items-center gap-2 text-xs text-slate-300 cursor-pointer">
+        <label class="flex shrink-0 items-center gap-2 text-xs cursor-pointer">
             <input
                 type="checkbox"
                 role="switch"
@@ -94,25 +91,9 @@ pub fn StoredSwitch(
                     event.target().set_checked(checked.get_untracked());
                     on_toggle.run(());
                 }
-                class="accent-indigo-500"
+                class="toggle toggle-primary toggle-sm"
             />
             {label}
         </label>
-    }
-}
-
-#[component]
-pub fn RowError(#[prop(into)] error: Signal<Option<String>>, role: Option<&'static str>) -> impl IntoView {
-    move || {
-        error.get().filter(|error| !error.is_empty()).map(|error| {
-            view! {
-                <p
-                    role=role
-                    class="text-xs text-rose-300 bg-rose-900/20 border border-rose-800 rounded-lg px-2.5 py-1.5 break-words"
-                >
-                    {error}
-                </p>
-            }
-        })
     }
 }

@@ -219,7 +219,7 @@ describe("Watched page", () => {
       const page = await harness.browser.newPage();
       page.setDefaultTimeout(10_000);
       try {
-        await installBackend(page, [makeWatch("a")]);
+        await installBackend(page, [makeWatch("a"), makeWatch("b", { repoFullName: "example/other" })]);
         await page.goto(`${harness.origin}${path}`, { waitUntil: "networkidle" });
         await page.getByRole("heading", { name: "PR #12 feature" }).waitFor();
         if (path !== "/tasks") {
@@ -231,7 +231,10 @@ describe("Watched page", () => {
         await page.locator("main").getByRole("link", { name: "Watched", exact: true }).click();
         await page.waitForURL((url) => url.pathname === "/watched-repos" && url.hash === "#a");
         await row(page, "example/repo").waitFor();
-        assert.match((await row(page, "example/repo").getAttribute("class"))!, /border-indigo-500/);
+        assert.deepEqual(
+          await page.locator("article[data-highlighted]").evaluateAll((rows) => rows.map((highlighted) => highlighted.id)),
+          ["a"],
+        );
       } finally {
         await page.close();
       }

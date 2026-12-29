@@ -5,8 +5,9 @@ use leptos_router::hooks::use_params_map;
 
 use crate::api::{self, TaskChange};
 use crate::browser::{clock_time, confirm, format_timestamp, keep_until_cleanup, now};
-use crate::components::badges::{ApprovedCheck, ReviewRequestBadge, StatusPill, TaskPhaseBadge};
-use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, PageSpinner, PanelSpinner, StaleNotice};
+use crate::components::badges::{ApprovedCheck, Badge, ReviewRequestBadge, StatusBadge, TaskPhaseBadge, Tone};
+use crate::components::feedback::{Alert, AlertTone, ErrorAlert, Spinner};
+use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, StaleNotice};
 use crate::components::link::{Link, use_go_to};
 use crate::components::task_card::{TaskOriginBadges, TaskProgressBadges, resume_label};
 use crate::durations::{format_duration, format_time_ago};
@@ -15,47 +16,26 @@ use crate::realtime::subscribe_to_events;
 use crate::release_chain_text::{RELEASE_COOLDOWN_MINUTES, task_cooldown_text};
 use crate::task_text::{step_label, task_title};
 
-const ACTION_BUTTON_CLASS: &str = "px-3 py-1.5 text-sm text-slate-300 hover:text-slate-100 border border-slate-700 hover:bg-slate-800 rounded-lg transition-colors disabled:opacity-50";
-const SMALL_BUTTON_CLASS: &str = "px-2.5 py-1 text-xs text-slate-300 hover:text-slate-100 border border-slate-700 hover:bg-slate-800 rounded-md transition-colors";
-const SUMMARY_BUTTON_CLASS: &str = "ml-auto px-2.5 py-1 text-xs text-slate-300 hover:text-slate-100 border border-slate-700 hover:bg-slate-800 rounded-md transition-colors disabled:opacity-50";
-
 #[component]
 fn SourceText(text: String) -> impl IntoView {
     view! {
-        <pre class="mt-3 max-h-48 overflow-auto rounded-lg bg-slate-950 border border-slate-800 p-3 text-xs text-slate-300 whitespace-pre-wrap break-words">
+        <pre class="max-h-48 overflow-auto rounded-box bg-base-300 p-3 text-xs whitespace-pre-wrap break-words">
             {text}
         </pre>
     }
 }
 
-fn chip(label: &'static str, colours: &'static str, title: Option<String>) -> impl IntoView {
-    view! {
-        <span
-            class=format!(
-                "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide {colours}",
-            )
-            title=title
-        >
-            {label}
-        </span>
-    }
-}
-
 fn materiality_chip(is_material: bool) -> impl IntoView {
-    let (label, colours, title) = if is_material {
-        (
-            "Material",
-            "border-amber-800/80 bg-amber-500/10 text-amber-300",
-            "The agent reported a material change, which cancels any approval stored in CRC",
-        )
+    let (label, tone, title) = if is_material {
+        ("Material", Tone::Warning, "The agent reported a material change, which cancels any approval stored in CRC")
     } else {
         (
             "Not material",
-            "border-slate-700/80 bg-slate-800/60 text-slate-300",
+            Tone::Neutral,
             "The agent reported a non-material change, so any approval stored in CRC carries over",
         )
     };
-    chip(label, colours, Some(title.to_owned()))
+    view! { <Badge tone=tone title=title>{label}</Badge> }
 }
 
 fn closure_notice_chip(notice: ClosureNotice) -> impl IntoView {
@@ -68,7 +48,7 @@ fn closure_notice_chip(notice: ClosureNotice) -> impl IntoView {
         "The agent was told at {} what the forge reported: its PR/MR {outcome} the issue when merged",
         format_timestamp(&notice.sent_at)
     );
-    chip(label, "border-sky-800/80 bg-sky-500/10 text-sky-300", Some(title))
+    view! { <Badge tone=Tone::Info title=title>{label}</Badge> }
 }
 
 fn poke_summary(attempt: &TaskAttempt) -> Option<impl IntoView + use<>> {
@@ -76,7 +56,7 @@ fn poke_summary(attempt: &TaskAttempt) -> Option<impl IntoView + use<>> {
     let title = format!("Nudged by the scheduler after it stalled; last poke {}", format_timestamp(last_poked_at));
     let summary = format!("Poked {}× · last {}", attempt.poke_count, format_time_ago(last_poked_at, now()));
     Some(view! {
-        <span class="text-xs text-amber-300/90" title=title>
+        <span class="text-xs text-warning" title=title>
             {summary}
         </span>
     })
@@ -92,9 +72,9 @@ fn approval_summary(approval: TaskApproval) -> impl IntoView {
     });
     let rebasing = approval.rebasing_from.map(|_| ", carries over to the head the forge rebase produces");
     view! {
-        <p class="text-sm text-emerald-300">
+        <p>
             {format!("Approved in CRC since {} ", format_timestamp(&approval.approved_at))}
-            <span class="text-emerald-300/80">
+            <span class="opacity-80">
                 "(head " <code class="font-mono">{short(&approval.head_sha)}</code> {carries_to} {rebasing} ")"
             </span>
         </p>
@@ -110,28 +90,24 @@ fn release_candidate_summary(task: &Task) -> Option<impl IntoView + use<>> {
     let restack = task.restack.as_ref().filter(|restack| restack.agent_required).map(|restack| {
         let excluded = restack.exclude_branches.join(", ");
         view! {
-            <span class="text-teal-300/80">
+            <span class="opacity-80">
                 {format!(" Waiting for an agent to rebuild its branch without {excluded}.")}
             </span>
         }
     });
     Some(view! {
-        <p class="text-sm text-teal-300">
+        <p>
             {intro} <span data-testid="release-cooldown">{task_cooldown_text(task, now(), clock_time)}</span> {restack}
         </p>
     })
 }
 
 fn attempt_state(attempt: &TaskAttempt, is_active: bool) -> AnyView {
-    const SKY: (&str, &str) = ("border-sky-800/80 bg-sky-500/10 text-sky-300", "bg-sky-300");
-    const AMBER: (&str, &str) = ("border-amber-800/80 bg-amber-500/10 text-amber-300", "bg-amber-300");
     match (is_active, attempt.error.as_deref()) {
-        (true, Some(_)) => view! { <StatusPill label="Held" colours=AMBER pulse=false /> }.into_any(),
-        (true, None) => view! { <StatusPill label="Running" colours=SKY pulse=true /> }.into_any(),
-        (false, Some(error)) if !error.is_empty() => {
-            chip("Failed", "border-rose-800/80 bg-rose-500/10 text-rose-300", None).into_any()
-        }
-        (false, _) => chip("Completed", "border-emerald-800/80 bg-emerald-500/10 text-emerald-300", None).into_any(),
+        (true, Some(_)) => view! { <StatusBadge label="Held" tone=Tone::Warning pulse=false /> }.into_any(),
+        (true, None) => view! { <StatusBadge label="Running" tone=Tone::Info pulse=true /> }.into_any(),
+        (false, Some(error)) if !error.is_empty() => view! { <Badge tone=Tone::Error>"Failed"</Badge> }.into_any(),
+        (false, _) => view! { <Badge tone=Tone::Success>"Completed"</Badge> }.into_any(),
     }
 }
 
@@ -179,13 +155,13 @@ fn AttemptRow(task: Signal<Task>, index: usize) -> impl IntoView {
 
     let log_panel = move || {
         if loading_log.get() {
-            return view! { <PanelSpinner /> }.into_any();
+            return view! { <Spinner /> }.into_any();
         }
         if let Some(error) = log_error.get() {
-            return view! { <p class="text-xs text-rose-300">{error}</p> }.into_any();
+            return view! { <Alert tone=AlertTone::Error>{error}</Alert> }.into_any();
         }
         view! {
-            <pre class="max-h-96 overflow-auto rounded-lg bg-slate-950 border border-slate-800 p-3 text-xs text-slate-300 whitespace-pre-wrap break-words">
+            <pre class="max-h-96 overflow-auto rounded-box bg-base-300 p-3 text-xs whitespace-pre-wrap break-words">
                 {log.get()}
             </pre>
         }
@@ -193,16 +169,16 @@ fn AttemptRow(task: Signal<Task>, index: usize) -> impl IntoView {
     };
 
     view! {
-        <li class="rounded-xl border border-slate-800/80 bg-slate-900/70 p-4">
+        <li class="card card-border bg-base-200 p-4">
             <div class="flex flex-wrap items-center gap-3">
-                <span class="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                <span class="text-xs font-semibold text-base-content/60">
                     {format!("#{}", index + 1)}
                 </span>
-                <span class="text-sm font-medium text-slate-100">
+                <span class="text-sm font-medium">
                     {move || attempt.with(|attempt| step_label(attempt.step))}
                 </span>
                 {move || attempt.with(|attempt| attempt_state(attempt, is_active.get()))}
-                <span class="text-xs text-slate-500">{move || attempt.with(attempt_timing)}</span>
+                <span class="text-xs text-base-content/60">{move || attempt.with(attempt_timing)}</span>
                 {move || attempt.with(|attempt| attempt.is_material.map(materiality_chip))}
                 {move || attempt.with(|attempt| attempt.closure_notice.clone().map(closure_notice_chip))}
                 {move || {
@@ -215,25 +191,24 @@ fn AttemptRow(task: Signal<Task>, index: usize) -> impl IntoView {
                             .get()
                             .map(|id| {
                                 view! {
-                                    <Link to=format!("/view/{id}") attr:class=SMALL_BUTTON_CLASS>
+                                    <Link to=format!("/view/{id}") attr:class="btn btn-soft btn-sm">
                                         "Terminal"
                                     </Link>
                                 }
                             })
                     }}
                     <Show when=move || has_log.get()>
-                        <button on:click=toggle_log class=SMALL_BUTTON_CLASS>
+                        <button on:click=toggle_log class="btn btn-soft btn-sm">
                             {move || if show_log.get() { "Hide log" } else { "Show log" }}
                         </button>
                     </Show>
                 </div>
             </div>
-            {move || {
-                attempt
-                    .with(|attempt| attempt.error.clone())
-                    .filter(|error| !error.is_empty())
-                    .map(|error| view! { <p class="mt-2 text-xs text-rose-300 break-words">{error}</p> })
-            }}
+            <Show when=move || attempt.with(|attempt| attempt.error.as_ref().is_some_and(|error| !error.is_empty()))>
+                <div class="mt-3">
+                    <ErrorAlert error=Signal::derive(move || attempt.with(|attempt| attempt.error.clone())) />
+                </div>
+            </Show>
             <Show when=move || show_log.get()>
                 <div class="mt-3">{log_panel}</div>
             </Show>
@@ -262,9 +237,9 @@ fn completed_stage(task: Signal<Task>, index: usize) -> impl IntoView {
     view! {
         <div class="space-y-3">
             <div class="flex flex-wrap items-center gap-3">
-                <h3 class="text-sm font-semibold text-slate-200">{format!("Stage {}", index + 1)}</h3>
+                <h3 class="text-sm font-semibold">{format!("Stage {}", index + 1)}</h3>
                 <ReviewRequestBadge url=review_request.url id=review_request.id state="merged" />
-                <span class="text-xs text-slate-500">
+                <span class="text-xs text-base-content/60">
                     {format!("{} → merged {}", format_timestamp(&started_at), format_timestamp(&merged_at))}
                 </span>
             </div>
@@ -279,8 +254,8 @@ fn completed_stage(task: Signal<Task>, index: usize) -> impl IntoView {
 #[component]
 fn PreviousStages(task: Signal<Task>, #[prop(into)] count: Signal<usize>) -> impl IntoView {
     view! {
-        <details class="rounded-2xl border border-slate-800/80 bg-slate-900/70 p-5">
-            <summary class="cursor-pointer text-sm font-semibold uppercase tracking-wide text-slate-400 hover:text-slate-200">
+        <details class="card card-border bg-base-200 p-5">
+            <summary class="cursor-pointer font-semibold">
                 {move || format!("Previous stages ({})", count.get())}
             </summary>
             <div class="mt-4 space-y-6">
@@ -349,10 +324,10 @@ fn TaskSummary(task: Signal<Task>, on_changed: Callback<Task>) -> impl IntoView 
     };
 
     view! {
-        <div class="rounded-2xl border border-slate-800/80 bg-slate-900/70 p-5">
+        <div class="card card-border bg-base-200 p-5 gap-3">
             <div class="flex flex-wrap items-start justify-between gap-3">
                 <div class="min-w-0">
-                    <h1 class="flex items-center gap-2 text-lg font-semibold text-slate-100">
+                    <h1 class="flex items-center gap-2 text-lg font-semibold">
                         {move || match title_url.get() {
                             Some(url) => {
                                 view! {
@@ -366,16 +341,16 @@ fn TaskSummary(task: Signal<Task>, on_changed: Callback<Task>) -> impl IntoView 
                         }}
                         <ApprovedCheck task=task />
                     </h1>
-                    <p class="text-sm text-slate-400 mt-1">{move || task.with(|task| task.repo_full_name.clone())}</p>
+                    <p class="text-sm text-base-content/60 mt-1">{move || task.with(|task| task.repo_full_name.clone())}</p>
                 </div>
                 <div class="flex items-center gap-2">
                     <Show when=move || !matches!(phase.get(), TaskPhase::Merged | TaskPhase::Failed | TaskPhase::Paused)>
-                        <button on:click=move |_| change(TaskChange::Pause) disabled=busy class=ACTION_BUTTON_CLASS>
+                        <button on:click=move |_| change(TaskChange::Pause) disabled=busy class="btn btn-soft btn-sm">
                             "Pause"
                         </button>
                     </Show>
                     <Show when=move || matches!(phase.get(), TaskPhase::Paused | TaskPhase::Failed)>
-                        <button on:click=move |_| change(TaskChange::Resume) disabled=busy class=ACTION_BUTTON_CLASS>
+                        <button on:click=move |_| change(TaskChange::Resume) disabled=busy class="btn btn-soft btn-sm">
                             {move || resume_label(phase.get(), held.get())}
                         </button>
                     </Show>
@@ -383,7 +358,7 @@ fn TaskSummary(task: Signal<Task>, on_changed: Callback<Task>) -> impl IntoView 
                         <button
                             on:click=move |_| change(TaskChange::DiscardAndResume)
                             disabled=busy
-                            class=ACTION_BUTTON_CLASS
+                            class="btn btn-soft btn-sm"
                         >
                             "Discard & retry"
                         </button>
@@ -391,67 +366,61 @@ fn TaskSummary(task: Signal<Task>, on_changed: Callback<Task>) -> impl IntoView 
                     <button
                         on:click=delete
                         disabled=busy
-                        class="px-3 py-1.5 text-sm text-rose-300 hover:text-rose-100 border border-rose-900/80 hover:bg-rose-500/20 rounded-lg transition-colors disabled:opacity-50"
+                        class="btn btn-soft btn-error btn-sm"
                     >
                         "Delete"
                     </button>
                 </div>
             </div>
-            <div class="mt-3 flex flex-wrap items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
                 <TaskPhaseBadge phase=phase />
                 <TaskOriginBadges task=task />
                 <TaskProgressBadges task=task />
             </div>
             <Show when=move || approval.with(Option::is_some)>
-                <div class="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-emerald-800/80 bg-emerald-500/10 px-3 py-2">
-                    {move || approval.get().map(approval_summary)}
-                    <button
-                        on:click=move |_| change(TaskChange::RevokeApproval)
-                        disabled=busy
-                        class=SUMMARY_BUTTON_CLASS
-                    >
-                        "Revoke approval"
-                    </button>
-                </div>
+                <Alert tone=AlertTone::Success>
+                    <div class="flex flex-wrap items-center gap-3">
+                        {move || approval.get().map(approval_summary)}
+                        <button
+                            on:click=move |_| change(TaskChange::RevokeApproval)
+                            disabled=busy
+                            class="btn btn-soft btn-sm ml-auto"
+                        >
+                            "Revoke approval"
+                        </button>
+                    </div>
+                </Alert>
             </Show>
             <Show when=move || is_candidate.get()>
-                <div class="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-teal-800/80 bg-teal-500/10 px-3 py-2">
-                    {move || task.with(release_candidate_summary)}
-                    <button
-                        on:click=move |_| change(TaskChange::RemoveFromRelease)
-                        disabled=busy
-                        class=SUMMARY_BUTTON_CLASS
-                    >
-                        "Remove from release"
-                    </button>
-                </div>
+                <Alert tone=AlertTone::Info>
+                    <div class="flex flex-wrap items-center gap-3">
+                        {move || task.with(release_candidate_summary)}
+                        <button
+                            on:click=move |_| change(TaskChange::RemoveFromRelease)
+                            disabled=busy
+                            class="btn btn-soft btn-sm ml-auto"
+                        >
+                            "Remove from release"
+                        </button>
+                    </div>
+                </Alert>
             </Show>
             {move || match request_text.get() {
                 None => ().into_any(),
                 Some((text, false)) => view! { <SourceText text=text /> }.into_any(),
                 Some((text, true)) => {
                     view! {
-                        <details class="mt-3">
-                            <summary class="cursor-pointer text-xs text-slate-400 hover:text-slate-200">
+                        <details>
+                            <summary class="cursor-pointer text-xs text-base-content/60 hover:text-base-content">
                                 "Original request"
                             </summary>
-                            <SourceText text=text />
+                            <div class="mt-3"><SourceText text=text /></div>
                         </details>
                     }
                         .into_any()
                 }
             }}
-            {move || {
-                error
-                    .get()
-                    .map(|error| {
-                        view! {
-                            <p class="mt-3 text-sm text-rose-300 bg-rose-900/20 border border-rose-800 rounded-lg px-3 py-2 break-words">
-                                {error}
-                            </p>
-                        }
-                    })
-            }}
+            <ErrorAlert error=error />
         </div>
     }
 }
@@ -472,7 +441,7 @@ fn TaskDetails(task: Signal<Task>, on_changed: Callback<Task>) -> impl IntoView 
             </Show>
             <TaskSummary task=task on_changed=on_changed />
             <section>
-                <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-400 mb-3">
+                <h2 class="mb-3 text-lg font-semibold">
                     {move || match completed_stages.get() {
                         0 => "Attempts".to_owned(),
                         completed => format!("Stage {} attempts", completed + 1),
@@ -481,7 +450,7 @@ fn TaskDetails(task: Signal<Task>, on_changed: Callback<Task>) -> impl IntoView 
                 <Show
                     when=move || current_stage.get().1 != 0
                     fallback=|| {
-                        view! { <p class="text-sm text-slate-500">"No agents have been spawned yet."</p> }
+                        view! { <p class="text-sm text-base-content/60">"No agents have been spawned yet."</p> }
                     }
                 >
                     <AttemptList task=task range=current_stage />
@@ -545,16 +514,16 @@ pub fn TaskView() -> impl IntoView {
     let loaded = Signal::derive(move || task.get().expect("the details are shown once a task has loaded"));
 
     view! {
-        <div class="min-h-screen bg-slate-950 text-slate-100">
+        <div class="min-h-screen">
             <Header />
             <ConnectionBanner />
             <main class="max-w-4xl mx-auto px-4 py-8">
-                <Link to="/tasks" attr:class="text-sm text-slate-400 hover:text-slate-100 transition-colors">
+                <Link to="/tasks" attr:class="link link-hover text-sm">
                     "← All tasks"
                 </Link>
                 <StaleNotice page=page />
                 {move || match state.get() {
-                    LoadState::Loading => view! { <PageSpinner /> }.into_any(),
+                    LoadState::Loading => view! { <Spinner /> }.into_any(),
                     LoadState::Failed(message) => {
                         view! { <PageError message=message on_retry=page.load /> }.into_any()
                     }
