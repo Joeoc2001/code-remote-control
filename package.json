@@ -16,7 +16,9 @@
     "build": "npm run build -w packages/client && npm run build -w packages/server",
     "typecheck": "npm run typecheck -w packages/container-metadata-types && npm run typecheck -w packages/container-metadata-server && npm run typecheck -w packages/client && npm run typecheck -w packages/server",
     "check:agent-hooks": "npm run typecheck -w agent-hooks",
-    "test": "npm run test -w packages/server && node --import tsx --test tests/*.test.js tests/*.test.ts"
+    "test": "npm run test -w packages/server && node --import tsx --test tests/*.test.js tests/*.test.ts",
+    "test:shell": "node --import tsx --test tests/*.test.js tests/container-instance-status.test.ts tests/instance-status-hooks.test.ts",
+    "test:browser": "node --import tsx --test $(grep -lE 'client-app-harness|playwright' tests/*.test.ts)"
   },
   "devDependencies": {
     "playwright": "^1.62.1",

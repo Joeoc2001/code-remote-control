@@ -4,8 +4,95 @@ on:
   pull_request:
     branches: [main]
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  typecheck:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: rustup toolchain install
+
+      - run: cargo fmt --all --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: native
+            args: --workspace --all-targets
+          - target: crc-agent
+            args: --package crc-server --no-default-features --all-targets
+          - target: wasm
+            args: --package crc-client --target wasm32-unknown-unknown
+    name: clippy (${{ matrix.target }})
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - run: cargo clippy --locked ${{ matrix.args }} -- -D warnings
+
+  cargo-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo test --workspace --locked
+
+  client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install trunk, wasm-bindgen, wasm-opt and Tailwind
+        run: |
+          docker/client-build.sh install-tools "$RUNNER_TEMP/client-tools"
+          echo "$RUNNER_TEMP/client-tools" >> "$GITHUB_PATH"
+
+      - run: docker/client-build.sh build "$RUNNER_TEMP/client-dist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-dist
+          path: ${{ runner.temp }}/client-dist
+          if-no-files-found: error
+
+  ui-stub:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo build --locked --package crc-server --bin ui-stub
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-stub
+          path: target/debug/ui-stub
+          if-no-files-found: error
+
+  browser:
+    needs: [client, ui-stub]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,14 +104,35 @@ jobs:
 
       - run: npm ci
 
-      - run: npm run check:agent-hooks
+      - name: Install the Chromium build the browser specs drive
+        run: npx playwright install --with-deps chromium
 
-      - run: npm run typecheck
+      - uses: actions/download-artifact@v4
+        with:
+          name: client-dist
+          path: ${{ runner.temp }}/client-dist
 
-  test:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-stub
+          path: target/debug
+
+      - run: chmod +x target/debug/ui-stub
+
+      - run: npm run test:browser
+        env:
+          CRC_CLIENT_DIST: ${{ runner.temp }}/client-dist
+
+  shell:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo build --locked --package crc-server --no-default-features --bin crc-agent
 
       - uses: actions/setup-node@v4
         with:
@@ -36,37 +144,4 @@ jobs:
 
       - run: npm ci
 
-      - name: Install the Chromium build the header layout tests drive
-        run: npx playwright install --with-deps chromium
-
-      - run: npm test
-
-  prod-dependency-closure:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install production dependencies as Dockerfile.app does
-        run: |
-          npm ci --omit=dev \
-            --workspace packages/shared \
-            --workspace packages/container-metadata-types \
-            --workspace packages/server \
-            --workspace packages/client
-
-      - name: Import every server production dependency
-        working-directory: packages/server
-        run: |
-          node --input-type=module -e '
-            import { readFileSync } from "node:fs";
-            const pkg = JSON.parse(readFileSync("./package.json", "utf8"));
-            for (const dep of Object.keys(pkg.dependencies)) {
-              await import(dep);
-              console.log("ok:", dep);
-            }
-          '
+      - run: npm run test:shell
