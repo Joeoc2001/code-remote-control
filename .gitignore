@@ -2,4 +2,5 @@ node_modules/
 .env
 /target
 /crates/client/dist
+/crates/client/vendor/
 /crates/client/public/fonts/

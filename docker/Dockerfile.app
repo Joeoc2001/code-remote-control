@@ -44,6 +44,8 @@ RUN mkdir crates/protocol/src crates/server/src crates/client/src \
   && cargo build --profile client --locked --target wasm32-unknown-unknown --package crc-client --lib \
   && rm -r crates
 
+RUN docker/client-build.sh install-assets
+
 COPY crates/ ./crates/
 RUN touch crates/protocol/src/lib.rs \
   && find crates/client/src -name '*.rs' -exec touch {} + \

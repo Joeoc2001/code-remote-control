@@ -825,11 +825,13 @@ program each agent container runs), `crates/client` (the browser client, compile
 to WebAssembly) and `crates/protocol` (what they share).
 
 `rust-toolchain.toml` pins the compiler. Building the client also needs Trunk,
-wasm-bindgen, wasm-opt and the Tailwind CLI, which one script downloads at pinned
-versions:
+wasm-bindgen, wasm-opt and the Tailwind CLI, and it bundles xterm.js and
+the daisyUI Tailwind plugin. One script downloads all of them at pinned versions; run
+it again when those versions change:
 
 ```
 docker/client-build.sh install-tools ~/.local/bin
+docker/client-build.sh install-assets
 docker/client-build.sh build crates/client/dist
 cargo build -p crc-server --bins
 ```
