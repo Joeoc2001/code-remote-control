@@ -77,7 +77,7 @@ pub fn WorkItemBadge(link: WorkItemLink) -> impl IntoView {
         WorkItemState::Closed => view! { <RingIcon colour="text-violet-300">{tick()}</RingIcon> }.into_any(),
         WorkItemState::Open => view! { <RingIcon colour="text-emerald-300">{dot()}</RingIcon> }.into_any(),
     };
-    let state = state.as_str();
+    let state = state.into_str();
     view! {
         <a
             href=url

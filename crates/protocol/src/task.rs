@@ -10,7 +10,7 @@ fn nullable<'de, T: Deserialize<'de>, D: Deserializer<'de>>(deserializer: D) -> 
     Option::deserialize(deserializer)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, IntoStaticStr, Display)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, IntoStaticStr, Display, VariantArray)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case", const_into_str)]
 pub enum TaskStep {
@@ -22,14 +22,7 @@ pub enum TaskStep {
     AddressComments,
 }
 
-pub const TASK_STEPS: [TaskStep; 6] = [
-    TaskStep::CreateIssue,
-    TaskStep::Implement,
-    TaskStep::FixCi,
-    TaskStep::Rebase,
-    TaskStep::Review,
-    TaskStep::AddressComments,
-];
+pub const TASK_STEPS: &[TaskStep] = TaskStep::VARIANTS;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -55,7 +48,7 @@ impl<T: Default> PerStep<T> {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (TaskStep, &T)> {
-        TASK_STEPS.into_iter().map(|step| (step, &self[step]))
+        TASK_STEPS.iter().map(|&step| (step, &self[step]))
     }
 }
 

@@ -28,7 +28,7 @@ fn parse_repo_key(key: &str) -> Option<RepoRef> {
 pub fn is_complete_config_by_step(value: &Value) -> bool {
     value.as_object().is_some_and(|steps| {
         steps.len() == TASK_STEPS.len()
-            && TASK_STEPS.into_iter().all(|step| steps.get(step.into_str()).is_some_and(Value::is_string))
+            && TASK_STEPS.iter().all(|step| steps.get(step.into_str()).is_some_and(Value::is_string))
     })
 }
 

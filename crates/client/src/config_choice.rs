@@ -99,7 +99,7 @@ pub fn config_choice(state: &ConfigPickerState, steps: &[TaskStep]) -> Option<Ta
 }
 
 pub fn steps_after_issue() -> Vec<TaskStep> {
-    TASK_STEPS.into_iter().filter(|step| *step != TaskStep::CreateIssue).collect()
+    TASK_STEPS.iter().copied().filter(|step| *step != TaskStep::CreateIssue).collect()
 }
 
 #[cfg(test)]
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn sends_a_template_or_the_custom_configuration_with_only_the_overrides_of_the_given_steps() {
-        assert_eq!(config_choice(&ConfigPickerState::default(), &TASK_STEPS), None);
+        assert_eq!(config_choice(&ConfigPickerState::default(), TASK_STEPS), None);
         let mut state = custom_state_from(&mixed());
         state.config_by_step.insert(TaskStep::CreateIssue, "big".to_owned());
         assert_eq!(
@@ -153,12 +153,12 @@ mod tests {
         );
         state.customised = false;
         assert_eq!(
-            serde_json::to_value(config_choice(&state, &TASK_STEPS)).unwrap(),
+            serde_json::to_value(config_choice(&state, TASK_STEPS)).unwrap(),
             serde_json::json!({ "configName": "default" })
         );
         state.selection = "mix".to_owned();
         assert_eq!(
-            serde_json::to_value(config_choice(&state, &TASK_STEPS)).unwrap(),
+            serde_json::to_value(config_choice(&state, TASK_STEPS)).unwrap(),
             serde_json::json!({ "templateId": "mix" })
         );
     }

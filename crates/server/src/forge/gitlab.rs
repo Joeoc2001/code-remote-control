@@ -13,6 +13,7 @@ use reqwest::{Client, Method};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Value, json};
+use strum::IntoStaticStr;
 use tokio::sync::OnceCell;
 
 use super::body::is_stdin_placeholder_body;
@@ -43,20 +44,14 @@ struct ProjectPayload {
     default_branch: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, IntoStaticStr)]
+#[strum(serialize_all = "snake_case", const_into_str)]
 enum ItemEndpoint {
     Issues,
     WorkItems,
 }
 
 impl ItemEndpoint {
-    fn as_str(self) -> &'static str {
-        match self {
-            ItemEndpoint::Issues => "issues",
-            ItemEndpoint::WorkItems => "work_items",
-        }
-    }
-
     fn kind(self) -> WorkItemKind {
         match self {
             ItemEndpoint::Issues => WorkItemKind::Issue,
@@ -298,7 +293,7 @@ struct Project<'a> {
 
 impl Project<'_> {
     async fn list_items(&self, endpoint: ItemEndpoint) -> anyhow::Result<Vec<RepoWorkItem>> {
-        let endpoint_name = endpoint.as_str();
+        let endpoint_name = endpoint.into_str();
         let pages: Pages<ItemPayload> =
             self.forge.pages(&format!("{}/{endpoint_name}?state=opened&", self.url), "").await?;
         Ok(pages

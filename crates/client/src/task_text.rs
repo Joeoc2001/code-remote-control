@@ -1,4 +1,5 @@
 use crc_protocol::{RepoSource, Task, TaskPhase, TaskStep, WorkItemKind};
+use strum::IntoStaticStr;
 
 const TITLE_LENGTH: usize = 100;
 
@@ -38,19 +39,11 @@ pub fn task_title(task: &Task) -> String {
     truncated(first_line(task.source_text.as_deref().unwrap_or_default()).trim(), TITLE_LENGTH)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
+#[strum(serialize_all = "lowercase", const_into_str)]
 pub enum WorkItemState {
     Open,
     Closed,
-}
-
-impl WorkItemState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            WorkItemState::Open => "open",
-            WorkItemState::Closed => "closed",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
