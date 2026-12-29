@@ -31,6 +31,7 @@ function reviewRequest(number: number, title: string): RepoReviewRequest {
     kind: "pull_request",
     state: "open",
     sourceBranch: `branch-${number}`,
+    targetBranch: "main",
     fromFork: false,
     headSha: `sha-${number}`,
     ciState: "success",
