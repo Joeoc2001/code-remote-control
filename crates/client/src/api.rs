@@ -135,7 +135,7 @@ fn encoded(segment: &str) -> String {
 fn repo_query(repo: &RepoRef) -> String {
     let params = UrlSearchParams::new().expect("an empty query is valid");
     params.append("repoFullName", &repo.repo_full_name);
-    params.append("repoSource", repo.repo_source.as_str());
+    params.append("repoSource", repo.repo_source.into_str());
     params.to_string().into()
 }
 

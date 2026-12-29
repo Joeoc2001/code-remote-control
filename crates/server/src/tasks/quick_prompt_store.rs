@@ -30,13 +30,13 @@ fn parse_repo_key(key: &str) -> Option<RepoRef> {
 pub fn is_complete_config_by_step(value: &Value) -> bool {
     value.as_object().is_some_and(|steps| {
         steps.len() == TASK_STEPS.len()
-            && TASK_STEPS.into_iter().all(|step| steps.get(step.as_str()).is_some_and(Value::is_string))
+            && TASK_STEPS.into_iter().all(|step| steps.get(step.into_str()).is_some_and(Value::is_string))
     })
 }
 
 fn read_prompt(mut stored: Map<String, Value>, repo: &RepoRef) -> Option<QuickPrompt> {
     stored.retain(|_, value| !value.is_null());
-    stored.entry("repoSource").or_insert_with(|| repo.repo_source.as_str().into());
+    stored.entry("repoSource").or_insert_with(|| repo.repo_source.into_str().into());
     stored.entry("repoFullName").or_insert_with(|| repo.repo_full_name.clone().into());
     if stored.get("configByStep").is_some_and(|config| !is_complete_config_by_step(config)) {
         return None;

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use strum::IntoStaticStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,24 +36,14 @@ pub enum InstanceState {
     Finished,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, IntoStaticStr)]
 #[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase", const_into_str)]
 pub enum PendingTaskKind {
     Shell,
     Monitor,
     Agent,
     Remote,
-}
-
-impl PendingTaskKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PendingTaskKind::Shell => "shell",
-            PendingTaskKind::Monitor => "monitor",
-            PendingTaskKind::Agent => "agent",
-            PendingTaskKind::Remote => "remote",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

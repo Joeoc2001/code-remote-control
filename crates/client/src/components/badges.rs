@@ -219,7 +219,7 @@ pub fn ReleaseStateBadge(#[prop(into)] task: Signal<Task>) -> impl IntoView {
             view! {
                 <span
                     data-testid="release-state"
-                    data-state=state.as_str()
+                    data-state=state.into_str()
                     title=title
                     class="inline-flex items-center rounded-full border border-amber-800/80 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-amber-300"
                 >

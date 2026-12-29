@@ -121,7 +121,7 @@ fn build_mount(mount: &DockerMount) -> Mount {
         source: Some(mount.source.clone().unwrap_or_default()),
         target: Some(mount.target.clone()),
         read_only: mount.read_only,
-        consistency: mount.consistency.map(|consistency| consistency.as_str().to_string()),
+        consistency: mount.consistency.map(|consistency| consistency.into_str().to_string()),
         bind_options: mount.bind_options.as_ref().map(|options| MountBindOptions {
             propagation: Some(docker_propagation(options.propagation)),
             ..MountBindOptions::default()
@@ -294,13 +294,13 @@ fn build_container_env(options: ContainerEnv, config: &ServerConfig) -> anyhow::
     }
     entries.extend([
         ("GITLAB_URL", options.gitlab_url.to_string()),
-        ("CRC_REPO_SOURCE", options.repo_source.as_str().to_string()),
+        ("CRC_REPO_SOURCE", options.repo_source.into_str().to_string()),
         ("CRC_METADATA_PORT", CONTAINER_METADATA_INTERNAL_PORT.to_string()),
         ("GIT_USER_NAME", options.git.username.clone()),
         ("GIT_USER_EMAIL", options.git.email.clone()),
         ("IS_SANDBOX", "1".to_string()),
         ("CRC_TMUX_SESSION", AGENT_TMUX_SESSION.to_string()),
-        ("CRC_AGENT", options.agent.as_str().to_string()),
+        ("CRC_AGENT", options.agent.into_str().to_string()),
     ]);
     if let Some(prompt) = options.initial_prompt.filter(|prompt| !prompt.is_empty()) {
         entries.push(("CRC_INITIAL_PROMPT", prompt.to_string()));
@@ -609,7 +609,7 @@ impl AgentRuntime for DockerHost {
         )?;
         let mut labels = HashMap::from([
             (LABEL_CONFIG_NAME.to_string(), config.name.clone()),
-            (LABEL_AGENT.to_string(), agent.as_str().to_string()),
+            (LABEL_AGENT.to_string(), agent.into_str().to_string()),
             (LABEL_REPO_NAME.to_string(), repo.repo_full_name.clone()),
         ]);
         if let Some(task) = &options.task {

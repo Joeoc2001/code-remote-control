@@ -1,13 +1,15 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
+use strum::IntoStaticStr;
 
 fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, IntoStaticStr)]
 #[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase", const_into_str)]
 pub enum AgentKind {
     #[default]
     Claude,
@@ -15,13 +17,6 @@ pub enum AgentKind {
 }
 
 impl AgentKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AgentKind::Claude => "claude",
-            AgentKind::Antigravity => "antigravity",
-        }
-    }
-
     pub fn display_name(self) -> &'static str {
         match self {
             AgentKind::Claude => "Claude Code",
@@ -67,42 +62,23 @@ pub struct DockerRestartPolicy {
     pub maximum_retry_count: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, IntoStaticStr)]
 #[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase", const_into_str)]
 pub enum MountType {
     Bind,
     Volume,
     Tmpfs,
 }
 
-impl MountType {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            MountType::Bind => "bind",
-            MountType::Volume => "volume",
-            MountType::Tmpfs => "tmpfs",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, IntoStaticStr)]
 #[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase", const_into_str)]
 pub enum MountConsistency {
     Default,
     Consistent,
     Cached,
     Delegated,
-}
-
-impl MountConsistency {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            MountConsistency::Default => "default",
-            MountConsistency::Consistent => "consistent",
-            MountConsistency::Cached => "cached",
-            MountConsistency::Delegated => "delegated",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,8 +334,8 @@ impl DockerMount {
                     path,
                     &format!(
                         "docker.mounts: {key} is only allowed on a {} mount, not a {} mount",
-                        allowed.as_str(),
-                        self.mount_type.as_str()
+                        allowed.into_str(),
+                        self.mount_type.into_str()
                     ),
                 );
             }

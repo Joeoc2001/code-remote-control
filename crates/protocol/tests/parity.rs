@@ -110,7 +110,7 @@ fn release_state_functions_match_typescript() {
             "releaseCandidateStack" => ids(release_candidate_stack(&tasks, &read(&args[1]))),
             "releaseSlice" => ids(release_slice(&stack)),
             "isPoolTerminal" => json!(is_pool_terminal(&stack)),
-            "releaseStateOf" => json!(release_state_of(&tasks[0]).as_str()),
+            "releaseStateOf" => json!(release_state_of(&tasks[0]).into_str()),
             other => panic!("no parity check for {other}"),
         };
         assert_eq!(output, case["output"], "{case}");

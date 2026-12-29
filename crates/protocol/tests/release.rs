@@ -139,7 +139,7 @@ fn the_slice_stops_at_the_first_member_that_is_not_releasable_however_ready_the_
         candidate("2", "releasable", json!({ "phase": "paused" })),
         candidate("2", "releasable", json!({ "phase": "agent_running", "activeContainerId": "c0ffee" })),
     ] {
-        let state = release_state_of(&second).as_str();
+        let state = release_state_of(&second).into_str();
         assert_eq!(slice(&[member("1"), second.clone(), member("3")]), ["1"], "{state}");
         assert!(slice(&[second, member("3")]).is_empty(), "{state}");
     }

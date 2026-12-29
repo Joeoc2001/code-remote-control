@@ -13,6 +13,7 @@ crc-protocol = { path = "crates/protocol" }
 indexmap = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+strum = { version = "0.28", features = ["derive"] }
 
 [profile.release]
 lto = "thin"
