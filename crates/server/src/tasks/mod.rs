@@ -43,6 +43,10 @@ impl Deps {
 }
 
 #[cfg(test)]
+mod approval_poll_tests;
+#[cfg(test)]
 mod parity_tests;
 #[cfg(test)]
 mod scheduler_tests;
+#[cfg(test)]
+mod watched_repo_store_tests;
