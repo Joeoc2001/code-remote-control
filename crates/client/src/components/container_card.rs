@@ -97,19 +97,7 @@ pub fn ContainerCard(
             to=format!("/view/{id}")
             class="card card-border cursor-pointer bg-base-200 p-5 transition-colors hover:border-base-content/30 gap-4"
         >
-            <button
-                on:click=move |event| {
-                    event.stop_propagation();
-                    kill();
-                }
-                disabled=killing
-                class="btn btn-soft btn-error btn-sm btn-square absolute right-3 bottom-3"
-                title=delete_label
-                aria-label=delete_label
-            >
-                <TrashIcon />
-            </button>
-            <div class="flex items-start justify-between gap-3">
+            <div class="flex justify-between gap-3">
                 <div class="min-w-0">
                     <h3 class="font-semibold truncate" title=title>
                         {title}
@@ -141,6 +129,18 @@ pub fn ContainerCard(
                     >
                         "Logs"
                     </Link>
+                    <button
+                        on:click=move |event| {
+                            event.stop_propagation();
+                            kill();
+                        }
+                        disabled=killing
+                        class="btn btn-soft btn-error btn-sm btn-square mt-auto"
+                        title=delete_label
+                        aria-label=delete_label
+                    >
+                        <TrashIcon />
+                    </button>
                 </div>
             </div>
         </CardLink>

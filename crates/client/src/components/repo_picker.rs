@@ -28,11 +28,12 @@ fn repo_button(entry: RepoEntry, selected: RwSignal<Option<RepoEntry>>) -> impl 
     view! {
         <button
             on:click=move |_| selected.set(Some(entry.clone()))
+            aria-pressed=move || is_selected.get().to_string()
             class=move || {
                 let colours = if is_selected.get() {
-                    "bg-base-300"
+                    "bg-primary/20"
                 } else {
-                    "hover:bg-base-200"
+                    "hover:bg-base-content/10"
                 };
                 format!("w-full cursor-pointer px-3 py-2 text-left text-sm {colours}")
             }

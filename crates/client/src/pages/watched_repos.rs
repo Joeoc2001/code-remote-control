@@ -101,7 +101,7 @@ fn WatchedRepoRow(
                     {move || stored.with(|stored| describe_config(stored.as_ref()))}
                 </dd>
                 <dt class="text-base-content/60">"Last checked"</dt>
-                <dd class="">
+                <dd>
                     {move || {
                         watch.with(|watch| watch.last_checked_at.as_deref().map_or("Never".to_owned(), format_timestamp))
                     }}

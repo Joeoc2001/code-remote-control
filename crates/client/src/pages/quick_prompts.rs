@@ -186,7 +186,7 @@ fn QuickPromptRow(list: PromptList, id: String, highlighted: Memo<Option<String>
                     }}
                 </dd>
                 <dt class="text-base-content/60">"Last launched"</dt>
-                <dd class="">
+                <dd>
                     {move || {
                         prompt
                             .with(|prompt| {
