@@ -29,7 +29,7 @@ pub enum MergeMethod {
     Rebase,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitConfig {
     pub email: String,
     pub username: String,
@@ -485,7 +485,7 @@ pub struct ResolvedEnvironmentConfig {
     pub agent: ResolvedAgent,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResolvedConfigFile {
     pub git: GitConfig,
     pub gitlab_url: Option<String>,
