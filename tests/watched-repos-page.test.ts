@@ -1,9 +1,8 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { Page, Route } from "playwright";
-import type { CreateWatchedRepoRequest, Task, TaskStep, UpdateWatchedRepoRequest, WatchedRepo } from "@crc/shared";
-import { TASK_STEPS } from "@crc/shared";
-import { taskTitle } from "../packages/client/src/components/taskTitle.js";
+import type { CreateWatchedRepoRequest, Task, TaskStep, UpdateWatchedRepoRequest, WatchedRepo } from "./helpers/protocol.js";
+import { TASK_STEPS } from "./helpers/protocol.js";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
 import { makeTask } from "./helpers/task-fixture.js";
 
@@ -82,13 +81,6 @@ async function installBackend(page: Page, initial: WatchedRepo[]): Promise<Recor
   });
   return mutations;
 }
-
-describe("title of a task with neither work item nor source text", () => {
-  test("names the PR/MR and its source branch", () => {
-    assert.equal(taskTitle(makeWatchedTask()), "PR #12 feature");
-    assert.equal(taskTitle(makeWatchedTask({ repoSource: "gitlab" })), "MR !12 feature");
-  });
-});
 
 describe("Watched page", () => {
   let harness: ClientAppHarness;

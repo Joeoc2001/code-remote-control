@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { Duplex, type Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import type { TerminalSize } from "@crc/shared";
+import type { TerminalSize } from "./protocol.js";
 import type { TerminalAttachment } from "./ui-stub.js";
 
 const PTY_EXEC = fileURLToPath(new URL("./pty-exec.py", import.meta.url));

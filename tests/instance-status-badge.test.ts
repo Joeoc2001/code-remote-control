@@ -1,14 +1,14 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import type { InstanceStatus } from "@crc/container-metadata-types";
+import type { InstanceStatus } from "./helpers/protocol.js";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
 import { makeContainer } from "./helpers/container-fixture.js";
 
 const UPDATED_AT = "2026-08-30T10:00:00.000Z";
 
 const CASES: Array<{ id: string; createdAt: string; status: InstanceStatus; label: string; colour: string }> = [
-  { id: "aaaa000000000000", createdAt: "2026-08-30T09:06:00.000Z", status: { state: "working", updatedAt: UPDATED_AT }, label: "Working", colour: "sky" },
-  { id: "bbbb000000000000", createdAt: "2026-08-30T09:05:00.000Z", status: { state: "waiting", updatedAt: UPDATED_AT }, label: "Waiting", colour: "amber" },
+  { id: "aaaa000000000000", createdAt: "2026-08-30T09:06:00.000Z", status: { state: "working", updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT }, label: "Working", colour: "sky" },
+  { id: "bbbb000000000000", createdAt: "2026-08-30T09:05:00.000Z", status: { state: "waiting", updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT }, label: "Waiting", colour: "amber" },
   {
     id: "cccc000000000000",
     createdAt: "2026-08-30T09:04:00.000Z",
@@ -18,12 +18,12 @@ const CASES: Array<{ id: string; createdAt: string; status: InstanceStatus; labe
         { id: "bq17zaptz", kind: "shell", label: "Wait for the CI run" },
         { id: "agent-a1b", kind: "agent", label: "Review the diff" },
       ],
-      updatedAt: UPDATED_AT,
+      updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT,
     },
     label: "Waiting on background tasks",
     colour: "violet",
   },
-  { id: "dddd000000000000", createdAt: "2026-08-30T09:03:00.000Z", status: { state: "finished", updatedAt: UPDATED_AT }, label: "Finished", colour: "emerald" },
+  { id: "dddd000000000000", createdAt: "2026-08-30T09:03:00.000Z", status: { state: "finished", updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT }, label: "Finished", colour: "emerald" },
 ];
 
 const BACKGROUND_CASES: Array<{ id: string; createdAt: string; status: InstanceStatus; label: string }> = [
@@ -36,7 +36,7 @@ const BACKGROUND_CASES: Array<{ id: string; createdAt: string; status: InstanceS
         { id: "bq17zaptz", kind: "shell", label: "Wait for the CI run" },
         { id: "b5nuwjv9p", kind: "shell", label: "npm run dev" },
       ],
-      updatedAt: UPDATED_AT,
+      updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT,
     },
     label: "Waiting on shells",
   },
@@ -49,7 +49,7 @@ const BACKGROUND_CASES: Array<{ id: string; createdAt: string; status: InstanceS
         { id: "agent-a1b", kind: "agent", label: "Review the diff" },
         { id: "remote-7", kind: "remote", label: "Remote work" },
       ],
-      updatedAt: UPDATED_AT,
+      updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT,
     },
     label: "Waiting on agents",
   },
@@ -59,7 +59,7 @@ const BACKGROUND_CASES: Array<{ id: string; createdAt: string; status: InstanceS
     status: {
       state: "awaiting-background",
       pendingTasks: [{ id: "bmd7gpnov", kind: "monitor", label: "Watch the build log" }],
-      updatedAt: UPDATED_AT,
+      updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT,
     },
     label: "Waiting on shells",
   },
@@ -72,7 +72,7 @@ const BACKGROUND_CASES: Array<{ id: string; createdAt: string; status: InstanceS
         { id: "bmd7gpnov", kind: "monitor", label: "Watch the build log" },
         { id: "bq17zaptz", kind: "shell", label: "Wait for the CI run" },
       ],
-      updatedAt: UPDATED_AT,
+      updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT,
     },
     label: "Waiting on shells",
   },
@@ -85,7 +85,7 @@ const BACKGROUND_CASES: Array<{ id: string; createdAt: string; status: InstanceS
         { id: "bmd7gpnov", kind: "monitor", label: "Watch the build log" },
         { id: "agent-a1b", kind: "agent", label: "Review the diff" },
       ],
-      updatedAt: UPDATED_AT,
+      updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT,
     },
     label: "Waiting on background tasks",
   },
@@ -108,7 +108,7 @@ for (const entry of [...CASES, ...BACKGROUND_CASES]) {
     reviewRequest: null,
     pipeline: null,
     warnings: [],
-    updatedAt: UPDATED_AT,
+    updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT,
   };
 }
 

@@ -6,7 +6,7 @@ import type {
   CreateTaskFromReviewRequestRequest,
   RepoReviewRequest,
   RepoWorkItem,
-} from "@crc/shared";
+} from "./helpers/protocol.js";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
 import { makeTask } from "./helpers/task-fixture.js";
 

@@ -1,27 +1,17 @@
 {
   "name": "code-remote-control",
-  "version": "1.0.0",
   "private": true,
-  "workspaces": [
-    "agent-hooks",
-    "packages/shared",
-    "packages/container-metadata-types",
-    "packages/container-metadata-server",
-    "packages/client",
-    "packages/server"
-  ],
   "scripts": {
-    "dev:client": "npm run dev -w packages/client",
-    "dev:server": "npm run dev -w packages/server",
-    "build": "npm run build -w packages/client && npm run build -w packages/server",
-    "typecheck": "npm run typecheck -w packages/container-metadata-types && npm run typecheck -w packages/container-metadata-server && npm run typecheck -w packages/client && npm run typecheck -w packages/server",
-    "check:agent-hooks": "npm run typecheck -w agent-hooks",
-    "test": "npm run test -w packages/server && node --import tsx --test tests/*.test.js tests/*.test.ts",
+    "typecheck": "tsc -p tests",
+    "test": "npm run test:shell && npm run test:browser",
     "test:shell": "node --import tsx --test tests/*.test.js tests/container-instance-status.test.ts tests/instance-status-hooks.test.ts",
     "test:browser": "node --import tsx --test $(grep -lE 'client-app-harness|playwright' tests/*.test.ts)"
   },
   "devDependencies": {
+    "@types/node": "^22.0.0",
     "playwright": "^1.62.1",
-    "tsx": "^4.19.0"
+    "socket.io-client": "^4.8.4",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
   }
 }

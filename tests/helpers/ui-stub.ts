@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { finished, type Duplex, type Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import type { AppEvents, TerminalSize } from "@crc/shared";
+import type { AppEvents, TerminalSize } from "./protocol.js";
 
 export const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const CONNECTION_PREFIX = "[connection] ";

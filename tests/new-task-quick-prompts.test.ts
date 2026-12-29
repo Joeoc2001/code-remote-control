@@ -2,7 +2,7 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import type { Page, Route } from "playwright";
-import type { CreateQuickPromptRequest, LaunchQuickPromptRequest, QuickPrompt, RepoSource } from "@crc/shared";
+import type { CreateQuickPromptRequest, LaunchQuickPromptRequest, QuickPrompt, RepoSource } from "./helpers/protocol.js";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
 import { makeTask } from "./helpers/task-fixture.js";
 

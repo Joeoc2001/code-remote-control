@@ -1,7 +1,7 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { Page, Route } from "playwright";
-import type { CreateTaskFromTextRequest, CreateTasksRequest, CreateTasksResponse, RepoWorkItem } from "@crc/shared";
+import type { CreateTaskFromTextRequest, CreateTasksRequest, CreateTasksResponse, RepoWorkItem } from "./helpers/protocol.js";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
 import { makeTask } from "./helpers/task-fixture.js";
 

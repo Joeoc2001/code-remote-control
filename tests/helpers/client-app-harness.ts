@@ -1,10 +1,10 @@
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { chromium, type Browser } from "playwright";
-import { TASK_STEPS, type AppEvents, type ConfigSummary, type ConfigTemplate, type Task, type TaskStep } from "@crc/shared";
+import { TASK_STEPS, type AppEvents, type ConfigSummary, type ConfigTemplate, type Task, type TaskStep } from "./protocol.js";
 import { repoRoot, startUiStub, type ConnectionRecord, type StreamSources } from "./ui-stub.js";
+
+const clientDist = process.env.CRC_CLIENT_DIST ?? join(repoRoot, "crates/client/dist");
 
 const stubTask: Task = {
   id: "task-1",
@@ -21,7 +21,9 @@ const stubTask: Task = {
   sourceText: null,
   quickPromptId: null,
   watchedRepoId: null,
+  createdIssueUrl: null,
   configByStep: {
+    create_issue: "default",
     implement: "default",
     fix_ci: "default",
     rebase: "default",
@@ -31,9 +33,15 @@ const stubTask: Task = {
   phase: "paused",
   reviewRequest: null,
   lastReviewedSha: null,
+  lastReviewedDiffHash: null,
+  approval: null,
+  approvalCancelledAt: null,
+  releaseCandidate: null,
+  restack: null,
+  forgeRebase: null,
   activeContainerId: null,
   activeStep: null,
-  attemptsByStep: { implement: 1, fix_ci: 0, rebase: 0, review: 0, address_comments: 0 },
+  attemptsByStep: { create_issue: 0, implement: 1, fix_ci: 0, rebase: 0, review: 0, address_comments: 0 },
   attempts: [],
   completedStages: [],
   stageStartedAt: "2026-01-01T00:00:00.000Z",
@@ -79,21 +87,13 @@ export interface ClientAppHarness {
   stop: () => Promise<void>;
 }
 
-function buildClient(): string {
-  const distDir = mkdtempSync(join(tmpdir(), "crc-client-dist-"));
-  execFileSync("npm", ["run", "build", "-w", "packages/client", "--", "--outDir", distDir, "--emptyOutDir"], {
-    cwd: repoRoot,
-    stdio: "pipe",
-  });
-  return distDir;
-}
-
 export async function startClientApp(
   extraStubs: Record<string, unknown> = {},
   streams: Partial<StreamSources> = {},
 ): Promise<ClientAppHarness> {
-  const prebuiltDist = process.env.CRC_CLIENT_DIST;
-  const clientDist = prebuiltDist ?? buildClient();
+  if (!existsSync(join(clientDist, "index.html"))) {
+    throw new Error(`There is no client in ${clientDist}: run 'docker/client-build.sh build crates/client/dist' or set CRC_CLIENT_DIST`);
+  }
   const extraConfigs = extraStubs["/api/configs"] as { configurations: ConfigSummary[] } | undefined;
   const stubs = {
     ...apiStubs,
@@ -121,7 +121,6 @@ export async function startClientApp(
     stop: async () => {
       await browser.close();
       await server.stop();
-      if (prebuiltDist === undefined) rmSync(clientDist, { recursive: true, force: true });
     },
   };
 }

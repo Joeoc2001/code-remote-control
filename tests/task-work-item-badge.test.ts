@@ -1,8 +1,7 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { Page } from "playwright";
-import type { Task, TaskPhase } from "@crc/shared";
-import { taskWorkItemBadge } from "../packages/client/src/components/taskWorkItemBadge.js";
+import type { Task } from "./helpers/protocol.js";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
 import { makeTask } from "./helpers/task-fixture.js";
 
@@ -20,69 +19,6 @@ function gitlabTask(id: string): Task {
     workItem: { ...task.workItem!, reference: `#${id}`, url: `https://gitlab.example.test/work_items/${id}`, kind: "work_item" },
   };
 }
-
-describe("taskWorkItemBadge", () => {
-  test("labels an issue by its reference and links to it", () => {
-    assert.deepEqual(taskWorkItemBadge(makeTask("12", "agent_running", CREATED_AT)), {
-      url: "https://example.test/issues/12",
-      label: "Issue #12",
-      state: "open",
-    });
-  });
-
-  test("labels a GitLab work item as a work item", () => {
-    assert.deepEqual(taskWorkItemBadge(gitlabTask("7")), {
-      url: "https://gitlab.example.test/work_items/7",
-      label: "Work item #7",
-      state: "open",
-    });
-  });
-
-  test("is closed only once the task is merged", () => {
-    const phases: TaskPhase[] = [
-      "spawning",
-      "agent_running",
-      "waiting_ci",
-      "waiting_approval",
-      "merging",
-      "checking_closure",
-      "merged",
-      "failed",
-      "paused",
-    ];
-    assert.deepEqual(
-      Object.fromEntries(phases.map((phase) => [phase, taskWorkItemBadge(makeTask("1", phase, CREATED_AT))?.state])),
-      {
-        spawning: "open",
-        agent_running: "open",
-        waiting_ci: "open",
-        waiting_approval: "open",
-        merging: "open",
-        checking_closure: "open",
-        merged: "closed",
-        failed: "open",
-        paused: "open",
-      },
-    );
-  });
-
-  test("falls back to the created issue URL before the issue is adopted", () => {
-    assert.deepEqual(taskWorkItemBadge(textTask("t", "https://example.test/issues/99")), {
-      url: "https://example.test/issues/99",
-      label: "Issue",
-      state: "open",
-    });
-  });
-
-  test("prefers the adopted work item over the created issue URL", () => {
-    const task = { ...makeTask("5", "agent_running", CREATED_AT), createdIssueUrl: "https://example.test/issues/other" };
-    assert.equal(taskWorkItemBadge(task)?.url, "https://example.test/issues/5");
-  });
-
-  test("is absent for a text task with no issue yet", () => {
-    assert.equal(taskWorkItemBadge(textTask("t", null)), null);
-  });
-});
 
 const ISSUE_TASK: Task = {
   ...makeTask("12", "waiting_ci", "2026-01-04T00:00:00.000Z"),

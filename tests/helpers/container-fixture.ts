@@ -1,4 +1,4 @@
-import type { ManagedContainer } from "@crc/shared";
+import type { ManagedContainer } from "./protocol.js";
 
 export function makeContainer(id: string, createdAt: string, status = "running"): ManagedContainer {
   return {

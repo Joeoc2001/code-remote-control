@@ -44,6 +44,7 @@ build() {
   export TRUNK_TOOLS_WASM_OPT="version_$BINARYEN_VERSION"
   export TRUNK_TOOLS_TAILWINDCSS="$TAILWIND_VERSION"
   trunk --skip-version-check --offline=true build --release --locked --dist "$dist"
+  find "$dist" -type f \( -name '*.wasm' -o -name '*.js' -o -name '*.css' \) -exec gzip -9 --keep --force --no-name {} +
 }
 
 case "$COMMAND" in

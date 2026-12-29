@@ -14,7 +14,7 @@ pub fn client_files(dist: &Path) -> anyhow::Result<Router> {
     let index =
         std::fs::read_to_string(&index_path).with_context(|| format!("Could not read {}", index_path.display()))?;
     let index = Router::new().fallback_service(get(move || async move { Html(index) }));
-    let files = ServeDir::new(dist).append_index_html_on_directories(false).fallback(index);
+    let files = ServeDir::new(dist).append_index_html_on_directories(false).precompressed_gzip().fallback(index);
     Ok(Router::new().fallback_service(files).layer(map_response(revalidate)))
 }
 
@@ -28,7 +28,7 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use axum::extract::Request;
     use axum::http::StatusCode;
-    use axum::http::header::{CONTENT_TYPE, IF_MODIFIED_SINCE, LAST_MODIFIED};
+    use axum::http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, IF_MODIFIED_SINCE, LAST_MODIFIED};
     use tempfile::TempDir;
     use tower::ServiceExt;
 
@@ -107,5 +107,22 @@ mod tests {
     fn a_missing_client_is_an_error() {
         let error = client_files(Path::new("/nonexistent")).unwrap_err();
         assert_eq!(error.to_string(), "Could not read /nonexistent/index.html");
+    }
+
+    #[tokio::test]
+    async fn serves_the_gzipped_copy_of_a_file_only_to_clients_that_accept_it() {
+        let dist = dist();
+        std::fs::write(dist.path().join("assets/app.wasm.gz"), "gzipped").unwrap();
+        for (accepted, expected_encoding, expected_body) in
+            [("gzip, br", Some("gzip"), "gzipped"), ("br", None, "wasm")]
+        {
+            let request =
+                Request::get("/assets/app.wasm").header(ACCEPT_ENCODING, accepted).body(Body::empty()).unwrap();
+            let response = fetch(&dist, request).await;
+            let encoding = response.headers().get(CONTENT_ENCODING).map(|value| value.to_str().unwrap().to_string());
+            assert_eq!(response.headers()[CONTENT_TYPE], "application/wasm");
+            assert_eq!(encoding.as_deref(), expected_encoding);
+            assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap(), expected_body);
+        }
     }
 }

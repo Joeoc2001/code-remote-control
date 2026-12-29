@@ -1,4 +1,4 @@
-This is a repo for a web app which lets me manage containers for running remote coding-agent instances (Claude Code or the Google Antigravity CLI) on my home PC. It is built with Node/Express/React/Tailwind and integrates with both Docker and GitHub.
+This is a repo for a web app which lets me manage containers for running remote coding-agent instances (Claude Code or the Google Antigravity CLI) on my home PC. It is built in Rust (axum, Leptos compiled to wasm, Tailwind) and integrates with Docker, GitHub and GitLab.
 
 ## Functionality
 
@@ -12,15 +12,33 @@ The repo is composed of 2 docker container definitions:
 
 These can both be found in `./docker`.
 
-The hook scripts both agent harnesses run inside the `env` container live in `./agent-hooks`; `hooks/harness.js` adapts each harness's hook payloads and replies. The server-side half of each harness (the files and env injected at container creation) is in `packages/server/src/harness`.
+The Rust code is a workspace of three crates in `./crates`:
 
-The remainder of the TS code is in `./packages`:
+- `protocol` — Types and logic shared by the other two: configuration schema, container and task shapes, Socket.IO events, agent prompts and release logic.
+- `server` — Two binaries. `crc-server` manages Docker containers, schedules tasks, relays terminals and logs over Socket.IO, and integrates with GitHub/GitLab. `crc-agent` runs *inside* each `env` container: `crc-agent serve` is the metadata server (`/api/code-status`, `/api/instance-status`), and `crc-agent hook …` is what both agent harnesses call from their hooks. `crc-agent` is built without the `server` feature so it stays small. The files and env each harness needs at container creation are in `src/harness`. A third binary, `ui-stub`, serves the client to the browser specs with stubbed API replies and the real realtime code.
+- `client` — Leptos frontend, compiled to wasm by Trunk. xterm.js and socket.io-client are vendored in `vendor/` with checksums; no npm is needed to build it.
 
-- `server` — Express backend; manages Docker containers, relays their terminals and logs over Socket.IO, and integrates with GitHub/GitLab.
-- `client` — React/Tailwind frontend; the UI for creating and monitoring containers.
-- `shared` — Types shared between `server` and `client` (config schemas, container shapes, Socket.IO events).
-- `container-metadata-server` — Lightweight HTTP server that runs *inside* each `env` container; exposes `/api/code-status` with git branch, commit, PR/MR, and pipeline info.
-- `container-metadata-types` — TypeScript types for the `container-metadata-server` API, consumed by both the metadata server and the main server.
+`fixtures/parity` holds inputs and outputs recorded from the TypeScript implementation this replaced; Rust tests replay them.
+
+The server and the `env` image share a contract: the image is tagged `contract-N` and labelled `crc.env.contract`, and the server refuses to create a container from any other number. When a change to one needs a matching change to the other, raise the number in `crates/server/src/docker.rs`, `docker/Dockerfile.env` and `.github/workflows/build.yml` together.
+
+Correctness rules for the server:
+
+- Change stored tasks only inside a `TaskStore` closure that re-checks its preconditions. Never hold a copy of a task across an `await` and write it back: the user may have paused, deleted or revoked it meanwhile.
+- Every outgoing request needs a timeout.
+
+## Building and testing
+
+```
+docker/client-build.sh install-tools ~/.local/bin
+docker/client-build.sh build crates/client/dist
+cargo build -p crc-server --bins
+cargo test --workspace
+npm ci
+npm run typecheck && npm test
+```
+
+`npm test` runs the browser specs and the shell and hook tests in `tests/`, which stay in TypeScript and JavaScript. They use the binaries in `target/debug` and the client in `crates/client/dist`.
 
 # Repo rules:
 - Do not add superfluous comments. Your code should be self-documenting — ideally your code should contain no comments at all.

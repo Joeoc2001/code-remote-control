@@ -1,7 +1,7 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { Page, Route } from "playwright";
-import type { CreateQuickPromptRequest, QuickPrompt, Task, TaskStep } from "@crc/shared";
+import type { CreateQuickPromptRequest, QuickPrompt, Task, TaskStep } from "./helpers/protocol.js";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
 import { makeTask } from "./helpers/task-fixture.js";
 

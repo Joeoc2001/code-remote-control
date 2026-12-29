@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { request, type IncomingMessage } from "node:http";
 import { Duplex, PassThrough } from "node:stream";
 import { io, type ManagerOptions, type Socket, type SocketOptions } from "socket.io-client";
-import type { ClientToServerEvents, ServerToClientEvents, TerminalSize } from "@crc/shared";
+import type { ClientToServerEvents, ServerToClientEvents, TerminalSize } from "./helpers/protocol.js";
 import { startUiStub, type StreamSources, type UiStub } from "./helpers/ui-stub.js";
 
 const MAX_UNACKNOWLEDGED_CHUNKS = 32;
@@ -142,8 +142,8 @@ describe("handshake", () => {
 
   it("is refused with wrong credentials", async () => {
     await start({ accessToken: ACCESS_TOKEN });
-    for (const extraHeaders of [{ authorization: "Bearer wrong" }, { cookie: "crc_access=wrong" }]) {
-      await once(client({ extraHeaders }) as never, "connect_error");
+    for (const [name, value] of [["authorization", "Bearer wrong"], ["cookie", "crc_access=wrong"]]) {
+      await once(client({ extraHeaders: { [name]: value } }) as never, "connect_error");
     }
   });
 

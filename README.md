@@ -322,6 +322,13 @@ services:
     stop_grace_period: 30s
 ```
 
+Agent containers are created from
+`ghcr.io/joeoc2001/code-remote-control-env:contract-2`, which the server pulls by
+itself; override the image with `CRC_ENV_IMAGE`. The number is the contract between
+the server and that image. The server refuses to create a container from an image
+labelled with a different contract, or with none, and the error names the tag to use.
+Containers that already exist keep working when the server is upgraded.
+
 The configuration is read from `/configs/environments.json`; override the path with `CRC_CONFIG_PATH`.
 
 Secrets can be kept out of `environments.json` in a separate JSON file of
@@ -811,13 +818,32 @@ A reverse proxy in front of the server must pass WebSocket upgrades for
 `/socket.io/` and preserve the `Host` header: a browser connection whose `Origin`
 does not match the host is refused.
 
+## Development
+
+The app is written in Rust: `crates/server` (the web server, and the `crc-agent`
+program each agent container runs), `crates/client` (the browser client, compiled
+to WebAssembly) and `crates/protocol` (what they share).
+
+`rust-toolchain.toml` pins the compiler. Building the client also needs Trunk,
+wasm-bindgen, wasm-opt and the Tailwind CLI, which one script downloads at pinned
+versions:
+
+```
+docker/client-build.sh install-tools ~/.local/bin
+docker/client-build.sh build crates/client/dist
+cargo build -p crc-server --bins
+```
+
 ## Tests
 
 ```
-npm install
+cargo test --workspace
+npm ci
+npx playwright install chromium
 npm test
 ```
 
-The suite covers the container session/restart logic (including a pass that drives
-real `tmux`, so `tmux` must be installed), the agent hooks for both harnesses, and the configuration
-schema.
+The Rust tests cover the server, `crc-agent`, the shared logic and the client's
+own logic. `npm test` needs the build above, plus `tmux`: it drives the client in a
+real browser against the real live-update code, and covers the container
+session/restart logic and the agent hooks for both harnesses.
