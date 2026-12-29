@@ -35,7 +35,7 @@ pub struct Repo {
     pub full_name: String,
     pub description: Option<String>,
     pub private: bool,
-    pub default_branch: String,
+    pub default_branch: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

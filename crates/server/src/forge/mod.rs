@@ -3,8 +3,21 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use crc_protocol::{Repo, RepoReviewRequest, RepoSource, RepoWorkItem};
 
+use github::GithubForge;
+use gitlab::GitlabForge;
+
 pub mod body;
+mod diff_hash;
+pub mod github;
+pub mod gitlab;
+pub mod http;
 pub mod mentions;
+mod timestamp;
+
+#[cfg(test)]
+mod http_tests;
+#[cfg(test)]
+mod stub;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewRequestApproval {
@@ -44,4 +57,33 @@ pub trait Forge: Send + Sync {
 pub trait Forges: Send + Sync {
     fn get(&self, source: RepoSource) -> Arc<dyn Forge>;
     async fn list_repos(&self, source: RepoSource) -> anyhow::Result<Option<Vec<Repo>>>;
+}
+
+pub struct HttpForges {
+    github: Arc<GithubForge>,
+    gitlab: Arc<GitlabForge>,
+}
+
+impl HttpForges {
+    pub fn new(github: GithubForge, gitlab: GitlabForge) -> Self {
+        HttpForges { github: Arc::new(github), gitlab: Arc::new(gitlab) }
+    }
+}
+
+#[async_trait]
+impl Forges for HttpForges {
+    fn get(&self, source: RepoSource) -> Arc<dyn Forge> {
+        match source {
+            RepoSource::Github => self.github.clone(),
+            RepoSource::Gitlab => self.gitlab.clone(),
+        }
+    }
+
+    async fn list_repos(&self, source: RepoSource) -> anyhow::Result<Option<Vec<Repo>>> {
+        match source {
+            RepoSource::Github => self.github.list_repos().await.map(Some),
+            RepoSource::Gitlab if self.gitlab.is_configured() => self.gitlab.list_repos().await.map(Some),
+            RepoSource::Gitlab => Ok(None),
+        }
+    }
 }
