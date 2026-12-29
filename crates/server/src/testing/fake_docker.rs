@@ -103,6 +103,7 @@ pub struct World {
     pub local_image: Option<FakeImage>,
     pub registry_image: Option<FakeImage>,
     pub pull_error: Option<String>,
+    pub pull_goes_silent: bool,
     pub log_chunks: Vec<Vec<u8>>,
     pub logs_stay_open: bool,
     pub log_readers_gone: usize,
@@ -193,6 +194,7 @@ impl Connection {
         let segments: Vec<&str> = url.path_segments().unwrap().collect();
         match (request.method.as_str(), segments.as_slice()) {
             ("GET", ["containers", _, "logs"]) => self.send_logs(stream).await,
+            ("POST", ["images", "create"]) if self.world.lock().pull_goes_silent => send_silent_pull(stream).await,
             ("POST", ["exec", id, "start"]) => {
                 assert!(request.upgrade);
                 self.start_exec(id.parse().unwrap(), stream).await;
@@ -377,6 +379,13 @@ impl Connection {
         let status = child.wait().await.unwrap();
         self.world.lock().execs[id].exit_code = Some(status.code().unwrap_or(137));
     }
+}
+
+async fn send_silent_pull(mut stream: UnixStream) {
+    let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n";
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(b"{\"status\":\"Downloading\"}\r\n").await.unwrap();
+    assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
 }
 
 fn listing(id: &str, container: &FakeContainer) -> Value {

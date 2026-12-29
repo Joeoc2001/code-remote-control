@@ -657,6 +657,22 @@ async fn falls_back_to_the_local_image_when_the_pull_fails() {
     assert_eq!(fixture.daemon.world.lock().containers.len(), 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn falls_back_to_the_local_image_when_the_pull_stops_making_progress() {
+    let fixture = Fixture::start().await;
+    {
+        let mut world = fixture.daemon.world.lock();
+        world.registry_image = image("sha256:new", Some("2"));
+        world.pull_goes_silent = true;
+    }
+    let started = tokio::time::Instant::now();
+    let error = fixture.host.pull_latest_image().await.unwrap_err();
+    assert!(error.to_string().contains("made no progress for 120 seconds"), "{error}");
+    assert_eq!(started.elapsed().as_secs(), 120);
+    fixture.create(json!({ "name": "plain" }), with_pull()).await.unwrap();
+    assert_eq!(fixture.daemon.world.lock().containers.len(), 1);
+}
+
 #[tokio::test]
 async fn removes_a_half_created_container_when_a_later_step_fails() {
     let fixture = Fixture::start().await;

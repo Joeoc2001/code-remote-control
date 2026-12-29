@@ -30,6 +30,7 @@ use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use tokio::sync::OnceCell;
+use tokio::time::timeout;
 
 use crate::agent_poke::{AGENT_TMUX_SESSION, build_poke_commands};
 use crate::agents::{
@@ -59,6 +60,7 @@ const DEFAULT_RESTART_POLICY: &str = "on-failure";
 const DEFAULT_RESTART_MAX_RETRIES: u32 = 3;
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
 const METADATA_TIMEOUT: Duration = Duration::from_secs(3);
+const PULL_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 const POKE_SUBMIT_DELAY: Duration = Duration::from_millis(500);
 const LOG_TAIL_LINES: &str = "2000";
 const LOG_FOLLOW_TAIL_LINES: &str = "100";
@@ -715,12 +717,13 @@ impl ContainerHost for DockerHost {
         }
         println!("Pulling latest image: {image}");
         let options = CreateImageOptionsBuilder::default().from_image(image).build();
-        let puller = self.docker.clone().with_timeout(Duration::MAX);
-        puller
-            .create_image(Some(options), None, None)
-            .try_for_each(|_progress| async { Ok(()) })
+        let puller = self.docker.clone().with_timeout(PULL_STALL_TIMEOUT);
+        let mut progress = puller.create_image(Some(options), None, None);
+        while timeout(PULL_STALL_TIMEOUT, progress.try_next())
             .await
-            .inspect_err(|err| eprintln!("Failed to pull image: {err}"))?;
+            .with_context(|| format!("Pulling {image} made no progress for {} seconds", PULL_STALL_TIMEOUT.as_secs()))??
+            .is_some()
+        {}
         println!("Image pull complete");
         Ok(())
     }
