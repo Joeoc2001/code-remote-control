@@ -1,1 +1,12 @@
+mod agent_world;
+mod forge_state;
+mod multi_stage;
+mod perpetual_prompts;
+mod rails;
+mod recovery;
+mod rereview;
+mod resuming;
 mod spawning;
+mod text_tasks;
+mod user_actions_agents;
+mod watching;

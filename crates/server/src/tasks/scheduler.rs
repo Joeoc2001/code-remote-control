@@ -118,10 +118,11 @@ async fn record_task_error(deps: &Deps, task_id: &str, err: &anyhow::Error) {
 }
 
 async fn capture_attempt_log(deps: &Deps, task_id: &str, attempt_index: usize, container_id: &str) {
-    let captured = match deps.agents.get_container_log_tail(container_id).await {
-        Ok(log) => deps.store.write_attempt_log(task_id, attempt_index, &log),
-        Err(err) => Err(err),
-    };
+    let log = deps.agents.get_container_log_tail(container_id).await;
+    if !deps.store.get(task_id).is_some_and(|task| runs_in(&task, container_id)) {
+        return;
+    }
+    let captured = log.and_then(|log| deps.store.write_attempt_log(task_id, attempt_index, &log));
     if let Err(err) = captured {
         eprintln!("Task {task_id}: could not capture log tail of attempt {attempt_index}: {err:?}");
     }
@@ -244,7 +245,8 @@ async fn mark_review_request_merged(deps: &Deps, task_id: &str) -> anyhow::Resul
             }
         }
         if let Some(task) = book.edit(task_id) {
-            task.phase = phase_after_merge(task);
+            let phase = phase_after_merge(task);
+            move_to(task, phase);
             task.merged_at = Some(iso(now));
             task.approval = None;
             task.release_candidate = None;
