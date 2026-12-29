@@ -9,6 +9,8 @@ pub mod event_bus;
 #[cfg(feature = "server")]
 pub mod forge;
 #[cfg(feature = "server")]
+pub mod routes;
+#[cfg(feature = "server")]
 pub mod tasks;
 #[cfg(feature = "server")]
 pub mod validation;
