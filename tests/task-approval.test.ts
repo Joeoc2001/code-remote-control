@@ -1,35 +1,16 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import type { Task, TaskAttempt, UpdateTaskRequest } from "./helpers/protocol.ts";
+import type { Task, UpdateTaskRequest } from "./helpers/protocol.ts";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
-import { makeTask } from "./helpers/task-fixture.ts";
-
-function attempt(overrides: Partial<TaskAttempt>): TaskAttempt {
-  return {
-    step: "implement",
-    containerId: null,
-    headShaBefore: null,
-    diffHashBefore: null,
-    startedAt: "2026-01-01T00:00:00.000Z",
-    finishedAt: "2026-01-01T00:10:00.000Z",
-    finishedObservation: null,
-    error: null,
-    pokeCount: 0,
-    lastPokedAt: null,
-    resumedAt: null,
-    isMaterial: null,
-    closureNotice: null,
-    ...overrides,
-  };
-}
+import { makeAttempt, makeTask } from "./helpers/task-fixture.ts";
 
 const approvedTask: Task = {
   ...makeTask("a", "waiting_ci", "2026-01-01T00:00:00.000Z"),
   approval: { approvedAt: "2026-01-01T02:00:00.000Z", headSha: "0123456789abcdef", diffHash: "diff-hash-1", carriesTo: null, rebasingFrom: null },
   attempts: [
-    attempt({ step: "implement", isMaterial: true }),
-    attempt({ step: "review" }),
-    attempt({ step: "rebase", isMaterial: false }),
+    makeAttempt({ step: "implement", isMaterial: true }),
+    makeAttempt({ step: "review" }),
+    makeAttempt({ step: "rebase", isMaterial: false }),
   ],
 };
 
@@ -61,7 +42,7 @@ const mergedTask: Task = {
   ...makeTask("m", "checking_closure", "2026-01-01T00:00:00.000Z"),
   reviewRequest: { id: "12", url: "https://example.test/pull/12", sourceBranch: "feature" },
   mergedAt: "2026-01-01T03:00:00.000Z",
-  attempts: [attempt({ step: "implement", isMaterial: true })],
+  attempts: [makeAttempt({ step: "implement", isMaterial: true })],
 };
 
 describe("CRC-stored approvals in the task view", () => {

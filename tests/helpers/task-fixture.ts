@@ -1,4 +1,4 @@
-import type { Task, TaskPhase } from "./protocol.ts";
+import type { Task, TaskAttempt, TaskPhase } from "./protocol.ts";
 
 export function makeTask(id: string, phase: TaskPhase, createdAt: string): Task {
   return {
@@ -45,5 +45,24 @@ export function makeTask(id: string, phase: TaskPhase, createdAt: string): Task 
     error: null,
     createdAt,
     updatedAt: createdAt,
+  };
+}
+
+export function makeAttempt(overrides: Partial<TaskAttempt>): TaskAttempt {
+  return {
+    step: "implement",
+    containerId: null,
+    headShaBefore: null,
+    diffHashBefore: null,
+    startedAt: "2026-01-01T00:00:00.000Z",
+    finishedAt: "2026-01-01T00:10:00.000Z",
+    finishedObservation: null,
+    error: null,
+    pokeCount: 0,
+    lastPokedAt: null,
+    resumedAt: null,
+    isMaterial: null,
+    closureNotice: null,
+    ...overrides,
   };
 }

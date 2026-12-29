@@ -1,36 +1,17 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import type { Task, TaskAttempt } from "./helpers/protocol.ts";
+import type { Task } from "./helpers/protocol.ts";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
-import { makeTask } from "./helpers/task-fixture.ts";
-
-function attempt(overrides: Partial<TaskAttempt>): TaskAttempt {
-  return {
-    step: "implement",
-    containerId: null,
-    headShaBefore: null,
-    diffHashBefore: null,
-    startedAt: "2026-01-01T00:00:00.000Z",
-    finishedAt: "2026-01-01T00:10:00.000Z",
-    finishedObservation: null,
-    error: null,
-    pokeCount: 0,
-    lastPokedAt: null,
-    resumedAt: null,
-    isMaterial: null,
-    closureNotice: null,
-    ...overrides,
-  };
-}
+import { makeAttempt, makeTask } from "./helpers/task-fixture.ts";
 
 const SENT_AT = "2026-01-01T00:09:00.000Z";
 
 const task: Task = {
   ...makeTask("c", "waiting_ci", "2026-01-01T00:00:00.000Z"),
   attempts: [
-    attempt({ step: "implement", closureNotice: { closesWorkItem: true, sentAt: SENT_AT } }),
-    attempt({ step: "review", startedAt: "2026-01-01T01:00:00.000Z", finishedAt: "2026-01-01T01:05:00.000Z" }),
-    attempt({
+    makeAttempt({ step: "implement", closureNotice: { closesWorkItem: true, sentAt: SENT_AT } }),
+    makeAttempt({ step: "review", startedAt: "2026-01-01T01:00:00.000Z", finishedAt: "2026-01-01T01:05:00.000Z" }),
+    makeAttempt({
       step: "implement",
       startedAt: "2026-01-01T02:00:00.000Z",
       finishedAt: "2026-01-01T02:05:00.000Z",
