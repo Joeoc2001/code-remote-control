@@ -2,7 +2,6 @@ import { after, afterEach, before, beforeEach, describe, test } from "node:test"
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import type { Page } from "playwright";
-import { emitEvent } from "../packages/server/src/app-events.ts";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
 import { makeContainer } from "./helpers/container-fixture.js";
 
@@ -81,7 +80,7 @@ describe("the browser's connection to the server", () => {
     assert.equal(connects().length, before);
   });
 
-  test("shows the banner while the server is unreachable, then refetches when the session is not recovered", async () => {
+  test("shows the banner while the server is unreachable, then refetches", async () => {
     const { page, containerFetches } = await open("/");
     const banner = page.getByText(BANNER);
     assert.equal(await banner.count(), 0);
@@ -95,7 +94,7 @@ describe("the browser's connection to the server", () => {
     await until(() => containerFetches() > fetchesWhileDown, "the refetch");
   });
 
-  test("replays the events missed during a short drop instead of refetching", async () => {
+  test("refetches after a short drop instead of missing what changed meanwhile", async () => {
     const { page, containerFetches } = await open("/");
     harness.sendEvent("container-updated", makeContainer("before-drop", CREATED_AT, "exited"));
     await page.getByText("before-drop").first().waitFor();
@@ -104,14 +103,17 @@ describe("the browser's connection to the server", () => {
 
     harness.setReachable(false);
     await until(() => harness.connections().at(-1)!.event === "disconnect", "the disconnect");
-    emitEvent("container-updated", makeContainer("during-drop", CREATED_AT, "exited"));
-    harness.setReachable(true);
-
-    await page.getByText("during-drop").first().waitFor();
+    harness.setStub("/api/containers", [makeContainer("during-drop", CREATED_AT, "exited")]);
+    try {
+      harness.setReachable(true);
+      await page.getByText("during-drop").first().waitFor();
+    } finally {
+      harness.setStub("/api/containers", []);
+    }
     await until(() => connects().length === connectsBefore + 1, "the reconnect");
-    assert.equal(connects().at(-1)!.recovered, true);
-    await page.waitForTimeout(300);
-    assert.equal(containerFetches(), fetchesBefore);
+    assert.equal(connects().at(-1)!.recovered, false);
+    assert.ok(containerFetches() > fetchesBefore);
+    assert.equal(await page.getByText("before-drop").count(), 0);
   });
 
   test("stops retrying and says so when the server refuses the credentials", async () => {

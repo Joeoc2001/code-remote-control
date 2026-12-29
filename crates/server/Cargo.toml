@@ -10,6 +10,11 @@ path = "src/main.rs"
 required-features = ["server"]
 
 [[bin]]
+name = "ui-stub"
+path = "src/bin/ui-stub.rs"
+required-features = ["server"]
+
+[[bin]]
 name = "crc-agent"
 path = "src/bin/crc-agent.rs"
 
@@ -31,6 +36,7 @@ server = [
     "dep:subtle",
     "dep:tar",
     "dep:tokio",
+    "dep:tokio-util",
     "dep:tower",
     "dep:tower-http",
     "dep:tracing",
@@ -61,6 +67,7 @@ socketioxide = { version = "0.19", features = ["extensions"], optional = true }
 subtle = { version = "2", optional = true }
 tar = { version = "0.4", default-features = false, optional = true }
 tokio = { version = "1", features = ["full"], optional = true }
+tokio-util = { version = "0.7", features = ["rt"], optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 tower-http = { version = "0.7", features = ["fs"], optional = true }
 tracing = { version = "0.1", optional = true }
@@ -69,6 +76,7 @@ uuid = { version = "1", features = ["v4"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 
 [lints]
 workspace = true
