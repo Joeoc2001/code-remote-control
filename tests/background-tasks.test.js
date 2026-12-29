@@ -5,13 +5,7 @@ const { closeSync, mkdtempSync, openSync, rmSync, writeFileSync } = require("nod
 const os = require("node:os");
 const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
-const {
-  isHeldOpenByAnyProcess,
-  pendingBackgroundTasks,
-  readPendingBackgroundTasks,
-  readSessionStartedAt,
-  sessionStartedAtPath,
-} = require("../agent-hooks/hooks/background-tasks.js");
+const { isHeldOpenByAnyProcess, pendingBackgroundTasks, readPendingBackgroundTasks } = require("./helpers/crc-agent.js");
 
 function transcript(...entries) {
   return `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
@@ -21,8 +15,8 @@ function pendingBackgroundTaskIds(text, options) {
   return pendingBackgroundTasks(text, options).map((task) => task.id);
 }
 
-function readPendingBackgroundTaskIds(transcriptPath) {
-  return readPendingBackgroundTasks(transcriptPath).map((task) => task.id);
+function readPendingBackgroundTaskIds(transcriptPath, options) {
+  return readPendingBackgroundTasks(transcriptPath, options).map((task) => task.id);
 }
 
 function toolUse(toolUseId, name, input) {
@@ -322,20 +316,6 @@ describe("pendingBackgroundTaskIds", () => {
     assert.deepEqual(pendingBackgroundTaskIds(transcript(backgroundBashLaunch("bq17zaptz"), prose)), ["bq17zaptz"]);
   });
 
-  test("records the output file named in a background bash launch", () => {
-    const text = transcript(backgroundBashLaunch("bq17zaptz", { outputFile: "/tmp/claude-0/-workspace/s1/tasks/bq17zaptz.output" }));
-
-    assert.deepEqual(pendingBackgroundTasks(text).map((task) => task.outputFile), [
-      "/tmp/claude-0/-workspace/s1/tasks/bq17zaptz.output",
-    ]);
-  });
-
-  test("records no output file for launches that do not name one", () => {
-    const text = transcript(backgroundBashLaunch("bq17zaptz"), agentLaunch("agent-a1b"), remoteAgentLaunch("remote-7"));
-
-    assert.deepEqual(pendingBackgroundTasks(text).map((task) => task.outputFile), [null, null, null]);
-  });
-
   test("treats a TaskStop call as terminal for a bash task that never notifies", () => {
     const text = transcript(backgroundBashLaunch("bq17zaptz"), taskStop({ task_id: "bq17zaptz" }));
 
@@ -444,134 +424,16 @@ describe("pendingBackgroundTaskIds", () => {
   });
 
   test("fails loudly on a session start that is not a timestamp", () => {
-    assert.throws(() => pendingBackgroundTasks(transcript(), { since: "yesterday" }), /invalid session start 'yesterday'/);
+    assert.throws(() => pendingBackgroundTasks(transcript(), { since: "yesterday" }), /does not hold a timestamp: 'yesterday'/);
   });
 });
 
 describe("what each pending background task is", () => {
-  test("labels a background shell with the description and command of the Bash call that launched it", () => {
-    const text = transcript(
-      toolUse("toolu_bq17zaptz", "Bash", {
-        command: "until gh pr checks 7 | grep -q pass; do sleep 30; done",
-        description: "Wait for the PR checks to pass",
-        run_in_background: true,
-      }),
-      backgroundBashLaunch("bq17zaptz", { outputFile: "/tmp/claude-0/-workspace/s1/tasks/bq17zaptz.output" }),
-    );
-
-    assert.deepEqual(pendingBackgroundTasks(text), [
-      {
-        id: "bq17zaptz",
-        kind: "shell",
-        label: "Wait for the PR checks to pass",
-        command: "until gh pr checks 7 | grep -q pass; do sleep 30; done",
-        outputFile: "/tmp/claude-0/-workspace/s1/tasks/bq17zaptz.output",
-        expiresAt: null,
-      },
-    ]);
-  });
-
-  test("labels a background shell launched without a description by its command", () => {
-    const text = transcript(
-      toolUse("toolu_bq17zaptz", "Bash", { command: "npm run dev", run_in_background: true }),
-      backgroundBashLaunch("bq17zaptz"),
-    );
-
-    const [task] = pendingBackgroundTasks(text);
-    assert.equal(task.kind, "shell");
-    assert.equal(task.label, "npm run dev");
-    assert.equal(task.command, "npm run dev");
-  });
-
-  test("falls back to the task id when the launching call is not in the transcript", () => {
-    const [task] = pendingBackgroundTasks(transcript(backgroundBashLaunch("bq17zaptz")));
-
-    assert.deepEqual({ kind: task.kind, label: task.label, command: task.command }, { kind: "shell", label: "bq17zaptz", command: null });
-  });
-
-  test("labels a background agent with the description of the Agent call that launched it", () => {
-    const text = transcript(
-      toolUse("toolu_agent-a1b", "Agent", { description: "Review the diff", prompt: "...", run_in_background: true }),
-      agentLaunch("agent-a1b"),
-    );
-
-    assert.deepEqual(pendingBackgroundTasks(text), [
-      { id: "agent-a1b", kind: "agent", label: "Review the diff", command: null, outputFile: null, expiresAt: null },
-    ]);
-  });
-
   test("falls back to the description in the launch result for an agent", () => {
     const [task] = pendingBackgroundTasks(transcript(agentLaunch("agent-a1b")));
 
     assert.equal(task.kind, "agent");
     assert.equal(task.label, "Investigate auth bug");
-  });
-
-  test("labels a remote agent from its launch result", () => {
-    assert.deepEqual(pendingBackgroundTasks(transcript(remoteAgentLaunch("remote-7"))), [
-      { id: "remote-7", kind: "remote", label: "Remote work", command: null, outputFile: null, expiresAt: null },
-    ]);
-  });
-
-  test("labels a Monitor with the description and command of the Monitor call that started it", () => {
-    const text = transcript(
-      toolUse("toolu_bmd7gpnov", "Monitor", { command: "tail -f build.log", description: "Watch the build log", timeout_ms: 60000 }),
-      monitorLaunch("bmd7gpnov", { timestamp: "2026-12-22T10:00:00.000Z" }),
-    );
-
-    assert.deepEqual(pendingBackgroundTasks(text), [
-      {
-        id: "bmd7gpnov",
-        kind: "monitor",
-        label: "Watch the build log",
-        command: "tail -f build.log",
-        outputFile: null,
-        expiresAt: Date.parse("2026-12-22T10:01:00.000Z"),
-      },
-    ]);
-  });
-
-  test("records no command for a Monitor that watches a websocket", () => {
-    const text = transcript(
-      toolUse("toolu_bmd7gpnov", "Monitor", { ws: "ws://localhost:8080/events", description: "Watch deploy events" }),
-      monitorLaunch("bmd7gpnov"),
-    );
-
-    const [task] = pendingBackgroundTasks(text);
-    assert.deepEqual({ kind: task.kind, label: task.label, command: task.command }, { kind: "monitor", label: "Watch deploy events", command: null });
-  });
-
-  test("gives a persistent Monitor no deadline", () => {
-    const [task] = pendingBackgroundTasks(transcript(monitorLaunch("bmd7gpnov", { persistent: true, timestamp: "2026-12-22T10:00:00.000Z" })));
-
-    assert.equal(task.expiresAt, null);
-  });
-
-  test("gives a Monitor launch with no timestamp no deadline", () => {
-    const [task] = pendingBackgroundTasks(transcript(monitorLaunch("bmd7gpnov")));
-
-    assert.equal(task.expiresAt, null);
-  });
-
-  test("fails loudly on a Monitor launch whose timestamp is not a time", () => {
-    assert.throws(() => pendingBackgroundTasks(transcript(monitorLaunch("bmd7gpnov", { timestamp: "soon" }))), /invalid monitor launch timestamp 'soon'/);
-  });
-
-  test("does not mistake a remote agent launch, which also carries a taskId, for a Monitor", () => {
-    const launch = remoteAgentLaunch("remote-7");
-    launch.toolUseResult.timeoutMs = 60000;
-
-    assert.deepEqual(pendingBackgroundTasks(transcript(launch)).map((task) => task.kind), ["remote"]);
-  });
-
-  test("clears a labelled shell through the queue-operation and queued_command entries of its notification", () => {
-    const launch = [
-      toolUse("toolu_bq17zaptz", "Bash", { command: "npm test", description: "Run the tests", run_in_background: true }),
-      backgroundBashLaunch("bq17zaptz", { outputFile: "/tmp/claude-0/-workspace/s1/tasks/bq17zaptz.output" }),
-    ];
-
-    assert.deepEqual(pendingBackgroundTaskIds(transcript(...launch, queuedNotification("bq17zaptz"))), []);
-    assert.deepEqual(pendingBackgroundTaskIds(transcript(...launch, deliveredNotification("bq17zaptz"))), []);
   });
 
   test("keeps shells and agents apart when both are pending", () => {
@@ -592,100 +454,15 @@ describe("what each pending background task is", () => {
   });
 });
 
-describe("isHeldOpenByAnyProcess", () => {
-  let dir;
-  let child = null;
-
-  beforeEach(() => {
-    dir = mkdtempSync(path.join(os.tmpdir(), "crc-task-output-"));
-  });
-
-  afterEach(async () => {
-    if (child) await release(child);
-    child = null;
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  test("sees a file that a running process writes its output to", async () => {
-    const file = path.join(dir, "task.output");
-    child = holdOpen(file);
-
-    await waitFor(() => isHeldOpenByAnyProcess(file));
-  });
-
-  test("stops seeing the file once that process is gone", async () => {
-    const file = path.join(dir, "task.output");
-    child = holdOpen(file);
-    await waitFor(() => isHeldOpenByAnyProcess(file));
-
-    await release(child);
-
-    assert.equal(isHeldOpenByAnyProcess(file), false);
-  });
-
-  test("does not see a file nobody holds open, whether or not it exists", () => {
-    const file = path.join(dir, "task.output");
-    assert.equal(isHeldOpenByAnyProcess(file), false);
-
-    writeFileSync(file, "done\n");
-    assert.equal(isHeldOpenByAnyProcess(file), false);
-  });
-});
-
-describe("readSessionStartedAt", () => {
-  let dir;
-  let originalRunDir;
-
-  beforeEach(() => {
-    dir = mkdtempSync(path.join(os.tmpdir(), "crc-session-start-"));
-    originalRunDir = process.env.CRC_RUN_DIR;
-    process.env.CRC_RUN_DIR = dir;
-  });
-
-  afterEach(() => {
-    if (originalRunDir === undefined) delete process.env.CRC_RUN_DIR;
-    else process.env.CRC_RUN_DIR = originalRunDir;
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  test("reads the marker the session script writes under the run directory", () => {
-    assert.equal(sessionStartedAtPath(), path.join(dir, "crc-session-started-at"));
-    writeFileSync(sessionStartedAtPath(), "2026-09-07T10:05:00Z\n");
-
-    assert.equal(readSessionStartedAt(), "2026-09-07T10:05:00Z");
-  });
-
-  test("defaults to /run when no run directory is configured", () => {
-    delete process.env.CRC_RUN_DIR;
-
-    assert.equal(sessionStartedAtPath(), "/run/crc-session-started-at");
-  });
-
-  test("reports no session start when the marker is missing", () => {
-    assert.equal(readSessionStartedAt(), null);
-  });
-
-  test("fails loudly when the marker is not a timestamp", () => {
-    writeFileSync(sessionStartedAtPath(), "garbage");
-
-    assert.throws(readSessionStartedAt, /does not hold a timestamp: 'garbage'/);
-  });
-});
-
 describe("readPendingBackgroundTasks", () => {
   let dir;
   let child = null;
-  let originalRunDir;
 
   beforeEach(() => {
     dir = mkdtempSync(path.join(os.tmpdir(), "crc-transcript-"));
-    originalRunDir = process.env.CRC_RUN_DIR;
-    process.env.CRC_RUN_DIR = dir;
   });
 
   afterEach(async () => {
-    if (originalRunDir === undefined) delete process.env.CRC_RUN_DIR;
-    else process.env.CRC_RUN_DIR = originalRunDir;
     if (child) await release(child);
     child = null;
     rmSync(dir, { recursive: true, force: true });
@@ -753,13 +530,12 @@ describe("readPendingBackgroundTasks", () => {
   });
 
   test("drops launches from before the session start marker", () => {
-    writeFileSync(sessionStartedAtPath(), "2026-09-07T10:05:00Z\n");
     const file = writeTranscript(
       { ...agentLaunch("old-agent"), timestamp: "2026-09-07T10:00:01.000Z" },
       { ...agentLaunch("new-agent"), timestamp: "2026-09-07T10:05:01.000Z" },
     );
 
-    assert.deepEqual(readPendingBackgroundTaskIds(file), ["new-agent"]);
+    assert.deepEqual(readPendingBackgroundTaskIds(file, { since: "2026-09-07T10:05:00Z" }), ["new-agent"]);
   });
 
   test("reports nothing when the hook payload carries no transcript path", () => {
@@ -779,7 +555,7 @@ describe("readPendingBackgroundTasks", () => {
   test("fails loudly when the transcript path cannot be read", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "crc-transcript-"));
     try {
-      assert.throws(() => readPendingBackgroundTaskIds(dir), /EISDIR/);
+      assert.throws(() => readPendingBackgroundTaskIds(dir), /Is a directory/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

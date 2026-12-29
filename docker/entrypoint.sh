@@ -46,7 +46,7 @@ AGENT_SESSION="${CRC_TMUX_SESSION:?CRC_TMUX_SESSION must name the tmux session t
 /opt/crc/start-agent-session.sh "$AGENT_SESSION"
 
 echo "Starting container metadata server..."
-tsx /opt/crc/packages/container-metadata-server/src/index.ts &
+crc-agent serve &
 METADATA_SERVER_PID=$!
 trap 'kill "$METADATA_SERVER_PID" 2>/dev/null || true; exit 143' TERM INT
 

@@ -1,13 +1,11 @@
 const { test, describe, beforeEach, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
-const { execFileSync, spawnSync } = require("node:child_process");
 const { existsSync, mkdtempSync, readFileSync, rmSync } = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { git, makeRoot, makeWorkspace, runHook, writeStub, writeTranscript } = require("./helpers/git-hygiene-harness.js");
-const { harnessFromArgv, readPayload, reply } = require("../agent-hooks/hooks/harness.js");
+const { runAgentHook, tryAgentHook } = require("./helpers/crc-agent.js");
 
-const HOOKS_DIR = path.join(__dirname, "..", "agent-hooks", "hooks");
 const ANTIGRAVITY = ["--harness", "antigravity"];
 const CONVERSATION_ID = "79ae2b51-61f8-4f51-b847-989d572b72b5";
 
@@ -36,76 +34,6 @@ function claudeBackgroundAgentLaunch(agentId) {
     toolUseResult: { isAsync: true, status: "async_launched", agentId, description: "Review the diff" },
   };
 }
-
-describe("harness adapter", () => {
-  test("defaults to claude so the Claude Code hook commands need no flag", () => {
-    assert.equal(harnessFromArgv(["node", "git-hygiene.js"]), "claude");
-    assert.equal(harnessFromArgv(["node", "instance-status.js", "working"]), "claude");
-  });
-
-  test("reads the harness from the flag wherever it appears", () => {
-    assert.equal(harnessFromArgv(["node", "instance-status.js", "working", "--harness", "antigravity", "--event", "PostToolUse"]), "antigravity");
-  });
-
-  test("fails loudly on a harness it does not know", () => {
-    assert.throws(() => harnessFromArgv(["node", "x.js", "--harness", "codex"]), /--harness expects one of claude, antigravity, got 'codex'/);
-    assert.throws(() => harnessFromArgv(["node", "x.js", "--harness"]), /--harness expects one of/);
-  });
-
-  test("normalises a Claude Code payload", () => {
-    assert.deepEqual(
-      readPayload("claude", { session_id: "s1", transcript_path: "/t.jsonl", prompt: "hi", stop_hook_active: true }),
-      { sessionId: "s1", transcriptPath: "/t.jsonl", prompt: "hi", continuedByStopHook: true, backgroundBusy: false, cancelledByUser: false },
-    );
-    assert.equal(readPayload("claude", { session_id: "s1" }).continuedByStopHook, false);
-  });
-
-  test("normalises an Antigravity payload", () => {
-    const payload = stopPayload();
-    assert.deepEqual(readPayload("antigravity", payload), {
-      sessionId: CONVERSATION_ID,
-      transcriptPath: payload.transcriptPath,
-      prompt: "do the thing",
-      continuedByStopHook: false,
-      backgroundBusy: false,
-      cancelledByUser: false,
-    });
-  });
-
-  test("treats a stop that follows a forced continue as continued, as Antigravity counts executions per turn", () => {
-    assert.equal(readPayload("antigravity", stopPayload({ executionNum: 1 })).continuedByStopHook, true);
-    assert.equal(readPayload("antigravity", stopPayload({ executionNum: 10 })).continuedByStopHook, true);
-    assert.equal(readPayload("antigravity", stopPayload({ continuationActive: true })).continuedByStopHook, true);
-  });
-
-  test("reads background work and user cancellation from an Antigravity stop", () => {
-    assert.equal(readPayload("antigravity", stopPayload({ fullyIdle: false })).backgroundBusy, true);
-    assert.equal(readPayload("antigravity", stopPayload({ terminationReason: "USER_CANCELED" })).cancelledByUser, true);
-    assert.equal(readPayload("antigravity", stopPayload({ terminationReason: "ERROR" })).cancelledByUser, false);
-  });
-
-  test("an Antigravity pre-invocation payload without stop fields is neither continued nor busy", () => {
-    const normalised = readPayload("antigravity", { conversationId: CONVERSATION_ID, lastUserInput: "hi", invocationNum: 3 });
-    assert.equal(normalised.continuedByStopHook, false);
-    assert.equal(normalised.backgroundBusy, false);
-    assert.equal(normalised.prompt, "hi");
-  });
-
-  test("Claude Code hooks stay silent except to block a stop", () => {
-    assert.equal(reply("claude").event("PreToolUse"), "");
-    assert.equal(reply("claude").event(null), "");
-    assert.equal(reply("claude").stopAllowed(), "");
-    assert.deepEqual(JSON.parse(reply("claude").stopBlocked("why")), { decision: "block", reason: "why" });
-  });
-
-  test("Antigravity hooks always answer in JSON, allowing tools and continuing instead of blocking", () => {
-    assert.deepEqual(JSON.parse(reply("antigravity").event("PreToolUse")), { decision: "allow" });
-    assert.deepEqual(JSON.parse(reply("antigravity").event("PostToolUse")), {});
-    assert.deepEqual(JSON.parse(reply("antigravity").event("PreInvocation")), {});
-    assert.deepEqual(JSON.parse(reply("antigravity").stopAllowed()), {});
-    assert.deepEqual(JSON.parse(reply("antigravity").stopBlocked("why")), { decision: "continue", reason: "why" });
-  });
-});
 
 describe("git-hygiene stop hook under Antigravity", () => {
   let root;
@@ -283,7 +211,7 @@ exit 0
   });
 
   test("fails loudly when started for an unknown harness", () => {
-    const result = spawnSync("node", [path.join(HOOKS_DIR, "git-hygiene.js"), "--harness", "codex"], { input: "{}", encoding: "utf-8" });
+    const result = tryAgentHook(["git-hygiene", "--harness", "codex"]);
 
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /--harness expects one of claude, antigravity, got 'codex'/);
@@ -301,16 +229,10 @@ describe("instance-status and task-description hooks under Antigravity", () => {
     rmSync(runDir, { recursive: true, force: true });
   });
 
-  function run(script, args, payload, env = {}) {
-    return execFileSync("node", [path.join(HOOKS_DIR, script), ...args], {
-      input: JSON.stringify(payload),
-      encoding: "utf-8",
-      env: {
-        PATH: process.env.PATH,
-        CRC_RUN_DIR: runDir,
-        CRC_INSTANCE_STATUS_PATH: path.join(runDir, "crc-instance-status.json"),
-        ...env,
-      },
+  function run(hook, args, payload, env = {}) {
+    return runAgentHook([hook, ...args], {
+      payload,
+      env: { CRC_RUN_DIR: runDir, CRC_INSTANCE_STATUS_PATH: path.join(runDir, "crc-instance-status.json"), ...env },
     });
   }
 
@@ -324,7 +246,7 @@ describe("instance-status and task-description hooks under Antigravity", () => {
   }
 
   test("a question tool is allowed to run and marks the agent as waiting", () => {
-    const stdout = run("instance-status.js", ["waiting", ...ANTIGRAVITY, "--event", "PreToolUse"], {
+    const stdout = run("instance-status", ["waiting", ...ANTIGRAVITY, "--event", "PreToolUse"], {
       hookEventName: "PreToolUse",
       toolCall: { name: "ask_question", args: {} },
     });
@@ -334,26 +256,26 @@ describe("instance-status and task-description hooks under Antigravity", () => {
   });
 
   test("a finished tool call answers with an empty object and marks the agent as working", () => {
-    const stdout = run("instance-status.js", ["working", ...ANTIGRAVITY, "--event", "PostToolUse"], { hookEventName: "PostToolUse" });
+    const stdout = run("instance-status", ["working", ...ANTIGRAVITY, "--event", "PostToolUse"], { hookEventName: "PostToolUse" });
 
     assert.deepEqual(JSON.parse(stdout), {});
     assert.equal(status().state, "working");
   });
 
   test("the Claude Code form of the status hook still prints nothing", () => {
-    assert.equal(run("instance-status.js", ["working"], {}), "");
+    assert.equal(run("instance-status", ["working"], {}), "");
     assert.equal(status().state, "working");
   });
 
   test("an invalid state still fails loudly under Antigravity", () => {
-    const result = spawnSync("node", [path.join(HOOKS_DIR, "instance-status.js"), "idle", ...ANTIGRAVITY], { encoding: "utf-8" });
+    const result = tryAgentHook(["instance-status", "idle", ...ANTIGRAVITY]);
 
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /expects one of working, waiting, awaiting-background, finished, got 'idle'/);
   });
 
   test("records the task description from the last user input before a model invocation", () => {
-    const stdout = run("task-description.js", [...ANTIGRAVITY, "--event", "PreInvocation"], {
+    const stdout = run("task-description", [...ANTIGRAVITY, "--event", "PreInvocation"], {
       conversationId: CONVERSATION_ID,
       hookEventName: "PreInvocation",
       invocationNum: 0,
@@ -366,7 +288,7 @@ describe("instance-status and task-description hooks under Antigravity", () => {
 
   test("rewrites the same description on every invocation of a turn", () => {
     for (const invocationNum of [0, 1, 2]) {
-      run("task-description.js", [...ANTIGRAVITY, "--event", "PreInvocation"], { invocationNum, lastUserInput: "the task" });
+      run("task-description", [...ANTIGRAVITY, "--event", "PreInvocation"], { invocationNum, lastUserInput: "the task" });
     }
 
     assert.equal(description(), "the task\n");
@@ -375,7 +297,7 @@ describe("instance-status and task-description hooks under Antigravity", () => {
   test("does not record the resume prompt as the task description", () => {
     const resumePrompt = "The container running this session was restarted";
     const stdout = run(
-      "task-description.js",
+      "task-description",
       [...ANTIGRAVITY, "--event", "PreInvocation"],
       { lastUserInput: resumePrompt },
       { CRC_RESUME_PROMPT: resumePrompt },
@@ -386,13 +308,13 @@ describe("instance-status and task-description hooks under Antigravity", () => {
   });
 
   test("ignores the Claude Code prompt field under Antigravity and the Antigravity field under Claude Code", () => {
-    run("task-description.js", [...ANTIGRAVITY], { prompt: "claude shaped" });
+    run("task-description", [...ANTIGRAVITY], { prompt: "claude shaped" });
     assert.equal(description(), null);
 
-    assert.equal(run("task-description.js", [], { lastUserInput: "antigravity shaped" }), "");
+    assert.equal(run("task-description", [], { lastUserInput: "antigravity shaped" }), "");
     assert.equal(description(), null);
 
-    assert.equal(run("task-description.js", [], { prompt: "claude shaped" }), "");
+    assert.equal(run("task-description", [], { prompt: "claude shaped" }), "");
     assert.equal(description(), "claude shaped\n");
   });
 });
