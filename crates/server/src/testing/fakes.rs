@@ -2,21 +2,25 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
 use chrono::TimeDelta;
 use crc_protocol::time::{Instant, parse_iso};
 use crc_protocol::{
     AppEvent, ClaudeOauth, ContainerCodeStatus, GitConfig, InstanceStatus, ManagedContainer, QuickPrompt, Repo,
     RepoRef, RepoReviewRequest, RepoSource, RepoWorkItem, ResolvedAgent, ResolvedConfigFile, ResolvedEnvironmentConfig,
-    Task, WatchedRepo,
+    Task, TerminalSize, WatchedRepo,
 };
+use futures_util::{StreamExt, stream};
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use tempfile::TempDir;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::agents::{AgentRuntime, CreateContainerOptions, TaskContainer, TaskSpawn};
+use crate::agents::{
+    AgentRuntime, ContainerHost, CreateContainerOptions, LogLines, MetadataServerError, TaskContainer, TaskSpawn,
+    TerminalAttachment,
+};
 use crate::clock::Clock;
 use crate::event_bus::EventBus;
 use crate::forge::{Forge, Forges, RestackTarget, ReviewRequestApproval};
@@ -38,6 +42,9 @@ pub enum Op {
     FetchInstanceStatus,
     FetchCodeStatus,
     PokeAgent,
+    ListContainers,
+    PullLatestImage,
+    OpenLogLines,
     ListRepos,
     ListWorkItems,
     ListReviewRequests,
@@ -64,6 +71,14 @@ pub struct Created {
     pub spawn: TaskSpawn,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Launched {
+    pub config_name: String,
+    pub repo: RepoRef,
+    pub prompt: Option<String>,
+    pub pull_image: bool,
+}
+
 pub type Hook = Arc<dyn Fn(&Deps) + Send + Sync>;
 
 pub struct WorldState {
@@ -79,6 +94,10 @@ pub struct WorldState {
     pub instance_status: HashMap<String, InstanceStatus>,
     pub code_status: HashMap<String, ContainerCodeStatus>,
     pub log_tail: String,
+    pub log_batches: Vec<Result<Vec<String>, String>>,
+    pub metadata_status: Option<u16>,
+    pub refused_prompts: HashMap<String, String>,
+    pub unremovable: HashMap<String, String>,
 
     pub snapshot: Vec<RepoReviewRequest>,
     pub single_items: HashMap<String, RepoReviewRequest>,
@@ -93,6 +112,10 @@ pub struct WorldState {
     pub forge_approved_at: HashMap<String, String>,
 
     pub created: Vec<Created>,
+    pub launched: Vec<Launched>,
+    pub image_pulls: usize,
+    pub logs_opened: Vec<String>,
+    pub status_fetches: Vec<String>,
     pub removed: Vec<String>,
     pub pokes: Vec<(String, String)>,
     pub rebased: Vec<String>,
@@ -151,6 +174,12 @@ impl World {
         }
         error.map_or(Ok(()), |error| Err(anyhow!(error)))
     }
+
+    fn fetch_metadata(&self, name: &str, path: &'static str) -> anyhow::Result<()> {
+        let mut state = self.state.lock();
+        state.status_fetches.push(format!("{name}{path}"));
+        state.metadata_status.map_or(Ok(()), |status| Err(MetadataServerError { status, path }.into()))
+    }
 }
 
 impl Clock for World {
@@ -199,13 +228,27 @@ impl AgentRuntime for World {
     ) -> anyhow::Result<ManagedContainer> {
         self.enter(Op::CreateContainer)?;
         let mut state = self.state.lock();
-        let id = format!("abcd00000000000{}", state.created.len());
-        state.created.push(Created {
-            config_name: config.name.clone(),
-            repo_full_name: repo.repo_full_name.clone(),
-            prompt: options.initial_prompt.context("the scheduler always prompts")?,
-            spawn: options.task.context("the scheduler always labels its containers")?,
-        });
+        let id = format!("abcd00000000000{}", state.created.len() + state.launched.len());
+        let CreateContainerOptions { initial_prompt, pull_image, task } = options;
+        match task {
+            Some(spawn) => state.created.push(Created {
+                config_name: config.name.clone(),
+                repo_full_name: repo.repo_full_name.clone(),
+                prompt: initial_prompt.context("the scheduler always prompts")?,
+                spawn,
+            }),
+            None => {
+                if let Some(error) = initial_prompt.as_ref().and_then(|prompt| state.refused_prompts.get(prompt)) {
+                    bail!("{error}");
+                }
+                state.launched.push(Launched {
+                    config_name: config.name.clone(),
+                    repo: repo.clone(),
+                    prompt: initial_prompt,
+                    pull_image,
+                });
+            }
+        }
         let container = fixtures::container(&id, &format!("crc-spawned-{id}"), "running");
         state.containers.insert(id, container.clone());
         Ok(container)
@@ -221,6 +264,9 @@ impl AgentRuntime for World {
     async fn remove_container(&self, id: &str) -> anyhow::Result<()> {
         self.enter(Op::RemoveContainer)?;
         let mut state = self.state.lock();
+        if let Some(error) = state.unremovable.get(id) {
+            bail!("{error}");
+        }
         state.removed.push(id.to_string());
         state.containers.shift_remove(id);
         Ok(())
@@ -237,12 +283,14 @@ impl AgentRuntime for World {
 
     async fn fetch_instance_status(&self, name: &str) -> anyhow::Result<InstanceStatus> {
         self.enter(Op::FetchInstanceStatus)?;
+        self.fetch_metadata(name, "/api/instance-status")?;
         let status = self.state.lock().instance_status.get(name).cloned();
         status.with_context(|| format!("No instance status stubbed for {name}"))
     }
 
     async fn fetch_code_status(&self, name: &str) -> anyhow::Result<ContainerCodeStatus> {
         self.enter(Op::FetchCodeStatus)?;
+        self.fetch_metadata(name, "/api/code-status")?;
         let status = self.state.lock().code_status.get(name).cloned();
         status.with_context(|| format!("No code status stubbed for {name}"))
     }
@@ -251,6 +299,32 @@ impl AgentRuntime for World {
         self.enter(Op::PokeAgent)?;
         self.state.lock().pokes.push((container_id.to_string(), message.to_string()));
         Ok(())
+    }
+}
+
+#[async_trait]
+impl ContainerHost for World {
+    async fn list_containers(&self) -> anyhow::Result<Vec<ManagedContainer>> {
+        self.enter(Op::ListContainers)?;
+        Ok(self.state.lock().containers.values().cloned().collect())
+    }
+
+    async fn pull_latest_image(&self) -> anyhow::Result<()> {
+        self.state.lock().image_pulls += 1;
+        self.enter(Op::PullLatestImage)
+    }
+
+    async fn open_log_lines(&self, id: &str) -> anyhow::Result<LogLines> {
+        self.enter(Op::OpenLogLines)?;
+        let mut state = self.state.lock();
+        state.logs_opened.push(id.to_string());
+        let batches: Vec<_> =
+            state.log_batches.iter().cloned().map(|batch| batch.map_err(|err| anyhow!(err))).collect();
+        Ok(stream::iter(batches).boxed())
+    }
+
+    async fn attach_terminal(&self, id: &str, _size: TerminalSize) -> anyhow::Result<TerminalAttachment> {
+        bail!("No terminal stubbed for {id}")
     }
 }
 
@@ -399,6 +473,10 @@ impl Harness {
                 instance_status: HashMap::new(),
                 code_status: HashMap::new(),
                 log_tail: "captured log tail".into(),
+                log_batches: Vec::new(),
+                metadata_status: None,
+                refused_prompts: HashMap::new(),
+                unremovable: HashMap::new(),
                 snapshot: Vec::new(),
                 single_items: HashMap::new(),
                 repos: Some(Vec::new()),
@@ -411,6 +489,10 @@ impl Harness {
                 trees: HashMap::new(),
                 forge_approved_at: HashMap::new(),
                 created: Vec::new(),
+                launched: Vec::new(),
+                image_pulls: 0,
+                logs_opened: Vec::new(),
+                status_fetches: Vec::new(),
                 removed: Vec::new(),
                 pokes: Vec::new(),
                 rebased: Vec::new(),

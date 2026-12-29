@@ -31,6 +31,20 @@ pub struct CreateContainerOptions {
     pub task: Option<TaskSpawn>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetadataServerError {
+    pub status: u16,
+    pub path: &'static str,
+}
+
+impl std::fmt::Display for MetadataServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Container metadata server returned {} for {}", self.status, self.path)
+    }
+}
+
+impl std::error::Error for MetadataServerError {}
+
 #[async_trait]
 pub trait AgentRuntime: Send + Sync {
     async fn load_configurations(&self) -> anyhow::Result<Arc<ResolvedConfigFile>>;
