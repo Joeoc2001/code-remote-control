@@ -127,7 +127,7 @@ jobs:
         run: |
           mkdir smoke-configs
           echo '{"git":{"email":"smoke@example.com","username":"smoke"},"configurations":[]}' > smoke-configs/environments.json
-          docker run -d --name app-smoke -e GITHUB_TOKEN=smoke -v "$PWD/smoke-configs:/configs:ro" -p 3000:3000 "${APP_IMAGE}:${{ github.sha }}"
+          docker run -d --name app-smoke -e GITHUB_TOKEN=smoke -v "$PWD/smoke-configs:/configs:ro" -v /var/run/docker.sock:/var/run/docker.sock -p 3000:3000 "${APP_IMAGE}:${{ github.sha }}"
           for i in $(seq 1 30); do
             if curl -fsS http://localhost:3000/api/build-info; then
               echo
