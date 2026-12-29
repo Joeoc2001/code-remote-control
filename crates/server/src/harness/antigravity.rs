@@ -1,6 +1,7 @@
 use crc_protocol::ResolvedGeminiAuth;
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
+use strum::IntoStaticStr;
 
 use super::{
     GIT_HYGIENE_HOOK_TIMEOUT_SECONDS, HarnessSetup, WORKSPACE_DIR, hook_command, json_file, record, with_forced_entries,
@@ -16,19 +17,11 @@ const FORCED_ALLOWED_ACTIONS: [&str; 5] = ["command(*)", "write_file(*)", "read_
 const QUESTION_TOOLS_MATCHER: &str = "ask_question|ask_permission";
 const EVERY_TOOL_MATCHER: &str = "";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, IntoStaticStr)]
+#[strum(serialize_all = "snake_case", const_into_str)]
 pub(super) enum AuthMode {
     ApiKey,
     Oauth,
-}
-
-impl AuthMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            AuthMode::ApiKey => "api_key",
-            AuthMode::Oauth => "oauth",
-        }
-    }
 }
 
 pub(super) fn build_hooks() -> Value {
@@ -96,7 +89,7 @@ pub(super) fn build_setup(gemini: &ResolvedGeminiAuth, config: Option<&Map<Strin
             json_file(ONBOARDING_PATH, &build_onboarding(enterprise), 0o600),
             json_file(HOOKS_PATH, &build_hooks(), 0o444),
         ],
-        env: IndexMap::from([(AUTH_MODE_ENV.to_string(), auth_mode.as_str().to_string())]),
+        env: IndexMap::from([(AUTH_MODE_ENV.to_string(), auth_mode.into_str().to_string())]),
     };
     match gemini {
         ResolvedGeminiAuth::ApiKey(api_key) => {

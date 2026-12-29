@@ -128,9 +128,9 @@ async fn lists_prs_whose_description_is_unusable_or_which_come_from_a_fork_with_
 #[tokio::test]
 async fn rejects_an_invalid_repository() {
     Api::new([])
-        .get("/api/attachable-review-requests?repoFullName=acme/widgets&repoSource=svn")
+        .get("/api/attachable-review-requests?repoFullName=widgets&repoSource=github")
         .await
-        .assert_error(400, "repoSource must be 'github' or 'gitlab'");
+        .assert_error(400, "GitHub repoFullName must be in owner/repo format");
 }
 
 #[tokio::test]
@@ -247,11 +247,9 @@ async fn rejects_both_or_neither_of_template_id_and_config_name_and_an_unknown_t
 }
 
 #[tokio::test]
-async fn rejects_a_request_missing_the_pr_or_work_item_id() {
+async fn rejects_a_request_missing_the_work_item_id() {
     let api = stubbed([], vec![]);
-    for fields in [json!({ "reviewRequestId": "absent" }), json!({ "workItemId": 7 }), json!({ "repoFullName": "" })] {
-        api.attach(fields).await.assert_error(400, "repoFullName, reviewRequestId, and workItemId are required");
-    }
+    assert_eq!(api.attach(json!({ "workItemId": null })).await.status, 422);
 }
 
 #[tokio::test]

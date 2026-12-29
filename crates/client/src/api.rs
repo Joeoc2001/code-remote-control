@@ -1,10 +1,12 @@
 use std::fmt::Display;
 
 use crc_protocol::{
-    AttachableReviewRequest, ConfigSummary, ConfigSummaryFile, ConfigTemplate, ContainerCodeStatus,
-    CreateContainerRequest, CreateContainersRequest, CreateContainersResponse, CreateTasksResponse, InstanceStatus,
-    ManagedContainer, QuickPrompt, RepoRef, RepoReviewRequest, RepoSource, RepoWorkItem, SaveConfigTemplateRequest,
-    Task, TaskConfigChoice, WatchedRepo,
+    ApprovalRequest, AttachTaskRequest, AttachableReviewRequest, ConfigSummary, ConfigSummaryFile, ConfigTemplate,
+    ContainerCodeStatus, CreateContainerRequest, CreateContainersRequest, CreateContainersResponse,
+    CreateQuickPromptRequest, CreateTaskFromTextRequest, CreateTasksRequest, CreateTasksResponse, InstanceStatus,
+    ManagedContainer, PhaseRequest, QuickPrompt, QuickPromptPatch, ReleaseCandidateRequest, RemovalErrors, RepoRef,
+    RepoReviewRequest, RepoSource, RepoWorkItem, SaveConfigTemplateRequest, Task, TaskConfigChoice, TaskPatch,
+    WatchRepoRequest, WatchedRepo, WatchedRepoPatch,
 };
 use js_sys::{JsString, encode_uri_component};
 use serde::de::DeserializeOwned;
@@ -133,7 +135,7 @@ fn encoded(segment: &str) -> String {
 fn repo_query(repo: &RepoRef) -> String {
     let params = UrlSearchParams::new().expect("an empty query is valid");
     params.append("repoFullName", &repo.repo_full_name);
-    params.append("repoSource", repo.repo_source.as_str());
+    params.append("repoSource", repo.repo_source.into_str());
     params.to_string().into()
 }
 
@@ -151,12 +153,7 @@ pub async fn fetch_container(id: &str) -> Result<ManagedContainer> {
 }
 
 pub async fn create_container(config_name: String, repo: RepoRef) -> Result<ManagedContainer> {
-    let request = CreateContainerRequest {
-        config_name,
-        repo_full_name: repo.repo_full_name,
-        repo_source: repo.repo_source,
-        initial_prompt: None,
-    };
+    let request = CreateContainerRequest { repo, config_name, initial_prompt: None };
     send("POST", "/containers", &request).await?.or_fail("Failed to create container")?.json()
 }
 
@@ -165,12 +162,7 @@ pub async fn create_containers(
     repo: RepoRef,
     prompts: Vec<String>,
 ) -> Result<CreateContainersResponse> {
-    let request = CreateContainersRequest {
-        config_name,
-        repo_full_name: repo.repo_full_name,
-        repo_source: repo.repo_source,
-        prompts,
-    };
+    let request = CreateContainersRequest { repo, config_name, prompts };
     send("POST", "/containers/many", &request).await?.or_fail("Failed to create containers")?.json()
 }
 
@@ -178,22 +170,11 @@ pub async fn delete_container(id: &str) -> Result<()> {
     delete(&format!("/containers/{id}")).await?.or_fail("Failed to delete container").map(drop)
 }
 
-#[derive(Deserialize)]
-struct BulkDeleteErrors {
-    errors: Vec<BulkDeleteError>,
-}
-
-#[derive(Deserialize)]
-struct BulkDeleteError {
-    id: String,
-    error: String,
-}
-
 fn bulk_delete_result(reply: Reply, what: &str) -> Result<()> {
     match reply.status {
         204 => Ok(()),
         MULTI_STATUS => {
-            let BulkDeleteErrors { errors } = reply.json()?;
+            let RemovalErrors { errors, .. } = reply.json()?;
             let listed: Vec<String> = errors.iter().map(|failed| format!("{}: {}", failed.id, failed.error)).collect();
             Err(ApiError::new(format!("Failed to delete {} {what}: {}", errors.len(), listed.join("; "))))
         }
@@ -313,53 +294,20 @@ pub async fn fetch_task(id: &str) -> Result<Task> {
     get(&format!("/tasks/{id}")).await?.or_fail("Failed to fetch task")?.json()
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ForRepo<T> {
-    #[serde(flatten)]
-    repo: RepoRef,
-    #[serde(flatten)]
-    request: T,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkItems {
-    work_item_ids: Vec<String>,
-    #[serde(flatten)]
-    config: TaskConfigChoice,
-}
-
 pub async fn create_tasks(
     repo: RepoRef,
     work_item_ids: Vec<String>,
     config: TaskConfigChoice,
 ) -> Result<CreateTasksResponse> {
-    let reply = send("POST", "/tasks", &ForRepo { repo, request: WorkItems { work_item_ids, config } }).await?;
+    let reply = send("POST", "/tasks", &CreateTasksRequest { repo, work_item_ids, config }).await?;
     if reply.status == CONFLICT { reply.json() } else { reply.or_server_error("Failed to create tasks")?.json() }
 }
 
-#[derive(Serialize)]
-struct SourceText {
-    text: String,
-    #[serde(flatten)]
-    config: TaskConfigChoice,
-}
-
 pub async fn create_task_from_text(repo: RepoRef, text: String, config: TaskConfigChoice) -> Result<Task> {
-    send("POST", "/tasks/from-text", &ForRepo { repo, request: SourceText { text, config } })
+    send("POST", "/tasks/from-text", &CreateTaskFromTextRequest { repo, text, config })
         .await?
         .or_server_error("Failed to create task from text")?
         .json()
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Attachment {
-    review_request_id: String,
-    work_item_id: String,
-    #[serde(flatten)]
-    config: TaskConfigChoice,
 }
 
 pub async fn create_task_from_review_request(
@@ -368,7 +316,7 @@ pub async fn create_task_from_review_request(
     work_item_id: String,
     config: TaskConfigChoice,
 ) -> Result<Task> {
-    let request = ForRepo { repo, request: Attachment { review_request_id, work_item_id, config } };
+    let request = AttachTaskRequest { repo, review_request_id, work_item_id, config };
     send("POST", "/tasks/from-review-request", &request)
         .await?
         .or_server_error("Failed to attach task to PR/MR")?
@@ -383,23 +331,10 @@ pub async fn fetch_all_quick_prompts() -> Result<Vec<QuickPrompt>> {
     get("/quick-prompts").await?.or_fail("Failed to fetch quick-prompts")?.json()
 }
 
-#[derive(Serialize)]
-struct PromptText {
-    text: String,
-}
-
 pub async fn create_quick_prompt(repo: RepoRef, text: String) -> Result<QuickPrompt> {
     const FAILURE: &str = "Failed to save quick-prompt";
-    let reply = send("POST", "/quick-prompts", &ForRepo { repo, request: PromptText { text } }).await?;
+    let reply = send("POST", "/quick-prompts", &CreateQuickPromptRequest { repo, text }).await?;
     if reply.status == CONFLICT { Err(reply.server_error(FAILURE)) } else { reply.or_fail(FAILURE)?.json() }
-}
-
-#[derive(Default, Serialize)]
-pub struct QuickPromptPatch {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub perpetual: Option<bool>,
-    #[serde(flatten)]
-    pub config: TaskConfigChoice,
 }
 
 pub async fn update_quick_prompt(id: &str, patch: QuickPromptPatch) -> Result<QuickPrompt> {
@@ -450,18 +385,10 @@ pub async fn fetch_watched_repos() -> Result<Vec<WatchedRepo>> {
 }
 
 pub async fn create_watched_repo(repo: RepoRef, config: TaskConfigChoice) -> Result<WatchedRepo> {
-    send("POST", "/watched-repos", &ForRepo { repo, request: config })
+    send("POST", "/watched-repos", &WatchRepoRequest { repo, config })
         .await?
         .or_server_error("Failed to watch repository")?
         .json()
-}
-
-#[derive(Default, Serialize)]
-pub struct WatchedRepoPatch {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub paused: Option<bool>,
-    #[serde(flatten)]
-    pub config: TaskConfigChoice,
 }
 
 pub async fn update_watched_repo(id: &str, patch: WatchedRepoPatch) -> Result<WatchedRepo> {
@@ -489,16 +416,17 @@ pub enum TaskChange {
 
 pub async fn update_task(id: &str, change: TaskChange) -> Result<Task> {
     let patch = match change {
-        TaskChange::Pause => r#"{"phase":"paused"}"#,
-        TaskChange::Resume => r#"{"phase":"resume"}"#,
-        TaskChange::DiscardAndResume => r#"{"phase":"resume","discardContainer":true}"#,
-        TaskChange::RevokeApproval => r#"{"approval":"revoke"}"#,
-        TaskChange::RemoveFromRelease => r#"{"releaseCandidate":"remove"}"#,
+        TaskChange::Pause => TaskPatch { phase: Some(PhaseRequest::Paused), ..TaskPatch::default() },
+        TaskChange::Resume => TaskPatch { phase: Some(PhaseRequest::Resume), ..TaskPatch::default() },
+        TaskChange::DiscardAndResume => {
+            TaskPatch { phase: Some(PhaseRequest::Resume), discard_container: Some(true), ..TaskPatch::default() }
+        }
+        TaskChange::RevokeApproval => TaskPatch { approval: Some(ApprovalRequest::Revoke), ..TaskPatch::default() },
+        TaskChange::RemoveFromRelease => {
+            TaskPatch { release_candidate: Some(ReleaseCandidateRequest::Remove), ..TaskPatch::default() }
+        }
     };
-    request("PATCH", &format!("/tasks/{id}"), Some(patch.to_owned()), WRITE_TIMEOUT_MS)
-        .await?
-        .or_fail("Failed to update task")?
-        .json()
+    send("PATCH", &format!("/tasks/{id}"), &patch).await?.or_fail("Failed to update task")?.json()
 }
 
 pub async fn release_candidates_now(repo: &RepoRef) -> Result<Vec<Task>> {

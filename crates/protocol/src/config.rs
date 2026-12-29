@@ -1,13 +1,11 @@
 use indexmap::IndexMap;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use strum::IntoStaticStr;
 
-fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(deserializer).map(Some)
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, IntoStaticStr)]
 #[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase", const_into_str)]
 pub enum AgentKind {
     #[default]
     Claude,
@@ -15,13 +13,6 @@ pub enum AgentKind {
 }
 
 impl AgentKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AgentKind::Claude => "claude",
-            AgentKind::Antigravity => "antigravity",
-        }
-    }
-
     pub fn display_name(self) -> &'static str {
         match self {
             AgentKind::Claude => "Claude Code",
@@ -47,9 +38,7 @@ pub struct GitConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DockerDevice {
     pub path_on_host: String,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub path_in_container: Option<String>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub cgroup_permissions: Option<String>,
 }
 
@@ -63,46 +52,26 @@ pub struct DockerUlimit {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DockerRestartPolicy {
     pub name: String,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub maximum_retry_count: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, IntoStaticStr)]
 #[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase", const_into_str)]
 pub enum MountType {
     Bind,
     Volume,
     Tmpfs,
 }
 
-impl MountType {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            MountType::Bind => "bind",
-            MountType::Volume => "volume",
-            MountType::Tmpfs => "tmpfs",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, IntoStaticStr)]
 #[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase", const_into_str)]
 pub enum MountConsistency {
     Default,
     Consistent,
     Cached,
     Delegated,
-}
-
-impl MountConsistency {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            MountConsistency::Default => "default",
-            MountConsistency::Consistent => "consistent",
-            MountConsistency::Cached => "cached",
-            MountConsistency::Delegated => "delegated",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,25 +93,19 @@ pub struct BindOptions {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeDriverConfig {
     pub name: String,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub options: Option<IndexMap<String, String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeOptions {
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub no_copy: Option<bool>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub labels: Option<IndexMap<String, String>>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub driver_config: Option<VolumeDriverConfig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TmpfsOptions {
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<i64>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub mode: Option<i64>,
 }
 
@@ -150,18 +113,12 @@ pub struct TmpfsOptions {
 pub struct DockerMount {
     #[serde(rename = "type")]
     pub mount_type: MountType,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     pub target: String,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub consistency: Option<MountConsistency>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub bind_options: Option<BindOptions>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub volume_options: Option<VolumeOptions>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub tmpfs_options: Option<TmpfsOptions>,
 }
 
@@ -169,10 +126,7 @@ macro_rules! mergeable_block {
     ($(#[$meta:meta])* pub struct $name:ident { $(pub $field:ident: Option<$type:ty>,)* }) => {
         $(#[$meta])*
         pub struct $name {
-            $(
-                #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-                pub $field: Option<$type>,
-            )*
+            $(pub $field: Option<$type>,)*
         }
 
         impl $name {
@@ -221,13 +175,13 @@ mergeable_block! {
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeOauth {
     pub access_token: String,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription_type: Option<String>,
 }
 
@@ -260,28 +214,19 @@ pub struct EnvironmentConfig {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConfigDefaults {
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentKind>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub oauth: Option<ClaudeOauth>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub claude: Option<Map<String, Value>>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub gemini: Option<GeminiAuth>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub antigravity: Option<Map<String, Value>>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub env: Option<IndexMap<String, String>>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub docker: Option<DockerConfig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConfigFile {
     pub git: GitConfig,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub gitlab_url: Option<String>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub merge_method: Option<MergeMethod>,
     #[serde(flatten)]
     pub defaults: ConfigDefaults,
@@ -358,8 +303,8 @@ impl DockerMount {
                     path,
                     &format!(
                         "docker.mounts: {key} is only allowed on a {} mount, not a {} mount",
-                        allowed.as_str(),
-                        self.mount_type.as_str()
+                        allowed.into_str(),
+                        self.mount_type.into_str()
                     ),
                 );
             }

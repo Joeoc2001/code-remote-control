@@ -1,25 +1,12 @@
 use serde::{Deserialize, Serialize};
+use strum::{Display, IntoStaticStr};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, IntoStaticStr, Display)]
 #[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase", const_into_str)]
 pub enum RepoSource {
     Github,
     Gitlab,
-}
-
-impl RepoSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RepoSource::Github => "github",
-            RepoSource::Gitlab => "gitlab",
-        }
-    }
-}
-
-impl std::fmt::Display for RepoSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

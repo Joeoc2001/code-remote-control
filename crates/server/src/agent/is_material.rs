@@ -4,14 +4,14 @@ use anyhow::{Result, bail};
 use crc_protocol::prompts::IS_MATERIAL_PATH;
 use serde_json::Value;
 
-use super::text::{js_trim, read_optional};
+use super::text::read_optional;
 
 pub fn read_is_material_change(path: &Path) -> Result<Option<bool>> {
     read_optional(path)?.map(|raw| parse_is_material(&raw)).transpose()
 }
 
 fn parse_is_material(raw: &str) -> Result<bool> {
-    match js_trim(raw) {
+    match raw.trim() {
         "true" => Ok(true),
         "false" => Ok(false),
         other => bail!("{IS_MATERIAL_PATH} must hold 'true' or 'false', but holds {}", Value::from(other)),

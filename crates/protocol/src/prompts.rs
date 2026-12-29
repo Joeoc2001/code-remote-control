@@ -181,7 +181,7 @@ pub fn build_stall_poke_prompt(pending_tasks: Option<&[PendingTask]>, idle_minut
     if let Some(pending) = pending_tasks.filter(|pending| !pending.is_empty()) {
         let listed = pending
             .iter()
-            .map(|task| format!("{} \"{}\"", task.kind.as_str(), single_line(&task.label)))
+            .map(|task| format!("{} \"{}\"", task.kind.into_str(), single_line(&task.label)))
             .collect::<Vec<_>>()
             .join(", ");
         return format!(

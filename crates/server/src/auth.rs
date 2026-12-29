@@ -8,6 +8,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, TimeDelta, Utc};
+use percent_encoding::percent_decode_str;
 use serde_json::json;
 use subtle::ConstantTimeEq;
 use url::form_urlencoded;
@@ -66,24 +67,7 @@ fn access_cookie(header: &str) -> Option<String> {
         .split(';')
         .filter_map(|part| part.split_once('='))
         .rfind(|(name, _)| name.trim() == COOKIE_NAME)
-        .and_then(|(_, value)| decode_uri_component(value.trim()))
-}
-
-fn decode_uri_component(value: &str) -> Option<String> {
-    let mut decoded = Vec::with_capacity(value.len());
-    let mut rest = value.as_bytes();
-    while let Some((&byte, tail)) = rest.split_first() {
-        if byte == b'%' {
-            let digits = tail.get(..2).filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))?;
-            let digits = std::str::from_utf8(digits).ok()?;
-            decoded.push(u8::from_str_radix(digits, 16).ok()?);
-            rest = &tail[2..];
-        } else {
-            decoded.push(byte);
-            rest = tail;
-        }
-    }
-    String::from_utf8(decoded).ok()
+        .and_then(|(_, value)| Some(percent_decode_str(value.trim()).decode_utf8().ok()?.into_owned()))
 }
 
 fn query_token(uri: &Uri) -> Option<Cow<'_, str>> {

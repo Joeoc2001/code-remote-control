@@ -2,6 +2,7 @@ use std::ops::{Index, IndexMut};
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
+use strum::{Display, IntoStaticStr, VariantArray};
 
 use crate::forge::{RepoRef, RepoSource, RepoWorkItem};
 
@@ -9,8 +10,9 @@ fn nullable<'de, T: Deserialize<'de>, D: Deserializer<'de>>(deserializer: D) -> 
     Option::deserialize(deserializer)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, IntoStaticStr, Display, VariantArray)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case", const_into_str)]
 pub enum TaskStep {
     CreateIssue,
     Implement,
@@ -20,37 +22,7 @@ pub enum TaskStep {
     AddressComments,
 }
 
-pub const TASK_STEPS: [TaskStep; 6] = [
-    TaskStep::CreateIssue,
-    TaskStep::Implement,
-    TaskStep::FixCi,
-    TaskStep::Rebase,
-    TaskStep::Review,
-    TaskStep::AddressComments,
-];
-
-impl TaskStep {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TaskStep::CreateIssue => "create_issue",
-            TaskStep::Implement => "implement",
-            TaskStep::FixCi => "fix_ci",
-            TaskStep::Rebase => "rebase",
-            TaskStep::Review => "review",
-            TaskStep::AddressComments => "address_comments",
-        }
-    }
-
-    pub fn parse(name: &str) -> Option<TaskStep> {
-        TASK_STEPS.into_iter().find(|step| step.as_str() == name)
-    }
-}
-
-impl std::fmt::Display for TaskStep {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+pub const TASK_STEPS: &[TaskStep] = TaskStep::VARIANTS;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -76,7 +48,7 @@ impl<T: Default> PerStep<T> {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (TaskStep, &T)> {
-        TASK_STEPS.into_iter().map(|step| (step, &self[step]))
+        TASK_STEPS.iter().map(|&step| (step, &self[step]))
     }
 }
 
@@ -111,8 +83,9 @@ impl<T: Default> IndexMut<TaskStep> for PerStep<T> {
 pub type ConfigByStep = PerStep<String>;
 pub type PartialConfigByStep = IndexMap<TaskStep, String>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, IntoStaticStr, Display, VariantArray)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case", const_into_str)]
 pub enum TaskPhase {
     Spawning,
     AgentRunning,
@@ -125,30 +98,6 @@ pub enum TaskPhase {
     Merged,
     Failed,
     Paused,
-}
-
-impl TaskPhase {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TaskPhase::Spawning => "spawning",
-            TaskPhase::AgentRunning => "agent_running",
-            TaskPhase::WaitingCi => "waiting_ci",
-            TaskPhase::Rebasing => "rebasing",
-            TaskPhase::WaitingApproval => "waiting_approval",
-            TaskPhase::WaitingRelease => "waiting_release",
-            TaskPhase::Merging => "merging",
-            TaskPhase::CheckingClosure => "checking_closure",
-            TaskPhase::Merged => "merged",
-            TaskPhase::Failed => "failed",
-            TaskPhase::Paused => "paused",
-        }
-    }
-}
-
-impl std::fmt::Display for TaskPhase {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,13 +302,6 @@ pub struct ConfigTemplate {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SaveConfigTemplateRequest {
-    pub name: String,
-    pub config_by_step: ConfigByStep,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct QuickPrompt {
     pub id: String,
     pub repo_source: RepoSource,
@@ -395,11 +337,11 @@ pub struct WatchedRepo {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskConfigChoice {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub template_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub config_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub config_by_step: Option<PartialConfigByStep>,
 }
 
@@ -414,4 +356,21 @@ pub struct WorkItemError {
 pub struct CreateTasksResponse {
     pub tasks: Vec<Task>,
     pub errors: Vec<WorkItemError>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_and_phases_are_displayed_as_they_are_stored() {
+        for step in TASK_STEPS {
+            assert_eq!(serde_json::json!(step), step.into_str());
+            assert_eq!(step.to_string(), step.into_str());
+        }
+        for phase in TaskPhase::VARIANTS {
+            assert_eq!(serde_json::json!(phase), phase.into_str());
+            assert_eq!(phase.to_string(), phase.into_str());
+        }
+    }
 }

@@ -1,10 +1,13 @@
+use strum::IntoStaticStr;
+
 use crate::forge::RepoRef;
 use crate::task::{ReleaseState, Task, TaskApproval, TaskPhase};
 use crate::time::{Instant, from_ms, iso, parse_ms};
 
 pub const RELEASE_COOLDOWN_MS: i64 = 15 * 60 * 1000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
+#[strum(serialize_all = "snake_case", const_into_str)]
 pub enum MemberReleaseState {
     Pending,
     Releasable,
@@ -12,19 +15,6 @@ pub enum MemberReleaseState {
     Blocked,
     Failed,
     Paused,
-}
-
-impl MemberReleaseState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            MemberReleaseState::Pending => "pending",
-            MemberReleaseState::Releasable => "releasable",
-            MemberReleaseState::AwaitingApproval => "awaiting_approval",
-            MemberReleaseState::Blocked => "blocked",
-            MemberReleaseState::Failed => "failed",
-            MemberReleaseState::Paused => "paused",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

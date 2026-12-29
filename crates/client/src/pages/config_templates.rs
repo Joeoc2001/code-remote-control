@@ -111,7 +111,8 @@ fn StepMapping(template: Memo<ConfigTemplate>, configs: RwSignal<Vec<ConfigSumma
     view! {
         <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
             {TASK_STEPS
-                .map(|step| {
+                .iter()
+                .map(|&step| {
                     view! {
                         <div class="contents">
                             <dt class="text-slate-500">{step_label(step)}</dt>

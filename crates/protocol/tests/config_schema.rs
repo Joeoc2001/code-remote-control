@@ -62,6 +62,16 @@ fn other_rejected_keys_and_credentials_are_explained() {
 }
 
 #[test]
+fn an_explicit_null_means_the_setting_is_not_given() {
+    let defaults = json!({ "docker": { "memory": 1024, "runtime": null }, "gitlab_url": null });
+    let with_nulls = json!({ "name": "default", "agent": null, "docker": { "memory": null, "mounts": null } });
+    let file = config_file(defaults.clone());
+    let nulled = config_file(json!({ "docker": defaults["docker"], "configurations": [with_nulls] }));
+    let resolve = |file| ConfigFile::parse(file).unwrap().resolve().unwrap();
+    assert_eq!(resolve(nulled), resolve(file));
+}
+
+#[test]
 fn a_configurations_mounts_replace_the_top_level_default_mounts() {
     let mounts = |target: &str| json!({ "mounts": [{ "type": "tmpfs", "target": target }] });
     let file = config_file(json!({

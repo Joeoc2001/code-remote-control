@@ -100,17 +100,6 @@ pub fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
 }
 
-pub fn encode_uri_component(value: &str) -> String {
-    value
-        .bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => char::from(byte).to_string(),
-            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => char::from(byte).to_string(),
-            _ => format!("%{byte:02X}"),
-        })
-        .collect()
-}
-
 pub struct RepoCache {
     clock: Arc<dyn Clock>,
     fetched: Mutex<Option<(Instant, Vec<Repo>)>>,
@@ -129,17 +118,5 @@ impl RepoCache {
 
     pub fn store(&self, repos: &[Repo]) {
         *self.fetched.lock() = Some((self.clock.now(), repos.to_vec()));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encodes_like_encode_uri_component() {
-        assert_eq!(encode_uri_component("acme/wid gets"), "acme%2Fwid%20gets");
-        assert_eq!(encode_uri_component("100%#é"), "100%25%23%C3%A9");
-        assert_eq!(encode_uri_component("aZ09-_.!~*'()"), "aZ09-_.!~*'()");
     }
 }

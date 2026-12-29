@@ -13,17 +13,19 @@ use reqwest::{Client, Method};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Value, json};
+use strum::IntoStaticStr;
 use tokio::sync::OnceCell;
 
 use super::body::is_stdin_placeholder_body;
 use super::diff_hash::hash_diff_text;
 use super::http::{
     ApiResponse, ForgeToken, ForgeTokens, LoadConfigurations, MAX_PAGES, PER_PAGE, Pages, REQUEST_TIMEOUT, RepoCache,
-    collect_pages, encode_uri_component, non_empty, send,
+    collect_pages, non_empty, send,
 };
 use super::timestamp::latest_timestamp;
 use super::{Forge, RestackTarget, ReviewRequestApproval};
 use crate::clock::Clock;
+use crate::uri::encode_uri_component;
 
 const NAME: &str = "GitLab";
 const DEFAULT_GITLAB_URL: &str = "https://gitlab.com";
@@ -42,20 +44,14 @@ struct ProjectPayload {
     default_branch: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, IntoStaticStr)]
+#[strum(serialize_all = "snake_case", const_into_str)]
 enum ItemEndpoint {
     Issues,
     WorkItems,
 }
 
 impl ItemEndpoint {
-    fn as_str(self) -> &'static str {
-        match self {
-            ItemEndpoint::Issues => "issues",
-            ItemEndpoint::WorkItems => "work_items",
-        }
-    }
-
     fn kind(self) -> WorkItemKind {
         match self {
             ItemEndpoint::Issues => WorkItemKind::Issue,
@@ -297,7 +293,7 @@ struct Project<'a> {
 
 impl Project<'_> {
     async fn list_items(&self, endpoint: ItemEndpoint) -> anyhow::Result<Vec<RepoWorkItem>> {
-        let endpoint_name = endpoint.as_str();
+        let endpoint_name = endpoint.into_str();
         let pages: Pages<ItemPayload> =
             self.forge.pages(&format!("{}/{endpoint_name}?state=opened&", self.url), "").await?;
         Ok(pages

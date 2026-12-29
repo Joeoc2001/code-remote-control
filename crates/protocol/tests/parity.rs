@@ -15,37 +15,36 @@ fn read<T: DeserializeOwned>(value: &Value) -> T {
     serde_json::from_value(value.clone()).unwrap_or_else(|err| panic!("{err}: {value}"))
 }
 
+fn read_over<T: DeserializeOwned>(mut defaults: Value, partial: &Value) -> T {
+    defaults.as_object_mut().unwrap().extend(partial.as_object().unwrap().clone());
+    read(&defaults)
+}
+
 fn completed(partial: &Value) -> Task {
-    let mut task = json!({
-        "id": "task-1", "repoFullName": "acme/widgets", "repoSource": "github", "configByStep": {},
-        "attemptsByStep": {}, "attempts": [], "consecutiveErrors": 0, "phase": "spawning",
-        "createdAt": "2026-08-20T10:00:00.000Z", "updatedAt": "2026-08-20T10:00:00.000Z",
-    });
-    for (key, value) in partial.as_object().unwrap() {
-        task[key] = value.clone();
-    }
-    read(&task)
+    read_over(
+        json!({
+            "id": "task-1", "repoFullName": "acme/widgets", "repoSource": "github", "configByStep": {},
+            "attemptsByStep": {}, "attempts": [], "consecutiveErrors": 0, "phase": "spawning",
+            "createdAt": "2026-08-20T10:00:00.000Z", "updatedAt": "2026-08-20T10:00:00.000Z",
+        }),
+        partial,
+    )
 }
 
 fn completed_review_request(partial: &Value) -> RepoReviewRequest {
-    let mut item = json!({
-        "id": "12", "reference": "#12", "title": "", "url": "", "body": null, "kind": "pull_request", "state": "open",
-        "sourceBranch": "feature", "targetBranch": "undefined", "fromFork": false, "headSha": "abc", "ciState": "success",
-        "hasConflicts": false, "needsRebase": false, "mergeStateKnown": true, "rebaseInProgress": false,
-        "rebaseError": null, "humanApprovedAt": null, "hasUnresolvedComments": false, "hasPlaceholderComment": false,
-    });
-    for (key, value) in partial.as_object().unwrap() {
-        item[key] = value.clone();
-    }
-    read(&item)
+    read_over(
+        json!({
+            "id": "12", "reference": "#12", "title": "", "url": "", "body": null, "kind": "pull_request", "state": "open",
+            "sourceBranch": "feature", "targetBranch": "undefined", "fromFork": false, "headSha": "abc", "ciState": "success",
+            "hasConflicts": false, "needsRebase": false, "mergeStateKnown": true, "rebaseInProgress": false,
+            "rebaseError": null, "humanApprovedAt": null, "hasUnresolvedComments": false, "hasPlaceholderComment": false,
+        }),
+        partial,
+    )
 }
 
 fn completed_work_item(partial: &Value) -> RepoWorkItem {
-    let mut item = json!({ "id": "7", "title": "", "url": "", "body": null, "kind": "issue" });
-    for (key, value) in partial.as_object().unwrap() {
-        item[key] = value.clone();
-    }
-    read(&item)
+    read_over(json!({ "id": "7", "title": "", "url": "", "body": null, "kind": "issue" }), partial)
 }
 
 #[test]
@@ -110,10 +109,21 @@ fn release_state_functions_match_typescript() {
             "releaseCandidateStack" => ids(release_candidate_stack(&tasks, &read(&args[1]))),
             "releaseSlice" => ids(release_slice(&stack)),
             "isPoolTerminal" => json!(is_pool_terminal(&stack)),
-            "releaseStateOf" => json!(release_state_of(&tasks[0]).as_str()),
+            "releaseStateOf" => json!(release_state_of(&tasks[0]).into_str()),
             other => panic!("no parity check for {other}"),
         };
         assert_eq!(output, case["output"], "{case}");
+    }
+}
+
+fn without_nulls(value: Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let set = fields.into_iter().filter(|(_, field)| !field.is_null());
+            set.map(|(key, field)| (key, without_nulls(field))).collect()
+        }
+        Value::Array(items) => items.into_iter().map(without_nulls).collect(),
+        scalar => scalar,
     }
 }
 
@@ -125,7 +135,7 @@ fn resolved_to_json(config: &ResolvedEnvironmentConfig) -> Value {
         }
     };
     set("env", config.env.as_ref().map(|env| json!(env)));
-    set("docker", config.docker.as_ref().map(|docker| json!(docker)));
+    set("docker", config.docker.as_ref().map(|docker| without_nulls(json!(docker))));
     match &config.agent {
         ResolvedAgent::Claude { oauth, claude } => {
             set("oauth", Some(json!(oauth)));

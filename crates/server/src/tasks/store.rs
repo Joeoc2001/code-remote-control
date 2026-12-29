@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow};
 use chrono::Utc;
 use crc_protocol::time::iso;
 use crc_protocol::{AppEvent, RemovedId, RepoRef, Task, release_candidate_stack};
@@ -21,6 +21,26 @@ pub fn read_if_present(path: &Path) -> anyhow::Result<Option<String>> {
     }
 }
 
+pub fn load_state<T: Default>(
+    state_dir: &Path,
+    file_name: &str,
+    kind: &str,
+    parse: impl FnOnce(Value) -> Result<T, String>,
+) -> anyhow::Result<(PathBuf, T)> {
+    fs::create_dir_all(state_dir).with_context(|| format!("Could not create {}", state_dir.display()))?;
+    let path = state_dir.join(file_name);
+    let Some(raw) = read_if_present(&path)? else { return Ok((path, T::default())) };
+    let stored =
+        serde_json::from_str(&raw).with_context(|| format!("{kind} store file {} is not JSON", path.display()))?;
+    let state = parse(stored).map_err(|err| anyhow!("{kind} store file {} is malformed: {err}", path.display()))?;
+    Ok((path, state))
+}
+
+pub fn read_items<T>(stored: Value, read: impl Fn(Value) -> Option<T>) -> Option<Vec<T>> {
+    let Value::Array(items) = stored else { return None };
+    items.into_iter().map(read).collect()
+}
+
 pub fn write_state_file(path: &Path, contents: &impl Serialize) {
     let staging = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
     let json = serde_json::to_string_pretty(contents).expect("state serializes to JSON");
@@ -29,14 +49,13 @@ pub fn write_state_file(path: &Path, contents: &impl Serialize) {
         .unwrap_or_else(|err| panic!("Could not save {}: {err}", path.display()));
 }
 
-fn read_task(stored: Value, path: &Path) -> anyhow::Result<Task> {
+fn read_task(stored: Value) -> Result<(String, Task), String> {
     let id = stored["id"].as_str().unwrap_or("without an id").to_string();
-    let mut task: Task = serde_json::from_value(stored)
-        .with_context(|| format!("Task store file {} is malformed: task {id} is invalid", path.display()))?;
+    let mut task: Task = serde_json::from_value(stored).map_err(|err| format!("task {id} is invalid: {err}"))?;
     if task.stage_started_at.is_empty() {
         task.stage_started_at = task.created_at.clone();
     }
-    Ok(task)
+    Ok((task.id.clone(), task))
 }
 
 pub struct TaskBook<'a> {
@@ -78,22 +97,12 @@ pub struct TaskStore {
 
 impl TaskStore {
     pub fn open(state_dir: &Path, events: Arc<EventBus>) -> anyhow::Result<Self> {
-        let tasks_path = state_dir.join("tasks.json");
+        let (tasks_path, tasks) = load_state(state_dir, "tasks.json", "Task", |stored| {
+            let Value::Array(stored) = stored else { return Err("expected a JSON array".to_string()) };
+            stored.into_iter().map(read_task).collect::<Result<_, _>>()
+        })?;
         let logs_dir = state_dir.join("task-logs");
         fs::create_dir_all(&logs_dir).with_context(|| format!("Could not create {}", logs_dir.display()))?;
-
-        let mut tasks = IndexMap::new();
-        if let Some(raw) = read_if_present(&tasks_path)? {
-            let Value::Array(stored) = serde_json::from_str(&raw)
-                .with_context(|| format!("Task store file {} is not JSON", tasks_path.display()))?
-            else {
-                bail!("Task store file {} is malformed: expected a JSON array", tasks_path.display());
-            };
-            for value in stored {
-                let task = read_task(value, &tasks_path)?;
-                tasks.insert(task.id.clone(), task);
-            }
-        }
         Ok(TaskStore { tasks: Mutex::new(tasks), tasks_path, logs_dir, events })
     }
 
@@ -624,7 +633,7 @@ mod tests {
 
         for stored in malformed {
             let Err(refusal) = load(stored.clone()) else { panic!("loaded {stored}") };
-            assert!(refusal.to_string().ends_with("tasks.json is malformed: task task-1 is invalid"), "{refusal}");
+            assert!(refusal.to_string().contains("tasks.json is malformed: task task-1 is invalid: "), "{refusal}");
         }
     }
 

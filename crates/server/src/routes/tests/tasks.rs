@@ -70,7 +70,7 @@ async fn does_not_call_the_forge_when_there_is_no_approval_to_revoke() {
 #[tokio::test]
 async fn rejects_any_other_approval_value() {
     let api = Api::new([approved_task(TaskPhase::WaitingCi)]);
-    api.patch_task("task-1", json!({ "approval": "grant" })).await.assert_error(400, "approval must be 'revoke'");
+    assert_eq!(api.patch_task("task-1", json!({ "approval": "grant" })).await.status, 422);
     assert_eq!(api.harness.only_task().approval, Some(approval()));
 }
 
@@ -83,7 +83,7 @@ async fn still_rejects_an_empty_patch() {
 }
 
 #[tokio::test]
-async fn validates_a_patch_in_order() {
+async fn validates_a_patch() {
     let api = Api::new([
         linked_task(),
         Task { id: "merged".into(), phase: TaskPhase::Merged, ..linked_task() },
@@ -91,11 +91,13 @@ async fn validates_a_patch_in_order() {
     ]);
     for (id, body, status, error) in [
         ("nope", json!({}), 404, "Task not found"),
-        ("task-1", json!({ "releaseCandidate": null }), 400, "releaseCandidate must be 'remove'"),
-        ("task-1", json!({ "releaseCandidate": "remove", "phase": 7 }), 409, "Task is not a release candidate"),
-        ("task-1", json!({ "approval": 1, "phase": 7 }), 400, "approval must be 'revoke'"),
-        ("task-1", json!({ "phase": "merged" }), 400, "phase must be 'paused' or 'resume'"),
-        ("task-1", json!({ "phase": "resume", "discardContainer": 1 }), 400, "discardContainer must be a boolean"),
+        (
+            "task-1",
+            json!({ "phase": null, "configByStep": null, "discardContainer": true }),
+            400,
+            "Provide phase, configByStep, approval or releaseCandidate",
+        ),
+        ("task-1", json!({ "releaseCandidate": "remove" }), 409, "Task is not a release candidate"),
         (
             "task-1",
             json!({ "phase": "paused", "discardContainer": true }),
@@ -109,14 +111,13 @@ async fn validates_a_patch_in_order() {
             "Task has no agent container to discard",
         ),
         ("merged", json!({ "phase": "paused" }), 409, "Cannot pause a merged task"),
-        ("failed", json!({ "phase": "paused", "configByStep": [] }), 409, "Cannot pause a failed task"),
-        ("task-1", json!({ "phase": "resume" }), 409, "Cannot resume a task in phase 'spawning'"),
         (
-            "task-1",
-            json!({ "configByStep": null }),
-            400,
-            "configByStep must be an object mapping steps to configuration names",
+            "failed",
+            json!({ "phase": "paused", "configByStep": { "review": "nope" } }),
+            409,
+            "Cannot pause a failed task",
         ),
+        ("task-1", json!({ "phase": "resume" }), 409, "Cannot resume a task in phase 'spawning'"),
         (
             "task-1",
             json!({ "phase": "paused", "configByStep": { "review": "nope" } }),
@@ -126,6 +127,7 @@ async fn validates_a_patch_in_order() {
     ] {
         api.patch_task(id, body).await.assert_error(status, error);
     }
+    assert_eq!(api.patch_task("task-1", json!({ "phase": "merged" })).await.status, 422);
     assert_eq!(api.harness.events(), []);
 }
 
@@ -274,7 +276,7 @@ async fn deletes_every_merged_task_reporting_failures_with_207() {
     };
     let api = Api::new([task(), merged_task("done", None), merged_task("stuck", Some(CONTAINER_ID))]);
     for query in ["", "?phase=failed", "?phase=merged&phase=merged"] {
-        api.delete(&format!("/api/tasks{query}")).await.assert_error(400, "phase=merged is required");
+        assert_eq!(api.delete(&format!("/api/tasks{query}")).await.status, 400, "{query}");
     }
     api.harness.fail(Op::RemoveContainer, "device busy");
     api.delete("/api/tasks?phase=merged")
@@ -310,16 +312,11 @@ async fn creates_tasks_in_bulk_with_201_207_or_409() {
 #[tokio::test]
 async fn validates_a_bulk_task_request_and_reports_forge_failures() {
     let api = Api::new([]);
-    let required = "repoFullName and workItemIds are required";
-    let empty = "workItemIds must contain at least one non-empty string";
+    let empty = "workItemIds must contain at least one non-empty string and no empty ones";
     for (fields, error) in [
-        (json!({}), required),
-        (json!({ "workItemIds": ["7"], "repoFullName": null }), required),
-        (json!({ "workItemIds": [], "repoSource": "svn" }), "repoSource must be 'github' or 'gitlab'"),
-        (json!({ "workItemIds": [], "repoFullName": 7 }), "repoFullName is required"),
+        (json!({ "workItemIds": ["7"], "repoFullName": "" }), "GitHub repoFullName must be in owner/repo format"),
         (json!({ "workItemIds": [] }), empty),
         (json!({ "workItemIds": ["7", ""] }), empty),
-        (json!({ "workItemIds": [7] }), empty),
         (json!({ "workItemIds": vec!["7"; 26] }), "Cannot create more than 25 tasks at once"),
     ] {
         api.post_work_items(fields).await.assert_error(400, error);
@@ -333,9 +330,7 @@ async fn validates_a_bulk_task_request_and_reports_forge_failures() {
 #[tokio::test]
 async fn validates_the_text_of_a_task() {
     let api = Api::new([]);
-    api.post_text(json!({ "text": 7 })).await.assert_error(400, "repoFullName and text are required");
-    api.post_text(json!({ "repoFullName": "" })).await.assert_error(400, "repoFullName and text are required");
-    api.post_text(json!({ "text": " \n" })).await.assert_error(400, "text must not be empty");
+    api.post_text(json!({ "text": " \n" })).await.assert_error(400, "text must be a non-empty string");
     let created = api.post_text(json!({ "text": "  Do it \n", "configName": "default" })).await.task();
     assert_eq!((created.source_text.as_deref(), created.quick_prompt_id), (Some("Do it"), None));
 }

@@ -2,33 +2,35 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use crc_protocol::{
-    AttachableReviewRequest, ConfigByStep, CreateTasksResponse, PartialConfigByStep, RepoRef, RepoReviewRequest,
-    RepoWorkItem, ReviewRequestState, Task, TaskPhase, TaskReviewRequestRef, WorkItemError, release_candidate_stack,
-    release_slice,
+    ApprovalRequest, AttachTaskRequest, AttachableReviewRequest, CreateTaskFromTextRequest, CreateTasksRequest,
+    CreateTasksResponse, PartialConfigByStep, PhaseRequest, ReleaseCandidateRequest, RemovalError, RepoRef,
+    RepoReviewRequest, RepoWorkItem, ReviewRequestState, Task, TaskPatch, TaskPhase, TaskReviewRequestRef,
+    WorkItemError, release_candidate_stack, release_slice,
 };
 use futures_util::future::try_join;
 use http::StatusCode;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ApiError, ApiResult, JsonBody, OrFail, QueryParams, bad_request, conflict, is_falsy, not_found};
+use super::{
+    ApiError, ApiResult, JsonBody, OrFail, QueryParams, bad_request, check_batch, check_repo, conflict, not_found,
+    removal_reply, resolve_config, trimmed_text,
+};
 use crate::app::App;
 use crate::forge::mentions::{mentioned_work_items, mentions};
 use crate::tasks::Deps;
 use crate::tasks::approval::withdraw_approval;
 use crate::tasks::decide::unusable_body_reason;
 use crate::tasks::new_task::{
-    TaskOrigin, find_live_task_holding_review_request, find_live_task_holding_work_item, make_new_task,
-    parse_config_by_step, resolve_task_config,
+    TaskOrigin, check_configs_exist, find_live_task_holding_review_request, find_live_task_holding_work_item,
+    make_new_task,
 };
 use crate::tasks::release_candidates::{leave_release_candidates, start_release};
 use crate::tasks::resume::resume_task;
-use crate::validation::parse_repo_fields;
-
-const MAX_BULK_WORK_ITEMS: usize = 25;
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
@@ -73,40 +75,20 @@ async fn get_attempt_log(
     Ok(Json(json!({ "log": log })))
 }
 
-async fn resolve_config(app: &App, body: &Value, failure: &str) -> ApiResult<ConfigByStep> {
-    let configs = app.deps.agents.load_configurations().await.or_fail(failure)?;
-    resolve_task_config(body, &configs.names(), &app.templates).map_err(bad_request)
-}
-
-fn parse_work_item_ids(ids: &[Value]) -> ApiResult<Vec<String>> {
-    let parsed: Option<Vec<String>> =
-        ids.iter().map(|id| id.as_str().filter(|id| !id.is_empty()).map(str::to_string)).collect();
-    let parsed = parsed
-        .filter(|ids| !ids.is_empty())
-        .ok_or_else(|| bad_request("workItemIds must contain at least one non-empty string"))?;
-    if parsed.len() > MAX_BULK_WORK_ITEMS {
-        return Err(bad_request(format!("Cannot create more than {MAX_BULK_WORK_ITEMS} tasks at once")));
-    }
-    Ok(parsed)
-}
-
-async fn create_tasks(State(app): State<Arc<App>>, JsonBody(body): JsonBody) -> ApiResult {
+async fn create_tasks(State(app): State<Arc<App>>, JsonBody(request): JsonBody<CreateTasksRequest>) -> ApiResult {
     const FAILED: &str = "Failed to create tasks";
     let deps = &app.deps;
-    let ids = body.get("workItemIds").and_then(Value::as_array);
-    let (false, Some(ids)) = (is_falsy(body.get("repoFullName")), ids) else {
-        return Err(bad_request("repoFullName and workItemIds are required"));
-    };
-    let repo = parse_repo_fields(&body).map_err(bad_request)?;
-    let ids = parse_work_item_ids(ids)?;
-    let config_by_step = resolve_config(&app, &body, FAILED).await?;
+    let CreateTasksRequest { repo, work_item_ids, config } = request;
+    check_repo(&repo)?;
+    check_batch("workItemIds", &work_item_ids, "tasks")?;
+    let config_by_step = resolve_config(&app, &config, FAILED).await?;
 
     let open = deps.forges.get(repo.repo_source).list_work_items(&repo.repo_full_name).await.or_fail(FAILED)?;
     let open: HashMap<String, RepoWorkItem> = open.into_iter().map(|item| (item.id.clone(), item)).collect();
     let now = deps.now();
     let (created, errors) = deps.store.transact(|book| {
         let (mut created, mut errors) = (Vec::new(), Vec::new());
-        for work_item_id in ids {
+        for work_item_id in work_item_ids {
             let holder = find_live_task_holding_work_item(book.iter(), &repo, &work_item_id);
             let error = match (open.get(&work_item_id), holder) {
                 (None, _) => "Work item not found among the repository's open items".to_string(),
@@ -133,18 +115,15 @@ async fn create_tasks(State(app): State<Arc<App>>, JsonBody(body): JsonBody) -> 
     Ok((status, Json(CreateTasksResponse { tasks, errors })).into_response())
 }
 
-async fn create_task_from_text(State(app): State<Arc<App>>, JsonBody(body): JsonBody) -> ApiResult {
+async fn create_task_from_text(
+    State(app): State<Arc<App>>,
+    JsonBody(request): JsonBody<CreateTaskFromTextRequest>,
+) -> ApiResult {
     let deps = &app.deps;
-    let text = body.get("text").and_then(Value::as_str);
-    let (false, Some(text)) = (is_falsy(body.get("repoFullName")), text) else {
-        return Err(bad_request("repoFullName and text are required"));
-    };
-    let repo = parse_repo_fields(&body).map_err(bad_request)?;
-    let source_text = text.trim().to_string();
-    if source_text.is_empty() {
-        return Err(bad_request("text must not be empty"));
-    }
-    let config_by_step = resolve_config(&app, &body, "Failed to create task from text").await?;
+    let CreateTaskFromTextRequest { repo, text, config } = request;
+    check_repo(&repo)?;
+    let source_text = trimmed_text("text", &text)?.to_string();
+    let config_by_step = resolve_config(&app, &config, "Failed to create task from text").await?;
 
     let origin = TaskOrigin::Text { source_text, quick_prompt_id: None };
     let task = make_new_task(&repo, config_by_step, origin, deps.now());
@@ -167,9 +146,9 @@ fn unattachable_reason(review_request: &RepoReviewRequest) -> Option<String> {
 
 async fn list_attachable_review_requests(
     State(app): State<Arc<App>>,
-    QueryParams(query): QueryParams,
+    QueryParams(repo): QueryParams<RepoRef>,
 ) -> ApiResult<Json<Value>> {
-    let repo = parse_repo_fields(&query).map_err(bad_request)?;
+    check_repo(&repo)?;
     let (review_requests, work_items) =
         fetch_candidates(&app.deps, &repo).await.or_fail("Failed to list attachable PRs/MRs")?;
     let tasks = app.deps.store.list();
@@ -191,18 +170,15 @@ async fn list_attachable_review_requests(
     Ok(Json(json!({ "items": items })))
 }
 
-async fn create_task_from_review_request(State(app): State<Arc<App>>, JsonBody(body): JsonBody) -> ApiResult {
+async fn create_task_from_review_request(
+    State(app): State<Arc<App>>,
+    JsonBody(request): JsonBody<AttachTaskRequest>,
+) -> ApiResult {
     const FAILED: &str = "Failed to create task from PR/MR";
     let deps = &app.deps;
-    let review_request_id = body.get("reviewRequestId").and_then(Value::as_str);
-    let work_item_id = body.get("workItemId").and_then(Value::as_str);
-    let (false, Some(review_request_id), Some(work_item_id)) =
-        (is_falsy(body.get("repoFullName")), review_request_id, work_item_id)
-    else {
-        return Err(bad_request("repoFullName, reviewRequestId, and workItemId are required"));
-    };
-    let repo = parse_repo_fields(&body).map_err(bad_request)?;
-    let config_by_step = resolve_config(&app, &body, FAILED).await?;
+    let AttachTaskRequest { repo, review_request_id, work_item_id, config } = request;
+    check_repo(&repo)?;
+    let config_by_step = resolve_config(&app, &config, FAILED).await?;
 
     let (review_requests, work_items) = fetch_candidates(deps, &repo).await.or_fail(FAILED)?;
     let review_request = review_requests
@@ -226,10 +202,10 @@ async fn create_task_from_review_request(State(app): State<Arc<App>>, JsonBody(b
     let origin = TaskOrigin::AttachedReviewRequest { work_item, review_request };
     let task = make_new_task(&repo, config_by_step, origin, deps.now());
     deps.store.transact(|book| {
-        if let Some(holder) = find_live_task_holding_review_request(book.iter(), &repo, review_request_id, None) {
+        if let Some(holder) = find_live_task_holding_review_request(book.iter(), &repo, &review_request_id, None) {
             return Err(conflict(format!("PR/MR already has a live task ({})", holder.id)));
         }
-        if let Some(holder) = find_live_task_holding_work_item(book.iter(), &repo, work_item_id) {
+        if let Some(holder) = find_live_task_holding_work_item(book.iter(), &repo, &work_item_id) {
             return Err(conflict(format!("Work item already has a live task ({})", holder.id)));
         }
         book.insert(task.clone());
@@ -245,7 +221,7 @@ enum PhaseChange {
     Resume { discard_container: bool },
 }
 
-struct TaskPatch {
+struct CheckedPatch {
     phase: PhaseChange,
     revoke_approval: bool,
     leave_release_candidates: bool,
@@ -258,43 +234,25 @@ fn require_release_candidate(task: &Task) -> ApiResult<()> {
     Ok(())
 }
 
-fn is_requested(body: &Value, field: &str, only_value: &str) -> ApiResult<bool> {
-    match body.get(field) {
-        None => Ok(false),
-        Some(value) if value == only_value => Ok(true),
-        Some(_) => Err(bad_request(format!("{field} must be '{only_value}'"))),
-    }
-}
-
-impl TaskPatch {
-    fn parse<'a>(body: &Value, task: &Task, tasks: impl IntoIterator<Item = &'a Task>) -> ApiResult<Self> {
-        if ["phase", "configByStep", "approval", "releaseCandidate"].iter().all(|field| body.get(field).is_none()) {
+impl CheckedPatch {
+    fn check<'a>(requested: &TaskPatch, task: &Task, tasks: impl IntoIterator<Item = &'a Task>) -> ApiResult<Self> {
+        if let TaskPatch { phase: None, approval: None, release_candidate: None, config_by_step: None, .. } = requested
+        {
             return Err(bad_request("Provide phase, configByStep, approval or releaseCandidate"));
         }
-        let leave_release_candidates = is_requested(body, "releaseCandidate", "remove")?;
-        if leave_release_candidates {
-            require_release_candidate(task)?;
-        }
-        let revoke_approval = is_requested(body, "approval", "revoke")?;
-        let phase = match body.get("phase") {
-            None => PhaseChange::Keep,
-            Some(phase) if phase == "paused" => PhaseChange::Pause,
-            Some(phase) if phase == "resume" => PhaseChange::Resume { discard_container: false },
-            Some(_) => return Err(bad_request("phase must be 'paused' or 'resume'")),
-        };
-        let discard_container = match body.get("discardContainer") {
-            None => false,
-            Some(Value::Bool(discard)) => *discard,
-            Some(_) => return Err(bad_request("discardContainer must be a boolean")),
-        };
-        let phase = match (phase, discard_container) {
-            (phase, false) => phase,
-            (PhaseChange::Resume { .. }, true) => PhaseChange::Resume { discard_container },
-            (PhaseChange::Keep | PhaseChange::Pause, true) => {
+        let phase = match (requested.phase, requested.discard_container.unwrap_or(false)) {
+            (None, false) => PhaseChange::Keep,
+            (Some(PhaseRequest::Paused), false) => PhaseChange::Pause,
+            (Some(PhaseRequest::Resume), discard_container) => PhaseChange::Resume { discard_container },
+            (None | Some(PhaseRequest::Paused), true) => {
                 return Err(bad_request("discardContainer requires phase 'resume'"));
             }
         };
-        let patch = TaskPatch { phase, revoke_approval, leave_release_candidates };
+        let patch = CheckedPatch {
+            phase,
+            revoke_approval: requested.approval == Some(ApprovalRequest::Revoke),
+            leave_release_candidates: requested.release_candidate == Some(ReleaseCandidateRequest::Remove),
+        };
         patch.check_applies_to(task, tasks)?;
         Ok(patch)
     }
@@ -331,23 +289,28 @@ impl TaskPatch {
     }
 }
 
-async fn parse_config_overrides(app: &App, body: &Value, failure: &str) -> ApiResult<PartialConfigByStep> {
-    let Some(config_by_step) = body.get("configByStep") else { return Ok(PartialConfigByStep::new()) };
+async fn checked_config_overrides(
+    app: &App,
+    config_by_step: Option<PartialConfigByStep>,
+    failure: &str,
+) -> ApiResult<PartialConfigByStep> {
+    let Some(config_by_step) = config_by_step else { return Ok(PartialConfigByStep::new()) };
     let configs = app.deps.agents.load_configurations().await.or_fail(failure)?;
-    parse_config_by_step(Some(config_by_step), &configs.names()).map_err(bad_request)
+    check_configs_exist(&config_by_step, &configs.names()).map_err(bad_request)?;
+    Ok(config_by_step)
 }
 
 async fn update_task(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
-    JsonBody(body): JsonBody,
+    JsonBody(request): JsonBody<TaskPatch>,
 ) -> ApiResult<Json<Task>> {
     const FAILED: &str = "Failed to update task";
     let deps = &app.deps;
     let tasks = deps.store.list();
     let task = tasks.iter().find(|task| task.id == id).ok_or_else(task_not_found)?;
-    let patch = TaskPatch::parse(&body, task, &tasks)?;
-    let config_overrides = parse_config_overrides(&app, &body, FAILED).await?;
+    let patch = CheckedPatch::check(&request, task, &tasks)?;
+    let config_overrides = checked_config_overrides(&app, request.config_by_step, FAILED).await?;
 
     patch.check_still_applies(deps, &id)?;
     if patch.revoke_approval && deps.store.get(&id).is_some_and(|task| task.approval.is_some()) {
@@ -374,7 +337,7 @@ async fn update_task(
         if patch.phase == PhaseChange::Pause {
             task.phase = TaskPhase::Paused;
         }
-        Ok(())
+        Ok::<(), ApiError>(())
     })?;
     if let PhaseChange::Resume { discard_container } = patch.phase {
         let resumed = resume_task(deps, &id, discard_container).await;
@@ -386,9 +349,9 @@ async fn update_task(
     deps.store.get(&id).map(Json).ok_or_else(task_not_found)
 }
 
-async fn release_now(State(app): State<Arc<App>>, JsonBody(body): JsonBody) -> ApiResult<Json<Vec<Task>>> {
+async fn release_now(State(app): State<Arc<App>>, JsonBody(repo): JsonBody<RepoRef>) -> ApiResult<Json<Vec<Task>>> {
     let deps = &app.deps;
-    let repo = parse_repo_fields(&body).map_err(bad_request)?;
+    check_repo(&repo)?;
     let now = deps.now();
     let released = deps.store.transact(|book| {
         let stack = release_candidate_stack(book.iter(), &repo);
@@ -431,21 +394,19 @@ async fn delete_task(State(app): State<Arc<App>>, Path(id): Path<String>) -> Api
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn delete_merged_tasks(State(app): State<Arc<App>>, QueryParams(query): QueryParams) -> ApiResult {
-    if query.get("phase").and_then(Value::as_str) != Some("merged") {
-        return Err(bad_request("phase=merged is required"));
-    }
+#[derive(Deserialize)]
+#[serde(tag = "phase", rename_all = "lowercase")]
+enum MergedOnly {
+    Merged,
+}
+
+async fn delete_merged_tasks(State(app): State<Arc<App>>, QueryParams(_): QueryParams<MergedOnly>) -> Response {
     let merged: Vec<Task> = app.deps.store.list().into_iter().filter(|task| task.phase == TaskPhase::Merged).collect();
     let mut errors = Vec::new();
     for task in &merged {
         if let Err(err) = remove_task(&app.deps, &task.id).await {
-            errors.push(json!({ "id": task.id, "error": err.to_string() }));
+            errors.push(RemovalError { id: task.id.clone(), error: err.to_string() });
         }
     }
-    if errors.is_empty() {
-        return Ok(StatusCode::NO_CONTENT.into_response());
-    }
-    eprintln!("Some merged tasks failed to delete: {errors:?}");
-    let removed = merged.len() - errors.len();
-    Ok((StatusCode::MULTI_STATUS, Json(json!({ "removed": removed, "errors": errors }))).into_response())
+    removal_reply(merged.len(), errors)
 }

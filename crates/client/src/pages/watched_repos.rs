@@ -1,7 +1,7 @@
-use crc_protocol::{AppEvent, RepoSource, TASK_STEPS, WatchedRepo};
+use crc_protocol::{AppEvent, RepoSource, TASK_STEPS, WatchedRepo, WatchedRepoPatch};
 use leptos::prelude::*;
 
-use crate::api::{self, RepoEntry, RepoList, WatchedRepoPatch};
+use crate::api::{self, RepoEntry, RepoList};
 use crate::browser::{format_timestamp, keep_until_cleanup};
 use crate::collation::locale_compare;
 use crate::components::config_picker::ConfigTemplatePicker;

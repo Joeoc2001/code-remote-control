@@ -1,19 +1,17 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, anyhow, bail};
 use chrono::Utc;
 use crc_protocol::time::iso;
 use crc_protocol::{AppEvent, QuickPrompt, RemovedId, RepoRef, TASK_STEPS};
 use indexmap::IndexMap;
 use parking_lot::Mutex;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::event_bus::EventBus;
-use crate::tasks::store::{read_if_present, write_state_file};
-use crate::validation::parse_repo;
+use crate::tasks::store::{load_state, read_items, write_state_file};
+use crate::validation::repo_name_error;
 
 type PromptsByRepo = IndexMap<String, Vec<QuickPrompt>>;
 
@@ -23,19 +21,21 @@ fn repo_key(repo: &RepoRef) -> String {
 
 fn parse_repo_key(key: &str) -> Option<RepoRef> {
     let (source, name) = key.split_once(':')?;
-    parse_repo(Some(source), Some(name)).ok()
+    let repo = RepoRef { repo_source: serde_json::from_value(source.into()).ok()?, repo_full_name: name.to_string() };
+    repo_name_error(&repo).is_none().then_some(repo)
 }
 
 pub fn is_complete_config_by_step(value: &Value) -> bool {
     value.as_object().is_some_and(|steps| {
         steps.len() == TASK_STEPS.len()
-            && TASK_STEPS.into_iter().all(|step| steps.get(step.as_str()).is_some_and(Value::is_string))
+            && TASK_STEPS.iter().all(|step| steps.get(step.into_str()).is_some_and(Value::is_string))
     })
 }
 
-fn read_prompt(mut stored: Map<String, Value>, repo: &RepoRef) -> Option<QuickPrompt> {
+fn read_prompt(stored: Value, repo: &RepoRef) -> Option<QuickPrompt> {
+    let Value::Object(mut stored) = stored else { return None };
     stored.retain(|_, value| !value.is_null());
-    stored.entry("repoSource").or_insert_with(|| repo.repo_source.as_str().into());
+    stored.entry("repoSource").or_insert_with(|| repo.repo_source.into_str().into());
     stored.entry("repoFullName").or_insert_with(|| repo.repo_full_name.clone().into());
     if stored.get("configByStep").is_some_and(|config| !is_complete_config_by_step(config)) {
         return None;
@@ -53,38 +53,16 @@ pub struct QuickPromptStore {
 
 impl QuickPromptStore {
     pub fn open(state_dir: &Path, events: Arc<EventBus>) -> anyhow::Result<Self> {
-        fs::create_dir_all(state_dir).with_context(|| format!("Could not create {}", state_dir.display()))?;
-        let path = state_dir.join("quick-prompts.json");
-        let mut prompts = PromptsByRepo::new();
-        if let Some(raw) = read_if_present(&path)? {
-            let Value::Object(parsed) = serde_json::from_str(&raw)
-                .with_context(|| format!("Quick-prompt store file {} is not JSON", path.display()))?
-            else {
-                bail!("Quick-prompt store file {} is malformed: expected a JSON object", path.display());
+        let (path, prompts) = load_state(state_dir, "quick-prompts.json", "Quick-prompt", |stored| {
+            let Value::Object(by_repo) = stored else { return Err("expected a JSON object".to_string()) };
+            let read_entry = |(key, listed): (String, Value)| {
+                let repo = parse_repo_key(&key).ok_or_else(|| format!("'{key}' is not a repository key"))?;
+                let prompts = read_items(listed, |stored| read_prompt(stored, &repo))
+                    .ok_or_else(|| format!("'{key}' must be an array of quick-prompts"))?;
+                Ok((key, prompts))
             };
-            for (key, stored) in parsed {
-                let repo = parse_repo_key(&key).ok_or_else(|| {
-                    anyhow!("Quick-prompt store file {} is malformed: '{key}' is not a repository key", path.display())
-                })?;
-                let read = match stored {
-                    Value::Array(items) => items
-                        .into_iter()
-                        .map(|item| match item {
-                            Value::Object(fields) => read_prompt(fields, &repo),
-                            _ => None,
-                        })
-                        .collect::<Option<Vec<_>>>(),
-                    _ => None,
-                };
-                let read = read.ok_or_else(|| {
-                    anyhow!(
-                        "Quick-prompt store file {} is malformed: '{key}' must be an array of quick-prompts",
-                        path.display()
-                    )
-                })?;
-                prompts.insert(key, read);
-            }
-        }
+            by_repo.into_iter().map(read_entry).collect::<Result<PromptsByRepo, _>>()
+        })?;
         Ok(QuickPromptStore { prompts: Mutex::new(prompts), path, events })
     }
 
@@ -148,6 +126,8 @@ impl QuickPromptStore {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use crc_protocol::time::parse_iso;
     use crc_protocol::{ConfigByStep, RepoSource};
     use serde_json::json;

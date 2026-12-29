@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::AgentKind;
-use crate::forge::RepoSource;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -59,25 +58,6 @@ pub struct ConfigSummaryFile {
     pub configurations: Vec<ConfigSummary>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateContainerRequest {
-    pub config_name: String,
-    pub repo_full_name: String,
-    pub repo_source: RepoSource,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_prompt: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateContainersRequest {
-    pub config_name: String,
-    pub repo_full_name: String,
-    pub repo_source: RepoSource,
-    pub prompts: Vec<String>,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PromptError {
     pub prompt: String,
@@ -94,4 +74,16 @@ pub struct CreateContainersResponse {
 pub struct TerminalSize {
     pub cols: u16,
     pub rows: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemovalError {
+    pub id: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemovalErrors {
+    pub removed: usize,
+    pub errors: Vec<RemovalError>,
 }

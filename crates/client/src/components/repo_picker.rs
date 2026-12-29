@@ -66,7 +66,7 @@ pub fn RepoPicker(#[prop(into)] repos: Signal<RepoList>, selected: RwSignal<Opti
                 .entries
                 .iter()
                 .filter(|entry| entry.repo.repo_full_name.to_lowercase().contains(&search))
-                .filter(|entry| source == "all" || entry.repo.repo_source.as_str() == source)
+                .filter(|entry| source == "all" || entry.repo.repo_source.into_str() == source)
                 .cloned()
                 .collect::<Vec<_>>()
         })

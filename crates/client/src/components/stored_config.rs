@@ -35,7 +35,7 @@ pub fn use_stored_config_picker(
 }
 
 pub fn use_config_choice(picker: RwSignal<ConfigPickerState>) -> Memo<Option<TaskConfigChoice>> {
-    Memo::new(move |_| picker.with(|picker| config_choice(picker, &TASK_STEPS)))
+    Memo::new(move |_| picker.with(|picker| config_choice(picker, TASK_STEPS)))
 }
 
 #[component]

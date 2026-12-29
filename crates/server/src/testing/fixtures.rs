@@ -1,9 +1,12 @@
+use crc_protocol::time::parse_iso;
 use crc_protocol::{
     AgentHealth, AgentKind, ContainerCodeStatus, ContainerHealth, ContainerState, ForgeProvider, GpuHealth,
     InstanceState, InstanceStatus, ManagedContainer, PerStep, RepoRef, RepoReviewRequest, RepoSource, RepoWorkItem,
     ReviewRequestCiState, ReviewRequestKind, ReviewRequestState, ReviewRequestStatus, Task, TaskAttempt, TaskPhase,
     TaskReviewRequestRef, TaskStep, WorkItemKind,
 };
+
+use crate::tasks::new_task::{TaskOrigin, make_new_task};
 
 pub const NOW: &str = "2026-08-20T12:00:00.000Z";
 pub const RECENT_START: &str = "2026-08-20T11:30:00.000Z";
@@ -27,36 +30,11 @@ pub fn work_item() -> RepoWorkItem {
 }
 
 pub fn task() -> Task {
+    let config_by_step = PerStep::from_fn(|_| "default".into());
+    let created_at = parse_iso(TASK_CREATED_AT).unwrap();
     Task {
         id: "task-1".into(),
-        repo_full_name: "acme/widgets".into(),
-        repo_source: RepoSource::Github,
-        work_item: Some(work_item()),
-        source_text: None,
-        quick_prompt_id: None,
-        watched_repo_id: None,
-        created_issue_url: None,
-        config_by_step: PerStep::from_fn(|_| "default".into()),
-        phase: TaskPhase::Spawning,
-        review_request: None,
-        last_reviewed_sha: None,
-        last_reviewed_diff_hash: None,
-        approval: None,
-        approval_cancelled_at: None,
-        release_candidate: None,
-        restack: None,
-        forge_rebase: None,
-        active_container_id: None,
-        active_step: None,
-        attempts_by_step: PerStep::default(),
-        attempts: Vec::new(),
-        completed_stages: Vec::new(),
-        stage_started_at: TASK_CREATED_AT.into(),
-        merged_at: None,
-        consecutive_errors: 0,
-        error: None,
-        created_at: TASK_CREATED_AT.into(),
-        updated_at: TASK_CREATED_AT.into(),
+        ..make_new_task(&repo(), config_by_step, TaskOrigin::WorkItem(work_item()), created_at)
     }
 }
 

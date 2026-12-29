@@ -7,14 +7,6 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 
-pub fn is_js_whitespace(c: char) -> bool {
-    c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
-}
-
-pub fn js_trim(text: &str) -> &str {
-    text.trim_matches(is_js_whitespace)
-}
-
 pub fn parse_json<T: DeserializeOwned>(text: &str) -> serde_json::Result<T> {
     serde_json::from_str(&replace_lone_surrogates(text))
 }
@@ -72,11 +64,6 @@ pub fn write_file(path: &Path, content: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn trims_what_javascript_trims() {
-        assert_eq!(js_trim("\u{feff}\u{a0} a\u{85} \n"), "a\u{85}");
-    }
 
     #[test]
     fn parses_text_that_node_cut_in_the_middle_of_an_emoji() {

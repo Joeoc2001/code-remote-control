@@ -10,23 +10,27 @@ use axum::{Json, Router};
 use chrono::TimeDelta;
 use crc_protocol::time::Instant;
 use crc_protocol::{
-    ConfigSummary, ConfigSummaryFile, ContainerCodeStatus, CreateContainersResponse, InstanceState, InstanceStatus,
-    ManagedContainer, PromptError, RepoRef, RepoSource, ResolvedConfigFile, ResolvedEnvironmentConfig,
+    ConfigSummary, ConfigSummaryFile, ContainerCodeStatus, CreateContainerRequest, CreateContainersRequest,
+    CreateContainersResponse, InstanceState, InstanceStatus, ManagedContainer, PromptError, RemovalError,
+    ResolvedConfigFile, ResolvedEnvironmentConfig,
 };
 use futures_util::future::join_all;
 use futures_util::{Stream, StreamExt, stream};
 use http::StatusCode;
 use http::header::{CACHE_CONTROL, CONNECTION, CONTENT_TYPE};
 use parking_lot::Mutex;
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::json;
 
-use super::{ApiError, ApiResult, JsonBody, OrFail, QueryParams, bad_request, conflict, is_falsy, not_found};
+use super::{
+    ApiError, ApiResult, JsonBody, OrFail, QueryParams, bad_request, check_batch, check_repo, conflict, not_found,
+    removal_reply,
+};
 use crate::agents::{CreateContainerOptions, LogLines, MetadataServerError};
 use crate::app::App;
-use crate::tasks::new_task::as_js_string;
-use crate::validation::{is_valid_container_id, parse_repo_source, repo_name_error};
+use crate::validation::is_valid_container_id;
 
-const MAX_BULK_PROMPTS: usize = 25;
 const CODE_STATUS_CACHE_TTL: TimeDelta = TimeDelta::seconds(30);
 const INSTANCE_STATUS_CACHE_TTL: TimeDelta = TimeDelta::seconds(2);
 
@@ -113,74 +117,31 @@ async fn get_container(State(routes): Routes, Path(id): Path<String>) -> ApiResu
     find_container(&routes.app, &id).await.map(Json)
 }
 
-fn parse_target(body: &Value) -> ApiResult<RepoRef> {
-    let repo_source = match body.get("repoSource") {
-        None => RepoSource::Github,
-        Some(source) => source
-            .as_str()
-            .and_then(parse_repo_source)
-            .ok_or_else(|| bad_request("repoSource must be 'github' or 'gitlab'"))?,
-    };
-    let repo_full_name = as_js_string(body.get("repoFullName"));
-    match repo_name_error(&repo_full_name, repo_source) {
-        Some(error) => Err(bad_request(error)),
-        None => Ok(RepoRef { repo_source, repo_full_name }),
-    }
+fn find_config<'a>(configs: &'a ResolvedConfigFile, name: &str) -> ApiResult<&'a ResolvedEnvironmentConfig> {
+    configs.find(name).ok_or_else(|| bad_request(format!("Configuration '{name}' not found")))
 }
 
-fn find_config<'a>(configs: &'a ResolvedConfigFile, body: &Value) -> ApiResult<&'a ResolvedEnvironmentConfig> {
-    let name = body.get("configName");
-    name.and_then(Value::as_str)
-        .and_then(|name| configs.find(name))
-        .ok_or_else(|| bad_request(format!("Configuration '{}' not found", as_js_string(name))))
-}
-
-async fn create_container(State(routes): Routes, JsonBody(body): JsonBody) -> ApiResult {
+async fn create_container(State(routes): Routes, JsonBody(request): JsonBody<CreateContainerRequest>) -> ApiResult {
     const FAILED: &str = "Failed to create container";
-    if is_falsy(body.get("configName")) || is_falsy(body.get("repoFullName")) {
-        return Err(bad_request("configName and repoFullName are required"));
-    }
-    let repo = parse_target(&body)?;
-    let initial_prompt = match body.get("initialPrompt") {
-        None => None,
-        Some(Value::String(prompt)) => Some(prompt.clone()),
-        Some(_) => return Err(bad_request("initialPrompt must be a string")),
-    };
+    let CreateContainerRequest { repo, config_name, initial_prompt } = request;
+    check_repo(&repo)?;
 
     let agents = &routes.app.deps.agents;
     let configs = agents.load_configurations().await.or_fail(FAILED)?;
-    let config = find_config(&configs, &body)?;
+    let config = find_config(&configs, &config_name)?;
     let options = CreateContainerOptions { initial_prompt, pull_image: true, task: None };
     let container = agents.create_container(&configs, config, &repo, options).await.or_fail(FAILED)?;
     Ok((StatusCode::CREATED, Json(container)).into_response())
 }
 
-fn parse_prompts(prompts: &[Value]) -> ApiResult<Vec<String>> {
-    let parsed: Option<Vec<String>> = prompts
-        .iter()
-        .map(|prompt| prompt.as_str().filter(|text| !text.trim().is_empty()).map(str::to_string))
-        .collect();
-    let parsed = parsed
-        .filter(|prompts| !prompts.is_empty())
-        .ok_or_else(|| bad_request("prompts must contain at least one non-empty string"))?;
-    if parsed.len() > MAX_BULK_PROMPTS {
-        return Err(bad_request(format!("Cannot create more than {MAX_BULK_PROMPTS} containers at once")));
-    }
-    Ok(parsed)
-}
-
-async fn create_containers(State(routes): Routes, JsonBody(body): JsonBody) -> ApiResult {
-    let prompts = body.get("prompts").and_then(Value::as_array);
-    let (false, false, Some(prompts)) = (is_falsy(body.get("configName")), is_falsy(body.get("repoFullName")), prompts)
-    else {
-        return Err(bad_request("configName, repoFullName, and prompts are required"));
-    };
-    let repo = parse_target(&body)?;
-    let prompts = parse_prompts(prompts)?;
+async fn create_containers(State(routes): Routes, JsonBody(request): JsonBody<CreateContainersRequest>) -> ApiResult {
+    let CreateContainersRequest { repo, config_name, prompts } = request;
+    check_repo(&repo)?;
+    check_batch("prompts", &prompts, "containers")?;
 
     let agents = &routes.app.deps.agents;
     let configs = agents.load_configurations().await.or_fail("Failed to create containers")?;
-    let config = find_config(&configs, &body)?;
+    let config = find_config(&configs, &config_name)?;
     if let Err(err) = routes.app.host.pull_latest_image().await {
         eprintln!("Failed to pull latest image, using locally available image: {err:?}");
     }
@@ -231,28 +192,37 @@ impl ContainerRoutes {
     }
 }
 
-async fn remove_containers(State(routes): Routes, QueryParams(query): QueryParams) -> ApiResult {
-    let only_finished = match query.get("scope") {
-        None => false,
-        Some(scope) if scope == "all" => false,
-        Some(scope) if scope == "finished" => true,
-        Some(_) => return Err(bad_request("scope must be 'all' or 'finished'")),
-    };
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RemovalScope {
+    #[default]
+    All,
+    Finished,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemovalQuery {
+    #[serde(default)]
+    scope: RemovalScope,
+    #[serde(default, rename = "access_token")]
+    _access_token: IgnoredAny,
+}
+
+async fn remove_containers(State(routes): Routes, QueryParams(query): QueryParams<RemovalQuery>) -> ApiResult {
     let containers = routes.app.host.list_containers().await.or_fail("Failed to remove all containers")?;
-    let targets = if only_finished { routes.finished_containers(containers).await } else { containers };
+    let targets = match query.scope {
+        RemovalScope::All => containers,
+        RemovalScope::Finished => routes.finished_containers(containers).await,
+    };
 
     let agents = &routes.app.deps.agents;
     let removals = targets.iter().map(|container| async {
         let failure = agents.remove_container(&container.id).await.err()?;
-        Some(json!({ "id": container.id, "error": failure.to_string() }))
+        Some(RemovalError { id: container.id.clone(), error: failure.to_string() })
     });
-    let errors: Vec<Value> = join_all(removals).await.into_iter().flatten().collect();
-    if errors.is_empty() {
-        return Ok(StatusCode::NO_CONTENT.into_response());
-    }
-    eprintln!("Some containers failed to remove: {errors:?}");
-    let removed = targets.len() - errors.len();
-    Ok((StatusCode::MULTI_STATUS, Json(json!({ "removed": removed, "errors": errors }))).into_response())
+    let errors = join_all(removals).await.into_iter().flatten().collect();
+    Ok(removal_reply(targets.len(), errors))
 }
 
 async fn remove_container(State(routes): Routes, Path(id): Path<String>) -> ApiResult<StatusCode> {

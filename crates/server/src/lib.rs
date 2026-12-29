@@ -39,6 +39,7 @@ pub mod socket_streams;
 pub mod static_files;
 #[cfg(feature = "server")]
 pub mod tasks;
+pub mod uri;
 #[cfg(feature = "server")]
 pub mod validation;
 

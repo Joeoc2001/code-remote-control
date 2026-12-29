@@ -5,6 +5,7 @@ pub mod forge;
 pub mod metadata;
 pub mod prompts;
 pub mod release;
+pub mod requests;
 pub mod task;
 pub mod time;
 
@@ -14,4 +15,5 @@ pub use events::*;
 pub use forge::*;
 pub use metadata::*;
 pub use release::*;
+pub use requests::*;
 pub use task::*;

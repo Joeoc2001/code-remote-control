@@ -366,7 +366,7 @@ async fn records_the_pr_an_instance_opens_on_its_quick_prompt_so_the_guard_survi
     assert_eq!(harness.task("task-1").review_request, Some(linked_ref()));
     assert_eq!(harness.prompt(&prompt).review_request_ids, ["4", "12"]);
     let broadcast = prompt_broadcasts(harness.events());
-    assert!(broadcast.iter().any(|prompt| prompt.review_request_ids.contains(&"12".to_string())));
+    assert!(broadcast.iter().any(|prompt| prompt.review_request_ids.iter().any(|id| id == "12")));
 
     harness.deps.store.remove("task-1");
     harness.tick().await;

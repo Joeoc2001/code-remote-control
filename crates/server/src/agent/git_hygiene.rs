@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use super::background_tasks::{BackgroundTask, read_pending_background_tasks};
 use super::harness::{Harness, HookPayload};
 use super::instance_status::{instance_status_path, write_instance_status};
-use super::text::{js_trim, parse_json, write_file};
+use super::text::{parse_json, write_file};
 use super::{env_non_empty, read_stdin, run_dir, write_stdout};
+use crate::uri::encode_uri_component;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const DEFAULT_WATCH_TIMEOUT_MS: u64 = 1_200_000;
@@ -186,7 +187,7 @@ impl GitHygiene {
 
     fn run(&self, command: &str, args: &[&str]) -> String {
         let output = Command::new(command).args(args).current_dir(&self.workspace).stdin(Stdio::null()).output();
-        output.map_or_else(|_| String::new(), |output| js_trim(&String::from_utf8_lossy(&output.stdout)).to_owned())
+        output.map_or_else(|_| String::new(), |output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
 
     fn run_json<T: DeserializeOwned>(&self, command: &str, args: &[&str]) -> Option<T> {
@@ -329,16 +330,6 @@ fn is_gitlab_terminal(status: &str) -> bool {
     matches!(status, "success" | "passed" | "failed" | "canceled" | "cancelled" | "skipped" | "manual")
 }
 
-fn encode_uri_component(text: &str) -> String {
-    text.bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => char::from(byte).to_string(),
-            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => char::from(byte).to_string(),
-            _ => format!("%{byte:02X}"),
-        })
-        .collect()
-}
-
 fn describe_shell(task: &BackgroundTask) -> String {
     let command = task.command.as_deref().unwrap_or("(command unknown)");
     if task.label == command {
@@ -357,14 +348,4 @@ fn running_shells_reminder(shells: &[&BackgroundTask]) -> String {
     );
     lines.push("Stop each shell you are no longer waiting on. If you really are waiting for them to finish, end your turn again.".to_owned());
     lines.join("\n")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encodes_a_branch_name_as_encode_uri_component_does() {
-        assert_eq!(encode_uri_component("feat/ü a&b(1)"), "feat%2F%C3%BC%20a%26b(1)");
-    }
 }

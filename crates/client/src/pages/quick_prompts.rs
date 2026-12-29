@@ -1,7 +1,7 @@
-use crc_protocol::{AppEvent, QuickPrompt, RepoRef, Task, TaskPhase};
+use crc_protocol::{AppEvent, QuickPrompt, QuickPromptPatch, RepoRef, Task, TaskPhase};
 use leptos::prelude::*;
 
-use crate::api::{self, QuickPromptPatch, RepoEntry, RepoList};
+use crate::api::{self, RepoEntry, RepoList};
 use crate::browser::{confirm, format_timestamp, keep_until_cleanup};
 use crate::collation::locale_compare;
 use crate::components::badges::TaskPhaseBadge;

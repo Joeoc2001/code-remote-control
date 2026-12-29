@@ -6,17 +6,21 @@ use axum::response::IntoResponse;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use crc_protocol::time::iso;
-use crc_protocol::{ConfigByStep, QuickPrompt, RepoRef};
+use crc_protocol::{
+    ConfigByStep, CreateQuickPromptRequest, QuickPrompt, QuickPromptPatch, RepoRef, RepoSource, TaskConfigChoice,
+};
 use http::StatusCode;
-use serde_json::Value;
+use serde::Deserialize;
 
 use super::tasks::stored;
-use super::{ApiError, ApiResult, JsonBody, OrFail, QueryParams, bad_request, conflict, not_found};
+use super::{
+    ApiError, ApiResult, JsonBody, OrFail, QueryParams, bad_request, check_repo, conflict, not_found, resolve_config,
+    trimmed_text,
+};
 use crate::app::App;
 use crate::tasks::new_task::{
-    TaskOrigin, find_missing_config, find_unfinished_instance, make_new_task, parse_config_by_step, resolve_task_config,
+    TaskOrigin, check_configs_exist, find_unfinished_instance, make_new_task, resolve_task_config,
 };
-use crate::validation::parse_repo_fields;
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
@@ -30,24 +34,34 @@ fn prompt_not_found() -> ApiError {
     not_found("Quick-prompt not found")
 }
 
-async fn list(State(app): State<Arc<App>>, QueryParams(query): QueryParams) -> ApiResult<Json<Vec<QuickPrompt>>> {
-    let prompts = &app.deps.quick_prompts;
-    if query.get("repoSource").is_none() && query.get("repoFullName").is_none() {
-        return Ok(Json(prompts.list_all()));
-    }
-    let repo = parse_repo_fields(&query).map_err(bad_request)?;
-    Ok(Json(prompts.list(&repo)))
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListQuery {
+    repo_source: Option<RepoSource>,
+    repo_full_name: Option<String>,
 }
 
-async fn create(State(app): State<Arc<App>>, JsonBody(body): JsonBody) -> ApiResult {
+async fn list(
+    State(app): State<Arc<App>>,
+    QueryParams(query): QueryParams<ListQuery>,
+) -> ApiResult<Json<Vec<QuickPrompt>>> {
     let prompts = &app.deps.quick_prompts;
-    let repo = parse_repo_fields(&body).map_err(bad_request)?;
-    let text = body
-        .get("text")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| bad_request("text must be a non-empty string"))?;
+    match (query.repo_source, query.repo_full_name) {
+        (None, None) => Ok(Json(prompts.list_all())),
+        (Some(repo_source), Some(repo_full_name)) => {
+            let repo = RepoRef { repo_source, repo_full_name };
+            check_repo(&repo)?;
+            Ok(Json(prompts.list(&repo)))
+        }
+        _ => Err(bad_request("Provide both repoSource and repoFullName, or neither")),
+    }
+}
+
+async fn create(State(app): State<Arc<App>>, JsonBody(request): JsonBody<CreateQuickPromptRequest>) -> ApiResult {
+    let prompts = &app.deps.quick_prompts;
+    let repo = request.repo;
+    check_repo(&repo)?;
+    let text = trimmed_text("text", &request.text)?;
     if prompts.list(&repo).iter().any(|prompt| prompt.text == text) {
         return Err(conflict("This quick-prompt already exists for the repository"));
     }
@@ -56,49 +70,45 @@ async fn create(State(app): State<Arc<App>>, JsonBody(body): JsonBody) -> ApiRes
 
 fn next_config(
     app: &App,
-    body: &Value,
+    choice: &TaskConfigChoice,
     prompt: &QuickPrompt,
     config_names: &[String],
 ) -> Result<Option<ConfigByStep>, String> {
-    if body.get("templateId").is_some() || body.get("configName").is_some() {
-        return resolve_task_config(body, config_names, &app.templates).map(Some);
+    if choice.template_id.is_some() || choice.config_name.is_some() {
+        return resolve_task_config(choice, config_names, &app.templates).map(Some);
     }
-    let Some(config_by_step) = body.get("configByStep") else { return Ok(None) };
+    let Some(overrides) = &choice.config_by_step else { return Ok(None) };
     let Some(mut merged) = prompt.config_by_step.clone() else {
         return Err("configName is required when the quick-prompt has no stored configuration".to_string());
     };
-    for (step, name) in parse_config_by_step(Some(config_by_step), config_names)? {
-        merged[step] = name;
+    check_configs_exist(overrides, config_names)?;
+    for (step, name) in overrides {
+        merged[*step] = name.clone();
     }
     Ok(Some(merged))
 }
 
 fn check_perpetual_config(config_by_step: Option<&ConfigByStep>, config_names: &[String]) -> Result<(), String> {
     let config_by_step = config_by_step.ok_or("configName is required to make a quick-prompt perpetual")?;
-    find_missing_config(config_by_step, config_names).map_or(Ok(()), Err)
+    check_configs_exist(config_by_step.iter(), config_names)
 }
 
 async fn update(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
-    JsonBody(body): JsonBody,
+    JsonBody(QuickPromptPatch { perpetual, config }): JsonBody<QuickPromptPatch>,
 ) -> ApiResult<Json<QuickPrompt>> {
     const FAILED: &str = "Failed to update quick-prompt";
     let prompts = &app.deps.quick_prompts;
     prompts.get(&id).ok_or_else(prompt_not_found)?;
-    if ["perpetual", "templateId", "configName", "configByStep"].iter().all(|field| body.get(field).is_none()) {
+    if perpetual.is_none() && config == TaskConfigChoice::default() {
         return Err(bad_request("Provide perpetual, templateId, configName or configByStep"));
     }
-    let perpetual = match body.get("perpetual") {
-        None => None,
-        Some(Value::Bool(perpetual)) => Some(*perpetual),
-        Some(_) => return Err(bad_request("perpetual must be a boolean")),
-    };
 
     let config_names = app.deps.agents.load_configurations().await.or_fail(FAILED)?.names();
     let disappeared = || format!("Quick-prompt {id} disappeared while it was being updated");
     let prompt = prompts.get(&id).with_context(disappeared).or_fail(FAILED)?;
-    let config_by_step = next_config(&app, &body, &prompt, &config_names).map_err(bad_request)?;
+    let config_by_step = next_config(&app, &config, &prompt, &config_names).map_err(bad_request)?;
     if perpetual.unwrap_or(prompt.perpetual) {
         let effective = config_by_step.as_ref().or(prompt.config_by_step.as_ref());
         check_perpetual_config(effective, &config_names).map_err(bad_request)?;
@@ -116,12 +126,15 @@ async fn update(
     updated.with_context(disappeared).or_fail(FAILED).map(Json)
 }
 
-async fn launch(State(app): State<Arc<App>>, Path(id): Path<String>, JsonBody(body): JsonBody) -> ApiResult {
+async fn launch(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    JsonBody(choice): JsonBody<TaskConfigChoice>,
+) -> ApiResult {
     const FAILED: &str = "Failed to launch quick-prompt";
     let deps = &app.deps;
     deps.quick_prompts.get(&id).ok_or_else(prompt_not_found)?;
-    let config_names = deps.agents.load_configurations().await.or_fail(FAILED)?.names();
-    let config_by_step = resolve_task_config(&body, &config_names, &app.templates).map_err(bad_request)?;
+    let config_by_step = resolve_config(&app, &choice, FAILED).await?;
 
     let disappeared = || format!("Quick-prompt {id} disappeared while it was being launched");
     let prompt = deps.quick_prompts.get(&id).with_context(disappeared).or_fail(FAILED)?;

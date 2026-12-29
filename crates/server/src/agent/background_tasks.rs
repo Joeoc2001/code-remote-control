@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use super::text::{is_js_whitespace, js_trim, parse_json, read_optional};
+use super::text::{parse_json, read_optional};
 
 const OUTPUT_FILE_ANNOUNCEMENT: &str = "Output is being written to: ";
 const OUTPUT_FILE_EXTENSION: &str = ".output";
@@ -159,7 +159,7 @@ struct Notification {
 }
 
 fn first_present<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
-    values.into_iter().flatten().find(|value| !js_trim(value).is_empty()).map(str::to_owned)
+    values.into_iter().flatten().find(|value| !value.trim().is_empty()).map(str::to_owned)
 }
 
 fn input_text<'a>(input: Option<&'a Value>, key: &str) -> Option<&'a str> {
@@ -180,7 +180,7 @@ fn blocks(message: &Message) -> &[Block] {
 fn named_output_file(text: &str) -> Option<String> {
     text.match_indices(OUTPUT_FILE_ANNOUNCEMENT).find_map(|(at, announcement)| {
         let rest = &text[at + announcement.len()..];
-        let word = &rest[..rest.find(is_js_whitespace).unwrap_or(rest.len())];
+        let word = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
         word.match_indices(OUTPUT_FILE_EXTENSION).filter(|(at, _)| *at > 0).find_map(|(at, extension)| {
             let end = at + extension.len();
             let continues = word[end..].starts_with(|c: char| c == '_' || c.is_ascii_alphanumeric());
@@ -325,7 +325,7 @@ fn notifications(text: &str) -> Vec<Notification> {
         if let Some(id) = tagged(body, "<task-id>", "</task-id>") {
             let summary = body.split_once("<event>").map_or(body, |(summary, _)| summary);
             let terminal = tagged(summary, "<status>", "</status>").is_some();
-            found.push(Notification { id: js_trim(id).to_owned(), terminal });
+            found.push(Notification { id: id.trim().to_owned(), terminal });
         }
         rest = after;
     }
@@ -424,7 +424,7 @@ fn pending_background_tasks(transcript: &str, since: Option<i64>) -> Result<Vec<
 fn read_session_started_at(run_dir: &Path) -> Result<Option<i64>> {
     let path = run_dir.join(SESSION_STARTED_AT_FILE);
     let Some(raw) = read_optional(&path)? else { return Ok(None) };
-    let since = js_trim(&raw);
+    let since = raw.trim();
     parse_ms(since).map(Some).map_err(|_| anyhow!("{} does not hold a timestamp: '{since}'", path.display()))
 }
 
