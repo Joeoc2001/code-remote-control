@@ -19,11 +19,12 @@ use super::body::is_stdin_placeholder_body;
 use super::diff_hash::hash_diff_text;
 use super::http::{
     ApiResponse, ForgeToken, ForgeTokens, LoadConfigurations, MAX_PAGES, PER_PAGE, Pages, REQUEST_TIMEOUT, RepoCache,
-    collect_pages, encode_uri_component, non_empty, send,
+    collect_pages, non_empty, send,
 };
 use super::timestamp::latest_timestamp;
 use super::{Forge, RestackTarget, ReviewRequestApproval};
 use crate::clock::Clock;
+use crate::uri::encode_uri_component;
 
 const NAME: &str = "GitLab";
 const DEFAULT_GITLAB_URL: &str = "https://gitlab.com";

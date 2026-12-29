@@ -543,6 +543,7 @@ dependencies = [
  "http",
  "indexmap",
  "parking_lot",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",

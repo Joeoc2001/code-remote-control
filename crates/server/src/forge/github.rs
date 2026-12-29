@@ -19,11 +19,12 @@ use super::body::is_stdin_placeholder_body;
 use super::diff_hash::hash_diff_text;
 use super::http::{
     ApiResponse, DIFF_TIMEOUT, ForgeToken, ForgeTokens, LoadConfigurations, MAX_PAGES, PER_PAGE, REQUEST_TIMEOUT,
-    RepoCache, collect_pages, encode_uri_component, non_empty, send,
+    RepoCache, collect_pages, non_empty, send,
 };
 use super::timestamp::latest_timestamp;
 use super::{Forge, RestackTarget, ReviewRequestApproval};
 use crate::clock::Clock;
+use crate::uri::encode_uri_component;
 
 pub const GITHUB_API_BASE: &str = "https://api.github.com";
 
