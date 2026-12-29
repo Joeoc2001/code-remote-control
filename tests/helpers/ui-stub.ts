@@ -1,11 +1,14 @@
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { finished, type Duplex, type Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type { AppEvents, TerminalSize } from "./protocol.js";
 
 export const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+const UI_STUB_BIN = process.env.CRC_UI_STUB_BIN ?? join(repoRoot, "target/debug/ui-stub");
 const CONNECTION_PREFIX = "[connection] ";
 
 export interface ConnectionRecord {
@@ -62,21 +65,8 @@ const unserved: StreamSources = {
   },
 };
 
-function uiStubBinary(): string {
-  if (process.env.CRC_UI_STUB) return process.env.CRC_UI_STUB;
-  const { RUSTUP_TOOLCHAIN: _, ...env } = process.env;
-  const messages = execFileSync(
-    "cargo",
-    ["build", "--quiet", "--package", "crc-server", "--bin", "ui-stub", "--message-format", "json"],
-    { cwd: repoRoot, env, encoding: "utf-8", stdio: ["ignore", "pipe", "inherit"], maxBuffer: 64 * 1024 * 1024 },
-  );
-  const executables = messages
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => (JSON.parse(line) as { executable?: string | null }).executable)
-    .filter((executable) => typeof executable === "string");
-  if (executables.length !== 1) throw new Error(`cargo built ${executables.length} executables instead of ui-stub`);
-  return executables[0];
+if (!existsSync(UI_STUB_BIN)) {
+  throw new Error(`${UI_STUB_BIN} does not exist: run 'cargo build --bin ui-stub' or set CRC_UI_STUB_BIN`);
 }
 
 export async function startUiStub(
@@ -91,7 +81,7 @@ export async function startUiStub(
   let stopping = false;
 
   const { CRC_CLIENT_DIST: _dist, CRC_ACCESS_TOKEN: _token, ...env } = process.env;
-  const child = spawn(uiStubBinary(), {
+  const child = spawn(UI_STUB_BIN, {
     env: {
       ...env,
       ...(options.clientDist === undefined ? {} : { CRC_CLIENT_DIST: options.clientDist }),
