@@ -30,6 +30,12 @@ pub struct ForgeToken {
     pub value: String,
 }
 
+impl std::fmt::Debug for ForgeToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForgeToken").field("env_name", &self.env_name).finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone)]
 pub struct ForgeTokens {
     pub agent: ForgeToken,

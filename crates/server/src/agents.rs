@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 pub struct TaskSpawn {
     pub task_id: String,
     pub step: TaskStep,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub head_sha_before: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub diff_hash_before: Option<String>,
 }
 
