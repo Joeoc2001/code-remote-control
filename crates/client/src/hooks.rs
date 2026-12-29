@@ -1,8 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 
 use crc_protocol::ManagedContainer;
-use futures::future::join_all;
 use gloo_events::EventListener;
 use gloo_timers::callback::{Interval, Timeout};
 use leptos::prelude::*;
@@ -49,14 +48,14 @@ pub struct PageLoad {
     pub load: Callback<()>,
     failure: &'static str,
     loaded: RwSignal<bool>,
-    failed: RwSignal<bool>,
+    failed: RwSignal<Option<api::ApiError>>,
     started: StoredValue<u32>,
     applied: StoredValue<u32>,
 }
 
 impl PageLoad {
     pub fn state(&self) -> LoadState {
-        match (self.loaded.get(), self.failed.get()) {
+        match (self.loaded.get(), self.failed.with(Option::is_some)) {
             (true, _) => LoadState::Loaded,
             (false, true) => LoadState::Failed(self.failure),
             (false, false) => LoadState::Loading,
@@ -64,13 +63,17 @@ impl PageLoad {
     }
 
     pub fn is_stale(&self) -> bool {
-        self.loaded.get() && self.failed.get()
+        self.loaded.get() && self.failed.with(Option::is_some)
+    }
+
+    pub fn is_gone(&self) -> bool {
+        self.loaded.get() && self.failed.with(|failed| failed.as_ref().is_some_and(|error| error.not_found))
     }
 
     pub fn restart(&self) {
         self.applied.set_value(self.started.get_value());
         self.loaded.set(false);
-        self.failed.set(false);
+        self.failed.set(None);
         self.load.run(());
     }
 }
@@ -85,7 +88,7 @@ where
     F: Future<Output = api::Result<T>> + 'static,
 {
     let loaded = RwSignal::new(false);
-    let failed = RwSignal::new(false);
+    let failed = RwSignal::new(None);
     let started = StoredValue::new(0);
     let applied = StoredValue::new(0);
     let load = Callback::new(move |()| {
@@ -101,13 +104,13 @@ where
                 Ok(fetched) => {
                     applied.set_value(attempt);
                     apply(fetched);
-                    failed.set(false);
+                    failed.set(None);
                     loaded.set(true);
                 }
                 Err(error) => {
                     leptos::logging::error!("{failure}: {error}");
                     if started.get_value() == attempt {
-                        failed.set(true);
+                        failed.set(Some(error));
                     }
                 }
             }
@@ -201,36 +204,32 @@ where
     F: Future<Output = api::Result<Option<T>>> + 'static,
 {
     let data = RwSignal::new(HashMap::new());
-    let pending = StoredValue::new(HashSet::<String>::new());
+    let started = StoredValue::new(0_u32);
+    let pending = StoredValue::new(HashMap::<String, u32>::new());
     let refresh = Callback::new(move |to_refresh: Vec<ManagedContainer>| {
-        spawn_local(async move {
-            let ids: Vec<String> = to_refresh
-                .into_iter()
-                .filter(|container| container.status == "running")
-                .map(|container| container.id)
-                .collect();
-            pending.try_update_value(|pending| pending.extend(ids.iter().cloned()));
-            let fetched = join_all(ids.into_iter().map(|id| async move {
+        for id in to_refresh.into_iter().filter(|c| c.status == "running").map(|c| c.id) {
+            let attempt = started.get_value() + 1;
+            started.set_value(attempt);
+            pending.update_value(|pending| _ = pending.insert(id.clone(), attempt));
+            spawn_local(async move {
                 let result = fetcher(id.clone()).await;
-                pending.try_update_value(|pending| pending.remove(&id));
-                (id, result)
-            }))
-            .await;
-            data.update(|data| {
-                for (id, result) in fetched {
-                    match result {
-                        Ok(Some(value)) => data.insert(id, value),
-                        Err(error) if error.unanswered => continue,
-                        Ok(None) | Err(_) => data.remove(&id),
-                    };
+                let is_latest = pending
+                    .try_update_value(|pending| pending.get(&id) == Some(&attempt) && pending.remove(&id).is_some());
+                if is_latest != Some(true) {
+                    return;
+                }
+                match result {
+                    Ok(Some(value)) => data.update(|data| _ = data.insert(id, value)),
+                    Err(error) if error.unanswered => {}
+                    Ok(None) | Err(_) => data.update(|data| _ = data.remove(&id)),
                 }
             });
-        });
+        }
     });
 
     let poll = Callback::new(move |to_poll: Vec<ManagedContainer>| {
-        let idle =
-            pending.with_value(|pending| to_poll.into_iter().filter(|c| !pending.contains(&c.id)).collect::<Vec<_>>());
+        let idle = pending
+            .with_value(|pending| to_poll.into_iter().filter(|c| !pending.contains_key(&c.id)).collect::<Vec<_>>());
         if !idle.is_empty() {
             refresh.run(idle);
         }

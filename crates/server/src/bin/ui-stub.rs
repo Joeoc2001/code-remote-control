@@ -48,6 +48,7 @@ enum Command {
     SetRealtime { behaviour: RealtimeBehaviour },
     SetHung { path: String, hung: bool },
     SetFailing { path: String, failing: bool },
+    SetMissing { path: String, missing: bool },
     SendEvent(Box<AppEvent>),
     Reply { request: u64, value: Value, error: Option<String> },
     TerminalOutput { terminal: u64, data: Vec<u8> },
@@ -287,6 +288,7 @@ struct Stubs {
     responses: Mutex<HashMap<String, Value>>,
     hung: Mutex<HashSet<String>>,
     failing: Mutex<HashSet<String>>,
+    missing: Mutex<HashSet<String>>,
 }
 
 fn set_member(members: &Mutex<HashSet<String>>, path: String, member: bool) {
@@ -306,6 +308,9 @@ fn stubbed_api(stubs: Arc<Stubs>) -> Router {
         }
         if stubs.failing.lock().contains(path) {
             return StatusCode::BAD_GATEWAY.into_response();
+        }
+        if stubs.missing.lock().contains(path) {
+            return StatusCode::NOT_FOUND.into_response();
         }
         let stub = stubs.responses.lock().get(path).cloned();
         match stub {
@@ -393,6 +398,7 @@ impl Stub {
             Command::SetRealtime { behaviour } => *self.realtime.lock() = behaviour,
             Command::SetHung { path, hung } => set_member(&self.stubs.hung, path, hung),
             Command::SetFailing { path, failing } => set_member(&self.stubs.failing, path, failing),
+            Command::SetMissing { path, missing } => set_member(&self.stubs.missing, path, missing),
             Command::SendEvent(event) => self.events.emit(*event),
             Command::Reply { request, value, error } => self.driver.reply(request, value, error)?,
             Command::TerminalOutput { terminal, data } => deliver(&self.driver.terminals, terminal, Ok(data.into())),

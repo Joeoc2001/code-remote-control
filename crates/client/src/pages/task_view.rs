@@ -510,6 +510,14 @@ pub fn TaskView() -> impl IntoView {
         id.track();
         page.restart();
     });
+    Effect::new({
+        let go_to = go_to.clone();
+        move |_| {
+            if page.is_gone() {
+                go_to("/tasks");
+            }
+        }
+    });
 
     keep_until_cleanup(subscribe_to_events(
         move |event| match event {

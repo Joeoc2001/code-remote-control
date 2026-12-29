@@ -49,6 +49,7 @@ export interface UiStub {
   setRealtime: (behaviour: RealtimeBehaviour) => void;
   setHung: (path: string, hung: boolean) => void;
   setFailing: (path: string, failing: boolean) => void;
+  setMissing: (path: string, missing: boolean) => void;
   restart: () => Promise<void>;
   stop: () => Promise<void>;
 }
@@ -188,6 +189,7 @@ export async function startUiStub(
     setRealtime: (behaviour) => send("setRealtime", { behaviour }),
     setHung: (path, hung) => send("setHung", { path, hung }),
     setFailing: (path, failing) => send("setFailing", { path, failing }),
+    setMissing: (path, missing) => send("setMissing", { path, missing }),
     restart: async () => {
       const restarted = listening();
       send("restart");

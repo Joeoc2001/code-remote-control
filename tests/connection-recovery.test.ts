@@ -181,6 +181,76 @@ describe("a page whose connection is in trouble", { concurrency: 8 }, () => {
       await page.getByText("already-loaded").first().waitFor();
     }));
 
+  test("leaves a task that was deleted while the page was disconnected", () =>
+    withApp({}, async (harness, page) => {
+      const task = "/api/tasks/task-1";
+      await page.goto(`${harness.origin}/tasks/task-1`, { waitUntil: "networkidle" });
+      await page.getByText("Example work item").first().waitFor();
+      harness.setReachable(false);
+      harness.setMissing(task, true);
+      harness.setReachable(true);
+      await page.waitForURL(`${harness.origin}/tasks`);
+      await page.getByText("No tasks yet").waitFor();
+      let requests = 0;
+      page.on("request", (request) => {
+        if (request.url().endsWith(task)) requests += 1;
+      });
+      await page.waitForTimeout(6000);
+      assert.equal(requests, 0);
+    }));
+
+  test("shows an error for a task that was already gone when the page opened", () =>
+    withApp({}, async (harness, page) => {
+      harness.setMissing("/api/tasks/task-1", true);
+      await page.goto(`${harness.origin}/tasks/task-1`);
+      await page.getByText("Failed to load task").waitFor();
+      assert.equal(page.url(), `${harness.origin}/tasks/task-1`);
+    }));
+
+  test("keeps updating one container's badge while another's request hangs and times out", () => {
+    const [hung, healthy] = ["hung", "healthy"].map((id) => makeContainer(id, CREATED_AT, "running"));
+    const statusPath = ({ id }: { id: string }) => `/api/containers/${id}/instance-status`;
+    const status = (state: string) => ({ state, updatedAt: null, lastActivityAt: null });
+    const described = { currentTaskDescription: "A task", warnings: [] };
+    return withApp(
+      {
+        "/api/containers": [hung, healthy],
+        [statusPath(hung)]: status("working"),
+        [statusPath(healthy)]: status("working"),
+        [`/api/containers/${hung.id}/code-status`]: described,
+        [`/api/containers/${healthy.id}/code-status`]: described,
+      },
+      async (harness, page) => {
+        let timedOut = 0;
+        page.on("requestfailed", (request) => {
+          if (request.url().endsWith(statusPath(hung))) timedOut += 1;
+        });
+        harness.setHung(statusPath(hung), true);
+        await page.goto(harness.origin);
+        const working = page.getByText("Working", { exact: true });
+        const waiting = page.getByText("Waiting", { exact: true });
+        await working.first().waitFor({ timeout: 3000 });
+        assert.equal(timedOut, 0);
+
+        harness.setStub(statusPath(healthy), status("waiting"));
+        await waiting.first().waitFor({ timeout: 7000 });
+        assert.equal(timedOut, 0);
+
+        await page.evaluate(() => {
+          const seen = window as unknown as { reverted: boolean };
+          seen.reverted = false;
+          new MutationObserver(() => {
+            seen.reverted ||= [...document.querySelectorAll("span")].some((span) => span.textContent === "Working");
+          }).observe(document.body, { childList: true, subtree: true, characterData: true });
+        });
+        await until(() => timedOut > 0, "the time-out", 15_000);
+        await page.waitForTimeout(1000);
+        assert.equal(await page.evaluate(() => (window as unknown as { reverted: boolean }).reverted), false);
+        assert.ok(await waiting.first().isVisible());
+      },
+    );
+  });
+
   test("times out a hung request, and does not pile up polls behind it", () => {
     const running = makeContainer("polled", CREATED_AT, "running");
     const status = `/api/containers/${running.id}/instance-status`;

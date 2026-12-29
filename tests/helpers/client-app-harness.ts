@@ -85,6 +85,7 @@ export interface ClientAppHarness {
   setRealtime: UiStub["setRealtime"];
   setHung: UiStub["setHung"];
   setFailing: UiStub["setFailing"];
+  setMissing: UiStub["setMissing"];
   restartServer: () => Promise<void>;
   setStub: (path: string, response: unknown) => void;
   stop: () => Promise<void>;
@@ -122,6 +123,7 @@ export async function startClientApp(
     setRealtime: server.setRealtime,
     setHung: server.setHung,
     setFailing: server.setFailing,
+    setMissing: server.setMissing,
     restartServer: server.restart,
     setStub: server.setStub,
     stop: async () => {

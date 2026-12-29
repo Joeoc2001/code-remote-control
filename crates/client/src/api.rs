@@ -18,11 +18,12 @@ pub struct ApiError {
     name: String,
     pub message: String,
     pub unanswered: bool,
+    pub not_found: bool,
 }
 
 impl ApiError {
     fn new(message: impl Into<String>) -> Self {
-        ApiError { name: "Error".to_owned(), message: message.into(), unanswered: false }
+        ApiError { name: "Error".to_owned(), message: message.into(), unanswered: false, not_found: false }
     }
 }
 
@@ -35,7 +36,9 @@ impl Display for ApiError {
 impl From<JsValue> for ApiError {
     fn from(thrown: JsValue) -> Self {
         match thrown.dyn_into::<js_sys::Error>() {
-            Ok(error) => ApiError { name: error.name().into(), message: error.message().into(), unanswered: true },
+            Ok(error) => {
+                ApiError { name: error.name().into(), unanswered: true, ..ApiError::new(String::from(error.message())) }
+            }
             Err(value) => ApiError { unanswered: true, ..ApiError::new(String::from(JsString::from(value))) },
         }
     }
@@ -43,7 +46,7 @@ impl From<JsValue> for ApiError {
 
 impl From<serde_json::Error> for ApiError {
     fn from(error: serde_json::Error) -> Self {
-        ApiError { name: "SyntaxError".to_owned(), message: error.to_string(), unanswered: false }
+        ApiError { name: "SyntaxError".to_owned(), ..ApiError::new(error.to_string()) }
     }
 }
 
@@ -54,6 +57,7 @@ const FORGE_READ_TIMEOUT_MS: u32 = 60_000;
 const WRITE_TIMEOUT_MS: u32 = 300_000;
 
 const MULTI_STATUS: u16 = 207;
+const NOT_FOUND: u16 = 404;
 const CONFLICT: u16 = 409;
 
 struct Reply {
@@ -73,12 +77,15 @@ impl Reply {
     }
 
     fn or_fail(self, message: &str) -> Result<Self> {
-        if self.ok { Ok(self) } else { Err(ApiError::new(message)) }
+        if self.ok { Ok(self) } else { Err(ApiError { not_found: self.status == NOT_FOUND, ..ApiError::new(message) }) }
     }
 
     fn server_error(&self, fallback: &str) -> ApiError {
         let reported = serde_json::from_str::<ErrorBody>(&self.body).ok().and_then(|body| body.error);
-        ApiError::new(reported.unwrap_or_else(|| fallback.to_owned()))
+        ApiError {
+            not_found: self.status == NOT_FOUND,
+            ..ApiError::new(reported.unwrap_or_else(|| fallback.to_owned()))
+        }
     }
 
     fn or_server_error(self, fallback: &str) -> Result<Self> {
