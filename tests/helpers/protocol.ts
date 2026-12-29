@@ -321,23 +321,25 @@ export interface TerminalSize {
   rows: number;
 }
 
-export type ServerToClientEvents = {
-  [Type in keyof AppEvents]: (payload: AppEvents[Type]) => void;
-} & {
-  "terminal-output": (streamId: number, data: ArrayBuffer | Uint8Array<ArrayBuffer>, received: () => void) => void;
-  "terminal-closed": (streamId: number, reason: string) => void;
-  "log-lines": (streamId: number, lines: string[], received: () => void) => void;
-  "log-ended": (streamId: number) => void;
-};
+export type ServerMessage =
+  | { type: "heartbeat" }
+  | { [Type in keyof AppEvents]: { type: "app"; event: Type; payload: AppEvents[Type] } }[keyof AppEvents]
+  | { type: "terminal-opened"; streamId: number }
+  | { type: "logs-opened"; streamId: number }
+  | { type: "log-ended"; streamId: number }
+  | { type: "terminal-output"; streamId: number; data: string }
+  | { type: "terminal-closed"; streamId: number; reason: string }
+  | { type: "stream-failed"; streamId: number; reason: string }
+  | { type: "log-lines"; streamId: number; lines: string[] };
 
-export interface ClientToServerEvents {
-  "terminal-open": (streamId: number, containerId: string, size: TerminalSize, ack: (error: string | null) => void) => void;
-  "terminal-input": (streamId: number, data: string) => void;
-  "terminal-resize": (streamId: number, size: TerminalSize) => void;
-  "terminal-close": (streamId: number) => void;
-  "logs-open": (streamId: number, containerId: string, ack: (error: string | null) => void) => void;
-  "logs-close": (streamId: number) => void;
-}
+export type ClientMessage =
+  | { type: "hello"; pageId: string; pageConnections: number; lastEnd: string | null; hungHandshakes: number; hiddenMs: number }
+  | { type: "heartbeat" }
+  | { type: "terminal-open"; streamId: number; containerId: string; size: TerminalSize }
+  | { type: "terminal-input"; streamId: number; data: string }
+  | { type: "terminal-resize"; streamId: number; size: TerminalSize }
+  | { type: "logs-open"; streamId: number; containerId: string }
+  | { type: "terminal-close" | "logs-close" | "received"; streamId: number };
 
 export type InstanceState =
   | "working"

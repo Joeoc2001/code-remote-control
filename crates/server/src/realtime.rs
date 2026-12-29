@@ -1,50 +1,44 @@
-use std::collections::HashMap;
-use std::convert::Infallible;
-use std::future::{self, Future};
+use std::collections::{HashMap, VecDeque};
+use std::fmt::{self, Display};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{anyhow, ensure};
 use async_trait::async_trait;
 use axum::Router;
-use axum::body::{Body, to_bytes};
-use axum::extract::{Request, State};
+use axum::extract::State;
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade, close_code};
 use axum::http::header::{HOST, ORIGIN, USER_AGENT};
-use axum::http::{HeaderMap, StatusCode, Uri};
-use axum::middleware::{Next, from_fn_with_state};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use axum::routing::any;
 use bytes::Bytes;
-use crc_protocol::{AppEvent, TerminalSize, wire};
-use futures_util::FutureExt;
-use futures_util::future::Either;
+use crc_protocol::{
+    AppEvent, CLOSE_UNAUTHORIZED, ClientMessage, Hello, REALTIME_PATH, ServerMessage, StreamId, TerminalSize,
+};
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use serde::Serialize;
-use serde::de::{DeserializeOwned, IgnoredAny};
-use serde_json::Value;
-use socketioxide::extract::{AckSender, SocketRef};
-use socketioxide::handler::{FromMessageParts, Value as WireValue};
-use socketioxide::layer::SocketIoLayer;
-use socketioxide::socket::{DisconnectReason, Sid, Socket};
-use socketioxide::{SendError, SocketError, SocketIo, TransportType};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
+use tokio::sync::oneshot;
+use tokio::time::{Instant, interval_at, timeout};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tower::Layer;
-use url::{Url, form_urlencoded};
+use url::Url;
+use uuid::Uuid;
 
 use crate::agents::{ContainerHost, TerminalControl};
 use crate::connection_log::{ConnectionEntry, ConnectionEventKind, ConnectionLog};
 use crate::socket_streams::{Reservation, SocketStreams, StreamSource, relay};
 use crate::validation::is_valid_container_id;
 
-const SOCKET_PATH: &str = "/socket.io";
 const PING_INTERVAL: Duration = Duration::from_secs(10);
-const PING_TIMEOUT: Duration = Duration::from_secs(10);
+const SILENCE_LIMIT: Duration = Duration::from_secs(25);
+const CLOSE_DEADLINE: Duration = Duration::from_secs(2);
 const MAX_MESSAGE_BYTES: usize = 1_000_000;
-const MAX_QUEUED_PACKETS: usize = 4096;
+const MAX_QUEUED_MESSAGES: usize = 4096;
 const MAX_TERMINAL_DIMENSION: u16 = 1000;
-const MAX_REFUSAL_BYTES: usize = 1024;
 
 pub type Authorize = Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>;
 
@@ -52,123 +46,117 @@ struct Terminal {
     control: Arc<dyn TerminalControl>,
     input: UnboundedSender<Bytes>,
     sizes: UnboundedSender<TerminalSize>,
+}
+
+struct OpenStream {
+    terminal: Option<Terminal>,
+    unacknowledged: Mutex<VecDeque<oneshot::Sender<()>>>,
     released: CancellationToken,
 }
 
-struct LogSource {
-    released: CancellationToken,
-}
+type Streams = Arc<SocketStreams<OpenStream>>;
 
-struct Session {
-    terminals: Arc<SocketStreams<Terminal>>,
-    logs: Arc<SocketStreams<LogSource>>,
+struct Peer {
+    outbox: Sender<Message>,
+    stopped_reading: CancellationToken,
+    streams: Streams,
 }
 
 struct Shared {
     authorize: Authorize,
     host: Arc<dyn ContainerHost>,
     connections: Arc<ConnectionLog>,
-    sessions: Mutex<HashMap<Sid, (SocketRef, Arc<Session>)>>,
-    releases: TaskTracker,
-    closing: AtomicBool,
+    peers: Mutex<HashMap<Uuid, Arc<Peer>>>,
+    tasks: TaskTracker,
+    closing: CancellationToken,
 }
 
 pub struct Realtime {
-    io: SocketIo,
-    layer: SocketIoLayer,
     shared: Arc<Shared>,
 }
 
-#[derive(Debug, PartialEq)]
-enum ClientEvent {
-    TerminalOpen { stream_id: u64, container_id: String, size: TerminalSize },
-    TerminalInput { stream_id: u64, data: String },
-    TerminalResize { stream_id: u64, size: TerminalSize },
-    TerminalClose { stream_id: u64 },
-    LogsOpen { stream_id: u64, container_id: String },
-    LogsClose { stream_id: u64 },
+#[derive(Debug)]
+enum End {
+    ClosedByClient(u16),
+    Lost(String),
+    Silent,
+    Malformed(anyhow::Error),
+    StoppedReading,
+    ShuttingDown,
 }
 
-struct Received(anyhow::Result<ClientEvent>);
+impl Display for End {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            End::ClosedByClient(code) => write!(f, "closed by the client with {code}"),
+            End::Lost(error) => write!(f, "connection lost: {error}"),
+            End::Silent => write!(f, "nothing received for {} s", SILENCE_LIMIT.as_secs()),
+            End::Malformed(_) => write!(f, "malformed message"),
+            End::StoppedReading => write!(f, "the client stopped reading"),
+            End::ShuttingDown => write!(f, "server shutting down"),
+        }
+    }
+}
+
+impl End {
+    fn close_code(&self) -> u16 {
+        match self {
+            End::ClosedByClient(_) | End::Lost(_) => close_code::NORMAL,
+            End::Silent | End::StoppedReading => close_code::AGAIN,
+            End::Malformed(_) => close_code::POLICY,
+            End::ShuttingDown => close_code::RESTART,
+        }
+    }
+}
 
 impl Realtime {
     pub fn new(authorize: Authorize, host: Arc<dyn ContainerHost>, connections: Arc<ConnectionLog>) -> Self {
-        let (layer, io) = SocketIo::builder()
-            .req_path(SOCKET_PATH)
-            .ping_interval(PING_INTERVAL)
-            .ping_timeout(PING_TIMEOUT)
-            .ack_timeout(Duration::MAX)
-            .max_buffer_size(MAX_QUEUED_PACKETS)
-            .max_payload(MAX_MESSAGE_BYTES as u64)
-            .ws_max_message_size(MAX_MESSAGE_BYTES)
-            .ws_max_frame_size(MAX_MESSAGE_BYTES)
-            .build_layer();
-        let shared = Arc::new(Shared {
-            authorize,
-            host,
-            connections,
-            sessions: Mutex::default(),
-            releases: TaskTracker::new(),
-            closing: AtomicBool::new(false),
-        });
-        let accept = {
-            let shared = shared.clone();
-            move |socket: SocketRef| {
-                accept(&shared, socket);
-                future::ready(())
-            }
-        };
-        io.ns("/", accept.clone());
-        io.dyn_ns("/", accept).expect("the root path is a valid namespace pattern");
-        Realtime { io, layer, shared }
+        Realtime {
+            shared: Arc::new(Shared {
+                authorize,
+                host,
+                connections,
+                peers: Mutex::default(),
+                tasks: TaskTracker::new(),
+                closing: CancellationToken::new(),
+            }),
+        }
     }
 
     pub fn attach(&self, router: Router) -> Router {
-        let one_engine = self.layer.layer(router);
-        Router::new().fallback_service(one_engine).layer(from_fn_with_state(self.shared.clone(), guard_requests))
+        router.merge(Router::new().route(REALTIME_PATH, any(accept)).with_state(self.shared.clone()))
     }
 
     pub async fn forward(&self, mut events: UnboundedReceiver<AppEvent>) {
         while let Some(event) = events.recv().await {
-            let (name, payload) = (event.name(), event.payload());
-            let sockets: Vec<SocketRef> =
-                self.shared.sessions.lock().values().map(|(socket, _)| socket.clone()).collect();
-            for socket in sockets {
-                emit(&socket, name, &payload);
+            let encoded = encode(&ServerMessage::App(event));
+            for peer in self.shared.peers.lock().values() {
+                peer.send_encoded(encoded.clone());
             }
         }
     }
 
     pub async fn close(&self) {
-        self.shared.closing.store(true, Ordering::Relaxed);
-        let sessions: Vec<Arc<Session>> =
-            self.shared.sessions.lock().values().map(|(_, session)| session.clone()).collect();
-        self.io.close().await;
-        for session in sessions {
-            session.close_all();
+        self.shared.closing.cancel();
+        self.shared.tasks.close();
+        self.shared.tasks.wait().await;
+    }
+}
+
+fn encode(message: &ServerMessage) -> Utf8Bytes {
+    serde_json::to_string(message).expect("messages serialize to JSON").into()
+}
+
+impl Peer {
+    fn send(&self, message: &ServerMessage) {
+        self.send_encoded(encode(message));
+    }
+
+    fn send_encoded(&self, encoded: Utf8Bytes) {
+        if let Err(TrySendError::Full(_)) = self.outbox.try_send(Message::Text(encoded)) {
+            self.stopped_reading.cancel();
         }
-        self.shared.releases.close();
-        self.shared.releases.wait().await;
     }
-}
-
-impl Session {
-    fn close_all(&self) {
-        self.terminals.close_all();
-        self.logs.close_all();
-    }
-}
-
-fn query_parameter(uri: &Uri, name: &str) -> Option<String> {
-    form_urlencoded::parse(uri.query()?.as_bytes()).find(|(key, _)| key == name).map(|(_, value)| value.into_owned())
-}
-
-fn is_socket_request(uri: &Uri) -> bool {
-    uri.path().strip_prefix(SOCKET_PATH).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-}
-
-fn has_session_id(uri: &Uri) -> bool {
-    uri.query().is_some_and(|query| query.split('&').any(|parameter| parameter.starts_with("sid=")))
 }
 
 fn is_same_origin(headers: &HeaderMap) -> bool {
@@ -184,209 +172,229 @@ fn user_agent(headers: &HeaderMap) -> Option<String> {
     headers.get(USER_AGENT).map(|agent| String::from_utf8_lossy(agent.as_bytes()).into_owned())
 }
 
-fn refusal(code: u8, message: &str) -> Response {
-    let body = serde_json::json!({ "code": code, "message": message });
-    (StatusCode::FORBIDDEN, axum::Json(body)).into_response()
-}
-
-async fn guard_requests(State(shared): State<Arc<Shared>>, request: Request, next: Next) -> Response {
-    if !is_socket_request(request.uri()) {
-        return next.run(request).await;
-    }
-    let refused = ConnectionEntry {
-        event: ConnectionEventKind::Refused,
-        socket_id: None,
-        transport: query_parameter(request.uri(), "transport"),
-        recovered: None,
-        reason: None,
-        user_agent: user_agent(request.headers()),
-    };
-    let refuse = |reason: &str| shared.connections.add(ConnectionEntry { reason: Some(reason.to_string()), ..refused });
-
-    if !is_same_origin(request.headers()) || query_parameter(request.uri(), "j").is_some() {
-        refuse("Bad request");
+async fn accept(State(shared): State<Arc<Shared>>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+    let user_agent = user_agent(&headers);
+    if !is_same_origin(&headers) {
+        shared.refuse("another site's page", user_agent);
         return StatusCode::FORBIDDEN.into_response();
     }
-    if !has_session_id(request.uri()) {
-        if shared.closing.load(Ordering::Relaxed) {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    if shared.closing.is_cancelled() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let authorized = (shared.authorize)(&headers);
+    let unfinished = shared.tasks.token();
+    upgrade
+        .max_message_size(MAX_MESSAGE_BYTES)
+        .max_frame_size(MAX_MESSAGE_BYTES)
+        .on_failed_upgrade(|err| eprintln!("A WebSocket handshake was not completed: {err}"))
+        .on_upgrade(move |socket| async move {
+            let _unfinished = unfinished;
+            let (mut sink, mut messages) = socket.split();
+            let code = if authorized {
+                shared.serve(&mut sink, &mut messages, user_agent).await.close_code()
+            } else {
+                shared.refuse("unauthorized", user_agent);
+                CLOSE_UNAUTHORIZED
+            };
+            say_goodbye(sink, messages, code).await;
+        })
+}
+
+async fn say_goodbye(mut sink: SplitSink<WebSocket, Message>, mut messages: SplitStream<WebSocket>, code: u16) {
+    let goodbye = async {
+        sink.send(Message::Close(Some(CloseFrame { code, reason: Utf8Bytes::default() }))).await.ok();
+        while let Some(Ok(_)) = messages.next().await {}
+    };
+    timeout(CLOSE_DEADLINE, goodbye).await.ok();
+}
+
+async fn receive(messages: &mut SplitStream<WebSocket>) -> Result<ClientMessage, End> {
+    loop {
+        let message = timeout(SILENCE_LIMIT, messages.next()).await.map_err(|_| End::Silent)?;
+        match message {
+            None => return Err(End::Lost("the stream ended".to_string())),
+            Some(Err(err)) => return Err(End::Lost(err.to_string())),
+            Some(Ok(Message::Text(text))) => {
+                return serde_json::from_str(&text).map_err(|err| End::Malformed(err.into()));
+            }
+            Some(Ok(Message::Binary(_))) => return Err(End::Malformed(anyhow!("a binary message"))),
+            Some(Ok(Message::Close(frame))) => {
+                return Err(End::ClosedByClient(frame.map_or(close_code::STATUS, |frame| frame.code)));
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
         }
-        if !(shared.authorize)(request.headers()) {
-            refuse("Forbidden");
-            return refusal(4, "Forbidden");
+    }
+}
+
+async fn send_queued(sink: &mut SplitSink<WebSocket, Message>, mut queue: Receiver<Message>) -> End {
+    let mut pings = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
+    loop {
+        let message = tokio::select! {
+            Some(message) = queue.recv() => message,
+            _ = pings.tick() => Message::Ping(Bytes::new()),
+        };
+        if let Err(err) = sink.send(message).await {
+            return End::Lost(err.to_string());
+        }
+    }
+}
+
+impl Shared {
+    fn refuse(&self, reason: &str, user_agent: Option<String>) {
+        self.connections.add(ConnectionEntry {
+            event: ConnectionEventKind::Refused,
+            socket_id: None,
+            reason: Some(reason.to_string()),
+            user_agent,
+            hello: None,
+        });
+    }
+
+    async fn serve(
+        self: &Arc<Self>,
+        sink: &mut SplitSink<WebSocket, Message>,
+        messages: &mut SplitStream<WebSocket>,
+        user_agent: Option<String>,
+    ) -> End {
+        let hello = match self.closing.run_until_cancelled(receive(messages)).await {
+            Some(Ok(ClientMessage::Hello(hello))) => hello,
+            unexpected => {
+                let end = match unexpected {
+                    None => End::ShuttingDown,
+                    Some(Ok(_)) => End::Malformed(anyhow!("the first message was not a hello")),
+                    Some(Err(end)) => end,
+                };
+                self.refuse(&format!("{end} before saying hello"), user_agent);
+                return end;
+            }
+        };
+
+        let id = Uuid::new_v4();
+        let describe = |event, reason: Option<String>, hello: Option<Hello>| ConnectionEntry {
+            event,
+            socket_id: Some(id.to_string()),
+            reason,
+            user_agent: user_agent.clone(),
+            hello,
+        };
+        self.connections.add(describe(ConnectionEventKind::Connect, None, Some(hello.clone())));
+        let (outbox, queue) = channel(MAX_QUEUED_MESSAGES);
+        let peer = Arc::new(Peer {
+            outbox,
+            stopped_reading: CancellationToken::new(),
+            streams: SocketStreams::new(self.tasks.clone()),
+        });
+        self.peers.lock().insert(id, peer.clone());
+
+        let end = tokio::select! {
+            biased;
+            () = self.closing.cancelled() => End::ShuttingDown,
+            () = peer.stopped_reading.cancelled() => End::StoppedReading,
+            end = self.answer(&peer, messages) => end,
+            end = send_queued(sink, queue) => end,
+        };
+
+        if let End::Malformed(err) = &end {
+            eprintln!("Disconnecting socket {id}: {err:#}");
+        }
+        self.peers.lock().remove(&id);
+        self.connections.add(describe(ConnectionEventKind::Disconnect, Some(end.to_string()), Some(hello)));
+        peer.streams.close_all();
+        end
+    }
+
+    async fn answer(&self, peer: &Arc<Peer>, messages: &mut SplitStream<WebSocket>) -> End {
+        loop {
+            let handled = match receive(messages).await {
+                Ok(message) => self.handle(peer, message).map_err(End::Malformed),
+                Err(end) => Err(end),
+            };
+            if let Err(end) = handled {
+                return end;
+            }
         }
     }
 
-    let response = next.run(request).await;
-    if response.status() != StatusCode::BAD_REQUEST {
-        return response;
-    }
-    let (parts, body) = response.into_parts();
-    let body = to_bytes(body, MAX_REFUSAL_BYTES).await.expect("socketioxide refuses requests with a short body");
-    if let Some(message) = refusal_message(&body) {
-        refuse(&message);
-    }
-    Response::from_parts(parts, Body::from(body))
-}
-
-fn refusal_message(body: &[u8]) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Refusal {
-        message: String,
-    }
-    serde_json::from_slice::<Refusal>(body).ok().map(|refusal| refusal.message)
-}
-
-fn transport_name(transport: TransportType) -> &'static str {
-    match transport {
-        TransportType::Websocket => "websocket",
-        TransportType::Polling => "polling",
-    }
-}
-
-fn reason_name(reason: DisconnectReason) -> &'static str {
-    match reason {
-        DisconnectReason::TransportClose | DisconnectReason::TransportError => "transport close",
-        DisconnectReason::MultipleHttpPollingError => "transport error",
-        DisconnectReason::PacketParsingError => "parse error",
-        DisconnectReason::HeartbeatTimeout => "ping timeout",
-        DisconnectReason::ClientNSDisconnect => "client namespace disconnect",
-        DisconnectReason::ServerNSDisconnect => "server namespace disconnect",
-        DisconnectReason::ClosingServer => "server shutting down",
-        DisconnectReason::ForcedServerClose => "forced server close",
-    }
-}
-
-fn describe(socket: &SocketRef, event: ConnectionEventKind, reason: Option<&str>) -> ConnectionEntry {
-    ConnectionEntry {
-        event,
-        socket_id: Some(socket.id.to_string()),
-        transport: Some(transport_name(socket.transport_type()).into()),
-        recovered: Some(false),
-        reason: reason.map(str::to_string),
-        user_agent: user_agent(&socket.req_parts().headers),
-    }
-}
-
-fn accept(shared: &Arc<Shared>, socket: SocketRef) {
-    if shared.closing.load(Ordering::Relaxed) {
-        return;
-    }
-    shared.connections.add(describe(&socket, ConnectionEventKind::Connect, None));
-    let session = Arc::new(Session {
-        terminals: SocketStreams::new(shared.releases.clone()),
-        logs: SocketStreams::new(shared.releases.clone()),
-    });
-    shared.sessions.lock().insert(socket.id, (socket.clone(), session));
-
-    socket.on_fallback({
-        let shared = shared.clone();
-        move |socket: SocketRef, Received(event): Received, ack: AckSender| {
-            let session = shared.sessions.lock().get(&socket.id).map(|(_, session)| session.clone());
-            if let Some(session) = session {
-                match event {
-                    Ok(event) => serve(&shared, &session, socket, event, ack),
-                    Err(err) => {
-                        eprintln!("Disconnecting socket {}: {err:#}", socket.id);
-                        socket.close_connection();
-                    }
+    fn handle(&self, peer: &Arc<Peer>, message: ClientMessage) -> anyhow::Result<()> {
+        let streams = &peer.streams;
+        match message {
+            ClientMessage::Hello(_) => return Err(anyhow!("a second hello")),
+            ClientMessage::Heartbeat => peer.send(&ServerMessage::Heartbeat),
+            ClientMessage::TerminalOpen { stream_id, container_id, size } => {
+                let size = valid_size(size)?;
+                let reserved = reserve(streams, stream_id, &container_id);
+                tokio::spawn(serve_terminal(self.host.clone(), peer.clone(), reserved, stream_id, container_id, size));
+            }
+            ClientMessage::TerminalInput { stream_id, data } => {
+                if let Some(OpenStream { terminal: Some(terminal), .. }) = streams.get(stream_id).as_deref() {
+                    terminal.input.send(data.into()).ok();
                 }
             }
-            future::ready(())
-        }
-    });
-    socket.on_disconnect({
-        let shared = shared.clone();
-        move |socket: SocketRef, reason: DisconnectReason| {
-            shared.connections.add(describe(&socket, ConnectionEventKind::Disconnect, Some(reason_name(reason))));
-            if let Some((_, session)) = shared.sessions.lock().remove(&socket.id) {
-                session.close_all();
+            ClientMessage::TerminalResize { stream_id, size } => {
+                let size = valid_size(size)?;
+                if let Some(OpenStream { terminal: Some(terminal), .. }) = streams.get(stream_id).as_deref() {
+                    terminal.sizes.send(size).ok();
+                }
             }
-            future::ready(())
-        }
-    });
-}
-
-fn serve(shared: &Arc<Shared>, session: &Arc<Session>, socket: SocketRef, event: ClientEvent, ack: AckSender) {
-    match event {
-        ClientEvent::TerminalOpen { stream_id, container_id, size } => {
-            let reservation = reserve(&session.terminals, stream_id, &container_id);
-            tokio::spawn(serve_terminal(shared.host.clone(), socket, reservation, stream_id, container_id, size, ack));
-        }
-        ClientEvent::TerminalInput { stream_id, data } => {
-            if let Some(terminal) = session.terminals.get(stream_id) {
-                terminal.input.send(data.into()).ok();
+            ClientMessage::LogsOpen { stream_id, container_id } => {
+                let reserved = reserve(streams, stream_id, &container_id);
+                tokio::spawn(serve_logs(self.host.clone(), peer.clone(), reserved, stream_id, container_id));
+            }
+            ClientMessage::TerminalClose { stream_id } | ClientMessage::LogsClose { stream_id } => {
+                streams.close(stream_id);
+            }
+            ClientMessage::Received { stream_id } => {
+                if let Some(stream) = streams.get(stream_id) {
+                    stream.acknowledge();
+                }
             }
         }
-        ClientEvent::TerminalResize { stream_id, size } => {
-            if let Some(terminal) = session.terminals.get(stream_id) {
-                terminal.sizes.send(size).ok();
-            }
-        }
-        ClientEvent::TerminalClose { stream_id } => {
-            session.terminals.close(stream_id);
-        }
-        ClientEvent::LogsOpen { stream_id, container_id } => {
-            let reservation = reserve(&session.logs, stream_id, &container_id);
-            tokio::spawn(serve_logs(shared.host.clone(), socket, reservation, stream_id, container_id, ack));
-        }
-        ClientEvent::LogsClose { stream_id } => {
-            session.logs.close(stream_id);
-        }
+        Ok(())
     }
 }
 
-type Reserved<Source> = anyhow::Result<(Arc<SocketStreams<Source>>, Reservation<Source>)>;
-
-fn reserve<Source: StreamSource>(
-    streams: &Arc<SocketStreams<Source>>,
-    stream_id: u64,
-    container_id: &str,
-) -> Reserved<Source> {
+fn reserve(streams: &Streams, stream_id: StreamId, container_id: &str) -> anyhow::Result<Reservation<OpenStream>> {
     ensure!(is_valid_container_id(container_id), "Invalid container ID {container_id:?}");
-    Ok((streams.clone(), streams.reserve(stream_id)?))
+    streams.reserve(stream_id)
 }
 
 async fn serve_terminal(
     host: Arc<dyn ContainerHost>,
-    socket: SocketRef,
-    reserved: Reserved<Terminal>,
-    stream_id: u64,
+    peer: Arc<Peer>,
+    reserved: anyhow::Result<Reservation<OpenStream>>,
+    stream_id: StreamId,
     container_id: String,
     size: TerminalSize,
-    ack: AckSender,
 ) {
-    let mut output = None;
-    let opened = async {
-        let (terminals, reservation) = reserved?;
-        let terminal = reservation
-            .open(async {
-                let attachment = host.attach_terminal(&container_id, size).await?;
-                output = Some(attachment.output);
-                Ok(Terminal::drive(stream_id, attachment.control))
-            })
-            .await?;
-        anyhow::Ok(terminal.map(|terminal| (terminals, terminal)))
+    let mut opened = None;
+    let stream = async {
+        let attach = async {
+            let attachment = host.attach_terminal(&container_id, size).await?;
+            opened = Some((attachment.output, attachment.control.clone()));
+            Ok(OpenStream::terminal(stream_id, attachment.control))
+        };
+        reserved?.open(attach).await
     }
     .await;
-    let (terminals, terminal) = match opened {
-        Ok(Some(opened)) => opened,
+    let stream = match stream {
+        Ok(Some(stream)) => stream,
         Ok(None) => return,
         Err(err) => {
             eprintln!("Failed to open a terminal in container {container_id}: {err:?}");
-            return acknowledge(&socket, ack, Some("Failed to open the terminal"));
+            let reason = "Failed to open the terminal".to_string();
+            return peer.send(&ServerMessage::StreamFailed { stream_id, reason });
         }
     };
-    acknowledge(&socket, ack, None);
-    let output = output.expect("an opened terminal has output");
-    let relayed = relay(output, |data| emit_with_ack(&socket, wire::TERMINAL_OUTPUT, &(stream_id, data)));
-    match terminal.released.run_until_cancelled(relayed).await {
+    peer.send(&ServerMessage::TerminalOpened { stream_id });
+    let (output, control) = opened.expect("an opened terminal has output");
+    let relayed =
+        relay(output, |data| stream.send(&peer, &ServerMessage::TerminalOutput { stream_id, data: data.into() }));
+    match stream.released.run_until_cancelled(relayed).await {
         None => return,
         Some(Ok(())) => {}
         Some(Err(err)) => eprintln!("Terminal {stream_id} stream failed: {err:?}"),
     }
-    let exit_reason = terminal.released.run_until_cancelled(terminal.control.exit_reason());
-    let reason = match exit_reason.await {
+    let reason = match stream.released.run_until_cancelled(control.exit_reason()).await {
         None => return,
         Some(Ok(reason)) => reason,
         Some(Err(err)) => {
@@ -394,58 +402,59 @@ async fn serve_terminal(
             "The terminal session ended".to_string()
         }
     };
-    if terminals.close_source(stream_id, &terminal) {
-        emit(&socket, wire::TERMINAL_CLOSED, &(stream_id, reason));
+    if peer.streams.close_source(stream_id, &stream) {
+        peer.send(&ServerMessage::TerminalClosed { stream_id, reason });
     }
 }
 
 async fn serve_logs(
     host: Arc<dyn ContainerHost>,
-    socket: SocketRef,
-    reserved: Reserved<LogSource>,
-    stream_id: u64,
+    peer: Arc<Peer>,
+    reserved: anyhow::Result<Reservation<OpenStream>>,
+    stream_id: StreamId,
     container_id: String,
-    ack: AckSender,
 ) {
     let mut lines = None;
-    let opened = async {
-        let (logs, reservation) = reserved?;
-        let source = reservation
-            .open(async {
-                lines = Some(host.open_log_lines(&container_id).await?);
-                Ok(LogSource { released: CancellationToken::new() })
-            })
-            .await?;
-        anyhow::Ok(source.map(|source| (logs, source)))
+    let stream = async {
+        let follow = async {
+            lines = Some(host.open_log_lines(&container_id).await?);
+            Ok(OpenStream::new(None))
+        };
+        reserved?.open(follow).await
     }
     .await;
-    let (logs, source) = match opened {
-        Ok(Some(opened)) => opened,
+    let stream = match stream {
+        Ok(Some(stream)) => stream,
         Ok(None) => return,
         Err(err) => {
             eprintln!("Failed to stream the logs of container {container_id}: {err:?}");
-            return acknowledge(&socket, ack, Some("Failed to connect to log stream"));
+            let reason = "Failed to connect to log stream".to_string();
+            return peer.send(&ServerMessage::StreamFailed { stream_id, reason });
         }
     };
-    acknowledge(&socket, ack, None);
+    peer.send(&ServerMessage::LogsOpened { stream_id });
     let lines = lines.expect("an opened log has lines");
-    let relayed = relay(lines, |lines| emit_with_ack(&socket, wire::LOG_LINES, &(stream_id, lines)));
-    let Some(ended) = source.released.run_until_cancelled(relayed).await else { return };
-    if !logs.close_source(stream_id, &source) {
+    let relayed = relay(lines, |lines| stream.send(&peer, &ServerMessage::LogLines { stream_id, lines }));
+    let Some(ended) = stream.released.run_until_cancelled(relayed).await else { return };
+    if !peer.streams.close_source(stream_id, &stream) {
         return;
     }
     if let Err(err) = ended {
         eprintln!("The log stream of container {container_id} failed: {err:?}");
     }
-    emit(&socket, wire::LOG_ENDED, &stream_id);
+    peer.send(&ServerMessage::LogEnded { stream_id });
 }
 
-impl Terminal {
-    fn drive(stream_id: u64, control: Arc<dyn TerminalControl>) -> Self {
+impl OpenStream {
+    fn new(terminal: Option<Terminal>) -> Self {
+        OpenStream { terminal, unacknowledged: Mutex::default(), released: CancellationToken::new() }
+    }
+
+    fn terminal(stream_id: StreamId, control: Arc<dyn TerminalControl>) -> Self {
         let (input, mut inputs) = unbounded_channel::<Bytes>();
         let (sizes, mut resizes) = unbounded_channel::<TerminalSize>();
-        let released = CancellationToken::new();
-        tokio::spawn(released.clone().run_until_cancelled_owned({
+        let stream = OpenStream::new(Some(Terminal { control: control.clone(), input, sizes }));
+        tokio::spawn(stream.released.clone().run_until_cancelled_owned({
             let control = control.clone();
             async move {
                 while let Some(data) = inputs.recv().await {
@@ -456,83 +465,38 @@ impl Terminal {
                 }
             }
         }));
-        tokio::spawn(released.clone().run_until_cancelled_owned({
-            let control = control.clone();
-            async move {
-                while let Some(size) = resizes.recv().await {
-                    if let Err(err) = control.resize(size).await {
-                        eprintln!("Failed to resize terminal {stream_id}: {err:?}");
-                    }
+        tokio::spawn(stream.released.clone().run_until_cancelled_owned(async move {
+            while let Some(size) = resizes.recv().await {
+                if let Err(err) = control.resize(size).await {
+                    eprintln!("Failed to resize terminal {stream_id}: {err:?}");
                 }
             }
         }));
-        Terminal { control, input, sizes, released }
+        stream
     }
-}
 
-#[async_trait]
-impl StreamSource for Terminal {
-    async fn dispose(&self) -> anyhow::Result<()> {
-        self.released.cancel();
-        self.control.dispose().await
+    fn send(&self, peer: &Peer, message: &ServerMessage) -> oneshot::Receiver<()> {
+        let (acknowledge, acknowledged) = oneshot::channel();
+        self.unacknowledged.lock().push_back(acknowledge);
+        peer.send(message);
+        acknowledged
     }
-}
 
-#[async_trait]
-impl StreamSource for LogSource {
-    async fn dispose(&self) -> anyhow::Result<()> {
-        self.released.cancel();
-        Ok(())
-    }
-}
-
-fn acknowledge(socket: &SocketRef, ack: AckSender, error: Option<&str>) {
-    if let Err(err) = ack.send(&error) {
-        give_up_on(socket, err);
-    }
-}
-
-fn emit(socket: &SocketRef, event: &str, data: &impl Serialize) {
-    if let Err(err) = socket.emit(event, data) {
-        give_up_on(socket, err);
-    }
-}
-
-fn emit_with_ack<Data: Serialize>(
-    socket: &SocketRef,
-    event: &str,
-    data: &Data,
-) -> impl Future<Output = ()> + use<Data> {
-    match socket.emit_with_ack::<_, IgnoredAny>(event, data) {
-        Ok(acknowledged) => Either::Left(acknowledged.map(|_| ())),
-        Err(err) => {
-            give_up_on(socket, err);
-            Either::Right(future::ready(()))
+    fn acknowledge(&self) {
+        if let Some(acknowledge) = self.unacknowledged.lock().pop_front() {
+            acknowledge.send(()).ok();
         }
     }
 }
 
-fn give_up_on(socket: &SocketRef, err: SendError) {
-    match err {
-        SendError::Socket(SocketError::Closed) => {}
-        SendError::Socket(SocketError::InternalChannelFull) => {
-            eprintln!("Disconnecting socket {}: it stopped reading", socket.id);
-            socket.close_connection();
+#[async_trait]
+impl StreamSource for OpenStream {
+    async fn dispose(&self) -> anyhow::Result<()> {
+        self.released.cancel();
+        match &self.terminal {
+            Some(terminal) => terminal.control.dispose().await,
+            None => Ok(()),
         }
-        SendError::Serialize(err) => panic!("events serialize to JSON: {err}"),
-    }
-}
-
-impl FromMessageParts<socketioxide::adapter::LocalAdapter> for Received {
-    type Error = Infallible;
-
-    fn from_message_parts(
-        _socket: &Arc<Socket>,
-        value: &mut WireValue,
-        ack_id: &Option<i64>,
-    ) -> Result<Self, Self::Error> {
-        let packet = value.as_str().context("not a text packet");
-        Ok(Received(packet.and_then(|packet| ClientEvent::parse(packet, ack_id.is_some()))))
     }
 }
 
@@ -542,113 +506,14 @@ fn valid_size(size: TerminalSize) -> anyhow::Result<TerminalSize> {
     Ok(size)
 }
 
-impl ClientEvent {
-    fn parse(packet: &str, expects_ack: bool) -> anyhow::Result<Self> {
-        let mut arguments: Vec<Value> = serde_json::from_str(packet)?;
-        ensure!(!arguments.is_empty(), "Rejected an event without a name");
-        let name = arguments.remove(0);
-        let name = name.as_str().context("Rejected an event whose name is not a string")?;
-        Self::from_arguments(name, arguments, expects_ack).with_context(|| format!("Rejected '{name}'"))
-    }
-
-    fn from_arguments(name: &str, arguments: Vec<Value>, expects_ack: bool) -> anyhow::Result<Self> {
-        fn typed<Arguments: DeserializeOwned>(arguments: Vec<Value>) -> anyhow::Result<Arguments> {
-            Ok(serde_json::from_value(Value::Array(arguments))?)
-        }
-        let event = match name {
-            wire::TERMINAL_OPEN => {
-                let (stream_id, container_id, size) = typed(arguments)?;
-                ClientEvent::TerminalOpen { stream_id, container_id, size: valid_size(size)? }
-            }
-            wire::TERMINAL_INPUT => {
-                let (stream_id, data) = typed(arguments)?;
-                ClientEvent::TerminalInput { stream_id, data }
-            }
-            wire::TERMINAL_RESIZE => {
-                let (stream_id, size) = typed(arguments)?;
-                ClientEvent::TerminalResize { stream_id, size: valid_size(size)? }
-            }
-            wire::TERMINAL_CLOSE => {
-                let (stream_id,) = typed(arguments)?;
-                ClientEvent::TerminalClose { stream_id }
-            }
-            wire::LOGS_OPEN => {
-                let (stream_id, container_id) = typed(arguments)?;
-                ClientEvent::LogsOpen { stream_id, container_id }
-            }
-            wire::LOGS_CLOSE => {
-                let (stream_id,) = typed(arguments)?;
-                ClientEvent::LogsClose { stream_id }
-            }
-            _ => bail!("unknown event"),
-        };
-        match (event.is_acknowledged(), expects_ack) {
-            (true, false) => bail!("missing acknowledgement"),
-            (false, true) => bail!("unexpected acknowledgement"),
-            (true, true) | (false, false) => Ok(event),
-        }
-    }
-
-    fn is_acknowledged(&self) -> bool {
-        match self {
-            ClientEvent::TerminalOpen { .. } | ClientEvent::LogsOpen { .. } => true,
-            ClientEvent::TerminalInput { .. }
-            | ClientEvent::TerminalResize { .. }
-            | ClientEvent::TerminalClose { .. }
-            | ClientEvent::LogsClose { .. } => false,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
-
     #[test]
-    fn well_formed_messages_are_parsed() {
-        let container_id = "abc".to_string();
-        for (packet, expects_ack, event) in [
-            (
-                r#"["terminal-open",1,"abc",{"cols":80,"rows":24}]"#,
-                true,
-                ClientEvent::TerminalOpen { stream_id: 1, container_id: container_id.clone(), size: SIZE },
-            ),
-            (r#"["terminal-input",1,"ls\r"]"#, false, ClientEvent::TerminalInput { stream_id: 1, data: "ls\r".into() }),
-            (
-                r#"["terminal-resize",0,{"cols":80,"rows":24,"extra":1}]"#,
-                false,
-                ClientEvent::TerminalResize { stream_id: 0, size: SIZE },
-            ),
-            (r#"["terminal-close",1]"#, false, ClientEvent::TerminalClose { stream_id: 1 }),
-            (r#"["logs-open",7,"abc"]"#, true, ClientEvent::LogsOpen { stream_id: 7, container_id }),
-            (r#"["logs-close",7]"#, false, ClientEvent::LogsClose { stream_id: 7 }),
-        ] {
-            assert_eq!(ClientEvent::parse(packet, expects_ack).unwrap(), event);
-        }
-    }
-
-    #[test]
-    fn malformed_messages_are_rejected() {
-        for (packet, expects_ack) in [
-            (r#"["terminal-open",1,"abc",{"cols":0,"rows":24}]"#, true),
-            (r#"["terminal-open",1,"abc",{"cols":80,"rows":1001}]"#, true),
-            (r#"["terminal-open",1,"abc",{"cols":80,"rows":24}]"#, false),
-            (r#"["terminal-open",-1,"abc",{"cols":80,"rows":24}]"#, true),
-            (r#"["terminal-open",1.5,"abc",{"cols":80,"rows":24}]"#, true),
-            (r#"["terminal-input",1,{"data":"x"}]"#, false),
-            (r#"["terminal-input",1,{"_placeholder":true,"num":0}]"#, false),
-            (r#"["terminal-input",1,"x"]"#, true),
-            (r#"["terminal-input",1,"x","y"]"#, false),
-            (r#"["terminal-input",1]"#, false),
-            (r#"["terminal-close"]"#, false),
-            (r#"["toString"]"#, false),
-            (r#"["container-removed",{"id":"x"}]"#, false),
-            (r#"[1]"#, false),
-            (r#"[]"#, false),
-        ] {
-            assert!(ClientEvent::parse(packet, expects_ack).is_err(), "{packet}");
+    fn terminal_sizes_out_of_range_are_rejected() {
+        for (cols, rows, expected) in [(80, 24, true), (1000, 1, true), (0, 24, false), (80, 1001, false)] {
+            assert_eq!(valid_size(TerminalSize { cols, rows }).is_ok(), expected, "{cols}x{rows}");
         }
     }
 
@@ -672,19 +537,6 @@ mod tests {
             let pairs: Vec<_> =
                 origin.map(|origin| (ORIGIN, origin)).into_iter().chain(host.map(|host| (HOST, host))).collect();
             assert_eq!(is_same_origin(&headers(&pairs)), expected, "{origin:?} at {host:?}");
-        }
-    }
-
-    #[test]
-    fn a_session_id_is_recognised_only_where_socketioxide_reads_it() {
-        for (uri, expected) in [
-            ("/socket.io/?EIO=4&transport=polling&sid=abc", true),
-            ("/socket.io/?EIO=4&transport=polling&sid=", true),
-            ("/socket.io/?EIO=4&transport=polling", false),
-            ("/socket.io/?EIO=4&transport=polling&%73id=abc", false),
-            ("/socket.io/", false),
-        ] {
-            assert_eq!(has_session_id(&uri.parse().unwrap()), expected, "{uri}");
         }
     }
 }

@@ -1,20 +1,19 @@
 use crc_protocol::{AppEvent, RepoSource, TASK_STEPS, WatchedRepo};
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
 use crate::api::{self, RepoEntry, RepoList, WatchedRepoPatch};
 use crate::browser::{format_timestamp, keep_until_cleanup};
 use crate::collation::locale_compare;
 use crate::components::config_picker::ConfigTemplatePicker;
 use crate::components::confirm_delete::ConfirmDeleteModal;
-use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, PageSpinner};
+use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, PageSpinner, StaleNotice};
 use crate::components::repo_picker::{RepoPicker, SourceTag};
 use crate::components::stored_config::{
     AvailableConfigs, ROW_DELETE_BUTTON_CLASS, RowError, StoredConfigEditor, StoredSwitch, use_config_choice,
     use_stored_config_picker,
 };
 use crate::config_choice::{ConfigPickerState, default_config_picker, describe_config};
-use crate::hooks::{Submission, item_by_key, upsert_by_id, use_highlighted_id};
+use crate::hooks::{LoadState, Submission, item_by_key, upsert_by_id, use_highlighted_id, use_page_load};
 use crate::realtime::subscribe_to_events;
 
 fn describe_pending(watch: &WatchedRepo) -> Option<String> {
@@ -226,40 +225,31 @@ pub fn WatchedRepos() -> impl IntoView {
     let repos = RwSignal::new(RepoList::default());
     let picker = RwSignal::new(ConfigPickerState::default());
     let deleting = RwSignal::new(None::<WatchedRepo>);
-    let loading = RwSignal::new(true);
-    let error = RwSignal::new(None::<String>);
-    let highlighted = use_highlighted_id(loading);
 
-    let load = Callback::new(move |()| {
-        spawn_local(async move {
-            let loaded = futures::try_join!(
+    let page = use_page_load(
+        "Failed to load watched repositories",
+        async || {
+            futures::try_join!(
                 api::fetch_watched_repos(),
                 api::fetch_configs(),
                 api::fetch_config_templates(),
                 api::fetch_repos()
-            );
-            match loaded {
-                Ok((fetched_watches, configs, templates, fetched_repos)) => {
-                    watches.set(fetched_watches);
-                    picker.update(|picker| {
-                        if picker.selection.is_empty() {
-                            *picker = default_config_picker(&templates, &configs);
-                        }
-                    });
-                    available.configs.set(configs);
-                    available.templates.set(templates);
-                    repos.set(fetched_repos);
-                    error.set(None);
+            )
+        },
+        move |(fetched_watches, configs, templates, fetched_repos)| {
+            watches.set(fetched_watches);
+            picker.update(|picker| {
+                if picker.selection.is_empty() {
+                    *picker = default_config_picker(&templates, &configs);
                 }
-                Err(failure) => {
-                    leptos::logging::error!("Failed to load watched repositories: {failure}");
-                    error.set(Some("Failed to load watched repositories".to_owned()));
-                }
-            }
-            loading.set(false);
-        });
-    });
-    load.run(());
+            });
+            available.configs.set(configs);
+            available.templates.set(templates);
+            repos.set(fetched_repos);
+        },
+    );
+    let highlighted = use_highlighted_id(page);
+    page.load.run(());
 
     let upsert = Callback::new(move |watch: WatchedRepo| {
         watches.update(|watches| upsert_by_id(watches, watch, |watch| &watch.id));
@@ -276,7 +266,7 @@ pub fn WatchedRepos() -> impl IntoView {
             | AppEvent::QuickPromptUpdated(_)
             | AppEvent::QuickPromptRemoved(_) => {}
         },
-        move || load.run(()),
+        move || page.load.run(()),
     ));
 
     let sorted_ids = Memo::new(move |_| {
@@ -298,17 +288,20 @@ pub fn WatchedRepos() -> impl IntoView {
             />
         }
     };
-    let state = Memo::new(move |_| (loading.get(), error.get()));
+    let state = Memo::new(move |_| page.state());
 
     view! {
         <div class="min-h-screen bg-slate-950 text-slate-100">
             <Header />
             <ConnectionBanner />
             <main class="max-w-7xl mx-auto px-4 py-8 space-y-6">
+                <StaleNotice page=page />
                 {move || match state.get() {
-                    (true, _) => view! { <PageSpinner /> }.into_any(),
-                    (false, Some(message)) => view! { <PageError message=message on_retry=load /> }.into_any(),
-                    (false, None) => {
+                    LoadState::Loading => view! { <PageSpinner /> }.into_any(),
+                    LoadState::Failed(message) => {
+                        view! { <PageError message=message on_retry=page.load /> }.into_any()
+                    }
+                    LoadState::Loaded => {
                         view! {
                             <WatchRepoForm
                                 watches=watches

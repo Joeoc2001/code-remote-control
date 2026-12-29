@@ -131,7 +131,7 @@ jobs:
           for i in $(seq 1 30); do
             if curl -fsS http://localhost:3000/api/build-info; then
               echo
-              curl -fsS "http://localhost:3000/socket.io/?EIO=4&transport=polling" | grep '"upgrades":\["websocket"\]'
+              { curl -sS --http1.1 --max-time 2 -o /dev/null -w '%{http_code}' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' http://localhost:3000/api/realtime || true; } | grep '^101$'
               curl -fsS -o /dev/null -w '%{content_type}' http://localhost:3000/fonts/JetBrainsMonoNerdFontMono-Regular.woff2 | grep '^font/woff2$'
               docker rm -f app-smoke
               exit 0

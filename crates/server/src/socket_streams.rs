@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use anyhow::bail;
 use async_trait::async_trait;
+use crc_protocol::StreamId;
 use futures_util::stream::{BoxStream, FuturesUnordered};
 use futures_util::{FutureExt, StreamExt};
 use parking_lot::Mutex;
@@ -24,7 +25,7 @@ struct Entry<Source> {
 
 struct Entries<Source> {
     openings: u64,
-    by_stream: HashMap<u64, Entry<Source>>,
+    by_stream: HashMap<StreamId, Entry<Source>>,
 }
 
 pub struct SocketStreams<Source> {
@@ -34,7 +35,7 @@ pub struct SocketStreams<Source> {
 
 pub struct Reservation<Source> {
     streams: Arc<SocketStreams<Source>>,
-    stream_id: u64,
+    stream_id: StreamId,
     opening: u64,
     _unsettled: TaskTrackerToken,
 }
@@ -44,7 +45,7 @@ impl<Source: StreamSource> SocketStreams<Source> {
         Arc::new(SocketStreams { entries: Mutex::new(Entries { openings: 0, by_stream: HashMap::new() }), releases })
     }
 
-    pub fn reserve(self: &Arc<Self>, stream_id: u64) -> anyhow::Result<Reservation<Source>> {
+    pub fn reserve(self: &Arc<Self>, stream_id: StreamId) -> anyhow::Result<Reservation<Source>> {
         let mut entries = self.entries.lock();
         if entries.by_stream.contains_key(&stream_id) {
             bail!("Stream {stream_id} is already open");
@@ -55,15 +56,15 @@ impl<Source: StreamSource> SocketStreams<Source> {
         Ok(Reservation { streams: self.clone(), stream_id, opening, _unsettled: self.releases.token() })
     }
 
-    pub fn get(&self, stream_id: u64) -> Option<Arc<Source>> {
+    pub fn get(&self, stream_id: StreamId) -> Option<Arc<Source>> {
         self.entries.lock().by_stream.get(&stream_id)?.source.clone()
     }
 
-    pub fn holds(&self, stream_id: u64, source: &Arc<Source>) -> bool {
+    pub fn holds(&self, stream_id: StreamId, source: &Arc<Source>) -> bool {
         self.get(stream_id).is_some_and(|held| Arc::ptr_eq(&held, source))
     }
 
-    pub fn close(&self, stream_id: u64) -> bool {
+    pub fn close(&self, stream_id: StreamId) -> bool {
         let Some(entry) = self.entries.lock().by_stream.remove(&stream_id) else { return false };
         if let Some(source) = entry.source {
             self.release(source);
@@ -71,12 +72,12 @@ impl<Source: StreamSource> SocketStreams<Source> {
         true
     }
 
-    pub fn close_source(&self, stream_id: u64, source: &Arc<Source>) -> bool {
+    pub fn close_source(&self, stream_id: StreamId, source: &Arc<Source>) -> bool {
         self.holds(stream_id, source) && self.close(stream_id)
     }
 
     pub fn close_all(&self) {
-        let stream_ids: Vec<u64> = self.entries.lock().by_stream.keys().copied().collect();
+        let stream_ids: Vec<StreamId> = self.entries.lock().by_stream.keys().copied().collect();
         for stream_id in stream_ids {
             self.close(stream_id);
         }
@@ -164,7 +165,7 @@ mod tests {
         releases.wait().await;
     }
 
-    async fn open(streams: &Arc<SocketStreams<Source>>, stream_id: u64) -> anyhow::Result<Source> {
+    async fn open(streams: &Arc<SocketStreams<Source>>, stream_id: StreamId) -> anyhow::Result<Source> {
         let source = Source::default();
         streams.reserve(stream_id)?.open(async { Ok(source.clone()) }).await?;
         Ok(source)

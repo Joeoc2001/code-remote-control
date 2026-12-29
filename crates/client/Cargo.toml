@@ -7,6 +7,7 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+codee = { version = "0.3", features = ["json_serde"] }
 console_error_panic_hook = "0.1"
 crc-protocol = { workspace = true }
 futures = { version = "0.3", default-features = false, features = ["alloc", "async-await"] }
@@ -14,18 +15,22 @@ gloo-events = "0.3"
 gloo-timers = "0.4"
 js-sys = "0.3"
 leptos = { version = "0.8", features = ["csr"] }
+leptos-use-websocket = "0.20.2"
 leptos_router = "0.8"
 serde = { workspace = true }
 serde_json = { workspace = true }
 wasm-bindgen = "=0.2.131"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
+  "AbortSignal",
+  "CloseEvent",
   "Document",
   "Element",
   "FontFaceSet",
   "Headers",
   "HtmlDocument",
   "HtmlInputElement",
+  "Location",
   "RequestInit",
   "ResizeObserver",
   "Response",

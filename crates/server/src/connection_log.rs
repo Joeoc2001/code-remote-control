@@ -4,6 +4,7 @@ use std::sync::Arc;
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
+use crc_protocol::Hello;
 use crc_protocol::time::iso;
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -23,10 +24,10 @@ pub enum ConnectionEventKind {
 pub struct ConnectionEntry {
     pub event: ConnectionEventKind,
     pub socket_id: Option<String>,
-    pub transport: Option<String>,
-    pub recovered: Option<bool>,
     pub reason: Option<String>,
     pub user_agent: Option<String>,
+    #[serde(flatten)]
+    pub hello: Option<Hello>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -71,15 +72,20 @@ mod tests {
         ConnectionEntry {
             event: ConnectionEventKind::Connect,
             socket_id: Some(socket_id.into()),
-            transport: Some("websocket".into()),
-            recovered: Some(false),
             reason: None,
             user_agent: None,
+            hello: Some(Hello {
+                page_id: "page".into(),
+                page_connections: 2,
+                last_end: Some("closed with 1006".into()),
+                hung_handshakes: 0,
+                hidden_ms: 1500,
+            }),
         }
     }
 
     #[test]
-    fn records_keep_the_json_shape_of_the_typescript_server() {
+    fn records_tell_which_page_connected_and_how_its_last_connection_ended() {
         let log = ConnectionLog::default();
         log.add(connect("a"));
         let mut record = serde_json::to_value(&log.recent()[0]).unwrap();
@@ -90,10 +96,13 @@ mod tests {
             json!({
                 "event": "connect",
                 "socketId": "a",
-                "transport": "websocket",
-                "recovered": false,
                 "reason": null,
                 "userAgent": null,
+                "pageId": "page",
+                "pageConnections": 2,
+                "lastEnd": "closed with 1006",
+                "hungHandshakes": 0,
+                "hiddenMs": 1500,
             })
         );
     }

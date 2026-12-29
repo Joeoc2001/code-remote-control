@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -10,14 +10,16 @@ use std::task::{Context, Poll};
 
 use anyhow::{Context as _, anyhow, bail};
 use async_trait::async_trait;
-use axum::extract::Request;
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::{FromRequest, Request, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::serve::Listener;
 use axum::{Json, Router};
 use bytes::Bytes;
-use crc_protocol::{AppEvent, ManagedContainer, TerminalSize};
+use crc_protocol::{AppEvent, ManagedContainer, REALTIME_PATH, TerminalSize};
 use crc_server::agents::{ContainerHost, LogLines, TerminalAttachment, TerminalControl};
 use crc_server::auth::AccessToken;
 use crc_server::connection_log::ConnectionLog;
@@ -43,12 +45,24 @@ enum Command {
     SetStub { path: String, response: Value },
     SetReachable { reachable: bool },
     SetAuthorized { authorized: bool },
-    SendEvent { event: String, payload: Value },
+    SetRealtime { behaviour: RealtimeBehaviour },
+    SetHung { path: String, hung: bool },
+    SetFailing { path: String, failing: bool },
+    SendEvent(Box<AppEvent>),
     Reply { request: u64, value: Value, error: Option<String> },
     TerminalOutput { terminal: u64, data: Vec<u8> },
     TerminalEnd { terminal: u64, error: Option<String> },
     LogLines { log: u64, lines: Vec<String> },
     LogEnd { log: u64, error: Option<String> },
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum RealtimeBehaviour {
+    #[default]
+    Served,
+    HangingHandshake,
+    Silent,
 }
 
 #[derive(Serialize)]
@@ -268,12 +282,32 @@ impl AsyncWrite for CuttableStream {
     }
 }
 
-type Stubs = Arc<Mutex<HashMap<String, Value>>>;
+#[derive(Default)]
+struct Stubs {
+    responses: Mutex<HashMap<String, Value>>,
+    hung: Mutex<HashSet<String>>,
+    failing: Mutex<HashSet<String>>,
+}
 
-fn stubbed_api(stubs: Stubs) -> Router {
+fn set_member(members: &Mutex<HashSet<String>>, path: String, member: bool) {
+    let mut members = members.lock();
+    if member {
+        members.insert(path)
+    } else {
+        members.remove(&path)
+    };
+}
+
+fn stubbed_api(stubs: Arc<Stubs>) -> Router {
     let respond = move |request: Request| async move {
         let path = request.uri().path();
-        let stub = stubs.lock().get(path).cloned();
+        if stubs.hung.lock().contains(path) {
+            std::future::pending::<()>().await;
+        }
+        if stubs.failing.lock().contains(path) {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        let stub = stubs.responses.lock().get(path).cloned();
         match stub {
             Some(stub) => Json(stub).into_response(),
             None => {
@@ -283,6 +317,21 @@ fn stubbed_api(stubs: Stubs) -> Router {
         }
     };
     Router::new().route("/api/{*path}", any(respond))
+}
+
+async fn misbehave(State(behaviour): State<Arc<Mutex<RealtimeBehaviour>>>, request: Request, next: Next) -> Response {
+    if request.uri().path() != REALTIME_PATH {
+        return next.run(request).await;
+    }
+    let behaviour = *behaviour.lock();
+    match behaviour {
+        RealtimeBehaviour::Served => next.run(request).await,
+        RealtimeBehaviour::HangingHandshake => std::future::pending().await,
+        RealtimeBehaviour::Silent => {
+            let upgrade = WebSocketUpgrade::from_request(request, &()).await.expect("the client opens a WebSocket");
+            upgrade.on_upgrade(|mut socket| async move { while let Some(Ok(_)) = socket.recv().await {} })
+        }
+    }
 }
 
 struct Running {
@@ -299,7 +348,8 @@ struct Stub {
     driver: Arc<Driver>,
     events: EventBus,
     network: Arc<Network>,
-    stubs: Stubs,
+    realtime: Arc<Mutex<RealtimeBehaviour>>,
+    stubs: Arc<Stubs>,
 }
 
 impl Stub {
@@ -314,7 +364,8 @@ impl Stub {
             self.connections.clone(),
         ));
         let api = stubbed_api(self.stubs.clone());
-        let site = site(api, self.client.clone(), self.connections.clone(), self.access.clone(), &realtime);
+        let site = site(api, self.client.clone(), self.connections.clone(), self.access.clone(), &realtime)
+            .layer(from_fn_with_state(self.realtime.clone(), misbehave));
         let listener =
             CuttableListener { listener: TcpListener::bind(("127.0.0.1", port)).await?, network: self.network.clone() };
         let port = listener.local_addr()?.port();
@@ -335,13 +386,14 @@ impl Stub {
         match command {
             Command::Restart => running.shutdown.cancel(),
             Command::SetStub { path, response } => {
-                self.stubs.lock().insert(path, response);
+                self.stubs.responses.lock().insert(path, response);
             }
             Command::SetReachable { reachable } => self.network.set_reachable(reachable),
             Command::SetAuthorized { authorized } => self.authorized.store(authorized, Ordering::Relaxed),
-            Command::SendEvent { event, payload } => {
-                self.events.emit(AppEvent::parse(&event, payload).with_context(|| format!("invalid {event} event"))?);
-            }
+            Command::SetRealtime { behaviour } => *self.realtime.lock() = behaviour,
+            Command::SetHung { path, hung } => set_member(&self.stubs.hung, path, hung),
+            Command::SetFailing { path, failing } => set_member(&self.stubs.failing, path, failing),
+            Command::SendEvent(event) => self.events.emit(*event),
             Command::Reply { request, value, error } => self.driver.reply(request, value, error)?,
             Command::TerminalOutput { terminal, data } => deliver(&self.driver.terminals, terminal, Ok(data.into())),
             Command::TerminalEnd { terminal, error } => end(&self.driver.terminals, terminal, error),
@@ -363,6 +415,7 @@ async fn main() -> anyhow::Result<()> {
         driver: Arc::default(),
         events: EventBus::default(),
         network: Arc::default(),
+        realtime: Arc::default(),
         stubs: Arc::default(),
     };
     let mut running = stub.listen(0).await?;

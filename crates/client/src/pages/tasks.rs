@@ -10,11 +10,11 @@ use leptos_router::hooks::{use_navigate, use_query_map};
 use crate::api;
 use crate::browser::{clock_time, confirm, keep_until_cleanup, now};
 use crate::components::confirm_delete::ConfirmDeleteModal;
-use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, PageSpinner};
+use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, PageSpinner, StaleNotice};
 use crate::components::new_task::NewTaskModal;
 use crate::components::select::SelectOption;
 use crate::components::task_card::TaskCard;
-use crate::hooks::{every, item_by_key};
+use crate::hooks::{LoadState, every, item_by_key, use_page_load};
 use crate::realtime::subscribe_to_events;
 use crate::release_chain_text::{
     RELEASE_COOLDOWN_MINUTES, release_chain_text, release_now_confirmation, release_threshold_text, status_kind,
@@ -26,7 +26,7 @@ const CLOCK_INTERVAL_MS: u32 = 60_000;
 #[derive(Clone, Debug, PartialEq)]
 enum PageState {
     Loading,
-    Failed(String),
+    Failed(&'static str),
     Empty,
     Listed,
 }
@@ -349,8 +349,6 @@ pub fn Tasks() -> impl IntoView {
     let tasks = RwSignal::new(Vec::<Task>::new());
     let show_modal = RwSignal::new(false);
     let show_delete_merged = RwSignal::new(false);
-    let loading = RwSignal::new(true);
-    let error = RwSignal::new(None::<String>);
     let query = use_query_map();
     let selected_repo = Memo::new(move |_| {
         let key = query.with(|query| query.get("repo"))?;
@@ -367,22 +365,8 @@ pub fn Tasks() -> impl IntoView {
     };
     every(CLOCK_INTERVAL_MS, move || list.now.set(now()));
 
-    let load = Callback::new(move |()| {
-        spawn_local(async move {
-            match api::fetch_tasks().await {
-                Ok(fetched) => {
-                    tasks.set(fetched);
-                    error.set(None);
-                }
-                Err(failure) => {
-                    leptos::logging::error!("Failed to load tasks: {failure}");
-                    error.set(Some("Failed to load tasks".to_owned()));
-                }
-            }
-            loading.set(false);
-        });
-    });
-    load.run(());
+    let page = use_page_load("Failed to load tasks", api::fetch_tasks, move |fetched| tasks.set(fetched));
+    page.load.run(());
 
     keep_until_cleanup(subscribe_to_events(
         move |event| match event {
@@ -395,7 +379,7 @@ pub fn Tasks() -> impl IntoView {
             | AppEvent::WatchedRepoUpdated(_)
             | AppEvent::WatchedRepoRemoved(_) => {}
         },
-        move || load.run(()),
+        move || page.load.run(()),
     ));
 
     let add_created = Callback::new(move |created: Vec<Task>| {
@@ -406,11 +390,11 @@ pub fn Tasks() -> impl IntoView {
         });
     });
 
-    let state = Memo::new(move |_| match (loading.get(), error.get()) {
-        (true, _) => PageState::Loading,
-        (false, Some(error)) => PageState::Failed(error),
-        (false, None) if tasks.with(Vec::is_empty) => PageState::Empty,
-        (false, None) => PageState::Listed,
+    let state = Memo::new(move |_| match page.state() {
+        LoadState::Loading => PageState::Loading,
+        LoadState::Failed(message) => PageState::Failed(message),
+        LoadState::Loaded if tasks.with(Vec::is_empty) => PageState::Empty,
+        LoadState::Loaded => PageState::Listed,
     });
     let by_repo = Memo::new(move |_| selected_repo.with(|repo| repo.as_ref().map(ref_key)));
 
@@ -432,9 +416,10 @@ pub fn Tasks() -> impl IntoView {
             </Header>
             <ConnectionBanner />
             <main class="max-w-7xl mx-auto px-4 py-8">
+                <StaleNotice page=page />
                 {move || match state.get() {
                     PageState::Loading => view! { <PageSpinner /> }.into_any(),
-                    PageState::Failed(message) => view! { <PageError message=message on_retry=load /> }.into_any(),
+                    PageState::Failed(message) => view! { <PageError message=message on_retry=page.load /> }.into_any(),
                     PageState::Empty => {
                         view! {
                             <div class="text-center py-24 rounded-2xl border border-slate-800 bg-slate-900/50 text-slate-400">
@@ -486,7 +471,7 @@ pub fn Tasks() -> impl IntoView {
                     on_close=Callback::new(move |()| show_delete_merged.set(false))
                     on_deleted=Callback::new(move |()| {
                         show_delete_merged.set(false);
-                        load.run(());
+                        page.load.run(());
                     })
                 />
             </Show>
