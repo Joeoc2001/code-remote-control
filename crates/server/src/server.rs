@@ -28,6 +28,7 @@ use crate::static_files::client_files;
 
 const JSON_BODY_LIMIT_BYTES: usize = 100 * 1024;
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(25);
+const OPEN_RESPONSES_GRACE: Duration = Duration::from_secs(3);
 
 pub type Tick = Box<dyn Fn() -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>;
 
@@ -149,9 +150,19 @@ where
     let stopping = CancellationToken::new();
     let mut tasks: JoinSet<&'static str> = JoinSet::new();
     let serving = axum::serve(listener, site).with_graceful_shutdown(stopping.clone().cancelled_owned());
-    tasks.spawn(async move {
-        serving.into_future().await.expect("axum retries failed accepts");
-        "HTTP server"
+    tasks.spawn({
+        let stopping = stopping.clone();
+        async move {
+            let grace_over = async {
+                stopping.cancelled().await;
+                tokio::time::sleep(OPEN_RESPONSES_GRACE).await;
+            };
+            tokio::select! {
+                served = serving.into_future() => served.expect("axum retries failed accepts"),
+                () = grace_over => eprintln!("Abandoning the HTTP responses that are still open"),
+            }
+            "HTTP server"
+        }
     });
     tasks.spawn({
         let (stopping, realtime) = (stopping.clone(), realtime.clone());
@@ -194,6 +205,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use anyhow::bail;
@@ -202,6 +214,8 @@ mod tests {
     use axum::http::Method;
     use axum::routing::get;
     use crc_protocol::{ManagedContainer, TerminalSize};
+    use futures_util::{StreamExt, stream};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Notify;
     use tokio::time::Instant;
 
@@ -234,6 +248,52 @@ mod tests {
 
     fn realtime() -> Realtime {
         Realtime::new(Arc::new(|_| true), Arc::new(NoContainers), Arc::default())
+    }
+
+    async fn shut_down_during_a_response(site: Router) -> (anyhow::Result<()>, Duration, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\nHost: crc\r\n\r\n").await.unwrap();
+        let requested = Arc::new(Notify::new());
+        let site = site.layer(axum::middleware::map_request({
+            let requested = requested.clone();
+            move |request: Request| {
+                requested.notify_one();
+                async { request }
+            }
+        }));
+        let bus = EventBus::default();
+        let shutdown = async move { requested.notified().await };
+        let started = Instant::now();
+        let result = serve(listener, site, Arc::new(realtime()), bus.subscribe(), vec![], shutdown).await;
+        let elapsed = started.elapsed();
+        let mut received = vec![0; 4096];
+        let length = client.read(&mut received).await.unwrap();
+        (result, elapsed, String::from_utf8_lossy(&received[..length]).into_owned())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutting_down_does_not_wait_for_a_response_that_never_ends() {
+        let endless = || async {
+            let first = stream::iter([Ok::<_, Infallible>("data: one\n\n")]);
+            Body::from_stream(first.chain(stream::pending()))
+        };
+        let (result, elapsed, received) = shut_down_during_a_response(Router::new().route("/", get(endless))).await;
+        result.unwrap();
+        assert_eq!(elapsed.as_secs(), OPEN_RESPONSES_GRACE.as_secs());
+        assert!(received.contains("data: one"), "{received}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutting_down_lets_a_short_request_finish() {
+        let short = || async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            "done"
+        };
+        let (result, elapsed, received) = shut_down_during_a_response(Router::new().route("/", get(short))).await;
+        result.unwrap();
+        assert_eq!(elapsed.as_secs(), 1);
+        assert!(received.ends_with("done"), "{received}");
     }
 
     async fn run(loops: Vec<BackgroundLoop>, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
