@@ -39,21 +39,14 @@ pub fn find_live_task_holding_work_item<'a>(
     })
 }
 
-pub fn find_missing_config<'a>(
-    config_by_step: impl IntoIterator<Item = (impl Display, &'a String)>,
-    config_names: &[String],
-) -> Option<String> {
-    config_by_step
-        .into_iter()
-        .find(|(_, name)| !config_names.contains(name))
-        .map(|(step, name)| format!("Configuration '{name}' for step '{step}' not found"))
-}
-
 pub fn check_configs_exist<'a>(
     config_by_step: impl IntoIterator<Item = (impl Display, &'a String)>,
     config_names: &[String],
 ) -> Result<(), String> {
-    find_missing_config(config_by_step, config_names).map_or(Ok(()), Err)
+    match config_by_step.into_iter().find(|(_, name)| !config_names.contains(name)) {
+        Some((step, name)) => Err(format!("Configuration '{name}' for step '{step}' not found")),
+        None => Ok(()),
+    }
 }
 
 pub fn resolve_task_config(

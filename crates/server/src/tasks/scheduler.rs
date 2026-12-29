@@ -26,7 +26,7 @@ use crate::tasks::approval::{approval_covers_head, withdraw_approval};
 use crate::tasks::decide::{
     ForgeFacts, NIT_THREAD_REVIEW_LIMIT, StackContext, StackPosition, TaskDecision, completed_reviews, decide,
 };
-use crate::tasks::new_task::{TaskOrigin, find_missing_config, find_unfinished_instance, make_new_task};
+use crate::tasks::new_task::{TaskOrigin, check_configs_exist, find_unfinished_instance, make_new_task};
 use crate::tasks::release_candidates::{
     enter_release_candidates, require_restack, restack_needs_agent, source_branch, start_release,
 };
@@ -1311,9 +1311,8 @@ async fn relaunch_perpetual_prompt(deps: &Deps, prompt: &QuickPrompt, lookups: &
         return Ok(());
     }
     let config_by_step = current.config_by_step.context("Perpetual quick-prompt has no stored configuration")?;
-    if let Some(missing) = find_missing_config(config_by_step.iter(), &names) {
-        bail!("{missing}; choose another configuration for this quick-prompt");
-    }
+    check_configs_exist(config_by_step.iter(), &names)
+        .map_err(|missing| anyhow!("{missing}; choose another configuration for this quick-prompt"))?;
 
     let now = deps.now();
     let origin = TaskOrigin::Text { source_text: current.text, quick_prompt_id: Some(current.id) };
