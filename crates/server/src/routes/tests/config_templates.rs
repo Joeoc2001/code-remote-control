@@ -70,7 +70,7 @@ async fn validates_the_name_and_config_by_step_on_create_and_update() {
         (save("   ", all_steps("default", &[])), "name must be a non-empty string"),
         (
             json!({ "name": "New", "configByStep": { "implement": "default" } }),
-            "Configuration '' for step 'create_issue' not found",
+            "No configuration given for step 'create_issue'",
         ),
         (
             save("New", all_steps("default", &[(TaskStep::FixCi, "retired")])),

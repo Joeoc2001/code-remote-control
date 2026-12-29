@@ -44,6 +44,7 @@ pub fn check_configs_exist<'a>(
     config_names: &[String],
 ) -> Result<(), String> {
     match config_by_step.into_iter().find(|(_, name)| !config_names.contains(name)) {
+        Some((step, name)) if name.is_empty() => Err(format!("No configuration given for step '{step}'")),
         Some((step, name)) => Err(format!("Configuration '{name}' for step '{step}' not found")),
         None => Ok(()),
     }
