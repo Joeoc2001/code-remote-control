@@ -5,6 +5,7 @@ use crc_ui_tests::app::{App, with_app};
 use crc_ui_tests::fixtures::{CREATED_AT, make_container, make_statuses};
 use crc_ui_tests::page::{Find, Role};
 use crc_ui_tests::stub::Connection::{Connected, Disconnected};
+use crc_ui_tests::stub::Handshakes;
 use crc_ui_tests::{until, until_within};
 use serde_json::{Map, Value, json};
 
@@ -60,6 +61,27 @@ fn opens_one_fresh_connection_on_returning_to_the_page_which_carries_what_happen
         assert_eq!(page.sockets_opened(), 2);
         assert_eq!((app.count(Connected), app.count(Disconnected), app.events().len()), (2, 1, 3));
         assert_eq!(page.text("Connection lost").count().await, 0);
+    });
+}
+
+#[test]
+fn offers_to_reload_a_page_that_was_working_when_no_handshake_completes_after_its_time_in_the_background() {
+    with_app(loaded_container(), async |app| {
+        let page = app.open("/").await;
+        connections(app, 1).await;
+        page.set_hidden(true).await;
+        app.set_handshakes(Handshakes::Hanging);
+        app.drop_connections();
+        pause(10_000).await;
+        page.set_hidden(false).await;
+        let reload = page.button("Reload");
+        reload.appears().await;
+        assert!(page.text("already-loaded").first().is_visible().await);
+
+        app.set_handshakes(Handshakes::Answered);
+        page.expect_reload(reload.click()).await;
+        connections(app, 2).await;
+        reload.disappears().await;
     });
 }
 

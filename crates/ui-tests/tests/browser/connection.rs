@@ -6,7 +6,7 @@ use crc_server::agents::LogLines;
 use crc_ui_tests::app::{App, with_app, with_app_streaming};
 use crc_ui_tests::fixtures::{CREATED_AT, make_container};
 use crc_ui_tests::page::{Find, Page};
-use crc_ui_tests::stub::{Connection, Streams};
+use crc_ui_tests::stub::{Connection, Handshakes, Streams};
 use crc_ui_tests::until;
 use futures_util::{StreamExt, stream};
 use parking_lot::Mutex;
@@ -95,11 +95,9 @@ fn offers_to_reload_the_page_while_the_server_is_unreachable() {
         app.set_reachable(false);
         let reload = page.button("Reload");
         reload.appears().await;
-        page.expect_reload(async {
-            app.set_reachable(true);
-            reload.click().await;
-        })
-        .await;
+        app.set_handshakes(Handshakes::Refused);
+        app.set_reachable(true);
+        page.expect_reload(reload.click()).await;
     });
 }
 

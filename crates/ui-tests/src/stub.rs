@@ -14,12 +14,13 @@ use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::serve::Listener;
 use axum::{Json, Router};
 use bytes::Bytes;
-use crc_protocol::{AppEvent, ManagedContainer, TerminalSize};
+use crc_protocol::{AppEvent, ManagedContainer, REALTIME_PATH, TerminalSize};
 use crc_server::agents::{ContainerHost, LogLines, TerminalAttachment};
 use crc_server::auth::AccessToken;
 use crc_server::event_bus::EventBus;
@@ -330,11 +331,30 @@ impl Default for StubOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handshakes {
+    Answered,
+    Refused,
+    Hanging,
+}
+
+async fn shake_hands(handshakes: Handshakes, request: Request, next: Next) -> Response {
+    if request.uri().path() != REALTIME_PATH {
+        return next.run(request).await;
+    }
+    match handshakes {
+        Handshakes::Answered => next.run(request).await,
+        Handshakes::Refused => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Handshakes::Hanging => std::future::pending().await,
+    }
+}
+
 pub struct Stub {
     client: Option<Router>,
     access: Arc<AccessToken>,
     streams: Arc<dyn Streams>,
     authorized: Arc<AtomicBool>,
+    handshakes: Arc<Mutex<Handshakes>>,
     events: EventBus,
     network: Arc<Network>,
     api: Arc<Api>,
@@ -352,6 +372,7 @@ impl Stub {
             access: AccessToken::new(options.access_token),
             streams: options.streams,
             authorized: Arc::new(AtomicBool::new(true)),
+            handshakes: Arc::new(Mutex::new(Handshakes::Answered)),
             events: EventBus::default(),
             network: Arc::default(),
             api: Arc::default(),
@@ -382,6 +403,11 @@ impl Stub {
             self.access.clone(),
             &realtime,
         );
+        let handshakes = self.handshakes.clone();
+        let site = site.layer(from_fn(move |request, next| {
+            let handshakes = *handshakes.lock();
+            shake_hands(handshakes, request, next)
+        }));
         let shutdown = CancellationToken::new();
         let server = tokio::spawn(serve(
             CuttableListener { listener, network: self.network.clone() },
@@ -442,6 +468,10 @@ impl Stub {
 
     pub fn set_authorized(&self, authorized: bool) {
         self.authorized.store(authorized, Ordering::SeqCst);
+    }
+
+    pub fn set_handshakes(&self, handshakes: Handshakes) {
+        *self.handshakes.lock() = handshakes;
     }
 
     pub fn set_hung(&self, path: &str, hung: bool) {
