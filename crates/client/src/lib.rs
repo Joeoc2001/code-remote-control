@@ -11,7 +11,6 @@ mod hooks;
 mod js;
 mod pages;
 mod realtime;
-mod recovery;
 mod release_chain_text;
 mod task_order;
 mod task_text;

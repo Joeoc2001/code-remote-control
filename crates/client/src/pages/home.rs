@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 
-use crc_protocol::{AppEvent, ManagedContainer, ReviewRequestStatus};
+use crc_protocol::{AppEvent, ContainerStatuses, ManagedContainer};
 use leptos::prelude::*;
 
 use crate::api;
@@ -12,30 +13,10 @@ use crate::components::feedback::{EmptyState, Spinner};
 use crate::components::layout::{ConnectionBanner, Footer, Header, PageError, StaleNotice};
 use crate::components::new_container::NewContainerModal;
 use crate::container_order::sort_containers;
-use crate::hooks::{LoadState, every_while_visible, item_by_key, use_page_load, use_polled_container_data};
+use crate::hooks::{LoadState, item_by_key, use_page_load, use_poll};
 use crate::realtime::subscribe_to_events;
 
-const TASK_DESCRIPTION_REFRESH_INTERVAL_MS: u32 = 15_000;
-const EAGER_TASK_DESCRIPTION_REFRESH_INTERVAL_MS: u32 = 3000;
-const INSTANCE_STATUS_REFRESH_INTERVAL_MS: u32 = 5000;
-
-#[derive(Clone, Debug, PartialEq)]
-struct TileMetadata {
-    task_description: Option<String>,
-    review_request: Option<ReviewRequestStatus>,
-}
-
-async fn fetch_tile_metadata(container_id: String) -> api::Result<Option<TileMetadata>> {
-    let status = api::fetch_container_code_status(container_id).await?;
-    let metadata = TileMetadata {
-        task_description: status
-            .current_task_description
-            .map(|description| description.trim().to_owned())
-            .filter(|description| !description.is_empty()),
-        review_request: status.review_request,
-    };
-    Ok((metadata.task_description.is_some() || metadata.review_request.is_some()).then_some(metadata))
-}
+const STATUS_REFRESH_INTERVAL_MS: u32 = 5000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeleteScope {
@@ -64,35 +45,45 @@ pub fn Home() -> impl IntoView {
     let show_modal = RwSignal::new(false);
     let delete_scope = RwSignal::new(None::<DeleteScope>);
 
-    let metadata =
-        use_polled_container_data(containers.into(), fetch_tile_metadata, TASK_DESCRIPTION_REFRESH_INTERVAL_MS);
-    let instance_statuses = use_polled_container_data(
-        containers.into(),
-        async |id| api::fetch_container_instance_status(id).await.map(Some),
-        INSTANCE_STATUS_REFRESH_INTERVAL_MS,
-    );
-    let refresh = move |refreshed: Vec<ManagedContainer>| {
-        metadata.refresh.try_run(refreshed.clone());
-        instance_statuses.refresh.try_run(refreshed);
-    };
+    let fetched_statuses = RwSignal::new(HashMap::<String, ContainerStatuses>::new());
+    let is_running = |container: &&ManagedContainer| container.status == "running";
+    let refresh = use_poll(STATUS_REFRESH_INTERVAL_MS, move || async move {
+        let any_running =
+            |containers: &Vec<ManagedContainer>| containers.iter().any(|container| is_running(&container));
+        if containers.try_with_untracked(any_running) != Some(true) {
+            return;
+        }
+        match api::fetch_container_statuses().await {
+            Ok(fetched) => _ = fetched_statuses.try_set(fetched),
+            Err(error) if error.unanswered => {}
+            Err(_) => _ = fetched_statuses.try_set(HashMap::new()),
+        }
+    });
+    let statuses = Memo::new(move |_| {
+        fetched_statuses.with(|statuses| {
+            containers.with(|containers| {
+                let running = containers.iter().filter(is_running);
+                running
+                    .filter_map(|container| Some((container.id.clone(), statuses.get(&container.id)?.clone())))
+                    .collect::<HashMap<_, _>>()
+            })
+        })
+    });
 
     let page = use_page_load("Failed to load containers", api::fetch_containers, move |fetched| {
-        containers.set(fetched.clone());
-        refresh(fetched);
+        containers.set(fetched);
+        refresh.run(());
     });
     page.load.run(());
 
     keep_until_cleanup(subscribe_to_events(
         move |event| match event {
             AppEvent::ContainerUpdated(updated) => {
-                let running = (updated.status == "running").then(|| updated.clone());
                 containers.update(|containers| match containers.iter_mut().find(|c| c.id == updated.id) {
                     Some(existing) => *existing = updated,
                     None => containers.insert(0, updated),
                 });
-                if let Some(running) = running {
-                    refresh(vec![running]);
-                }
+                refresh.run(());
             }
             AppEvent::ContainerRemoved(removed) => {
                 containers.update(|containers| containers.retain(|container| container.id != removed.id));
@@ -107,41 +98,21 @@ pub fn Home() -> impl IntoView {
         move || page.load.run(()),
     ));
 
-    let undescribed = Memo::new(move |_| {
-        let described = |id: &str| {
-            metadata.with(|metadata| metadata.get(id).is_some_and(|metadata| metadata.task_description.is_some()))
-        };
-        containers.with(|containers| {
-            containers
-                .iter()
-                .filter(|container| container.status == "running" && !described(&container.id))
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-    });
-    Effect::new(move |_| {
-        let pending = undescribed.get();
-        if !pending.is_empty() {
-            every_while_visible(EAGER_TASK_DESCRIPTION_REFRESH_INTERVAL_MS, move || {
-                metadata.poll.run(pending.clone());
-            });
-        }
-    });
-
     let sorted = Memo::new(move |_| {
-        instance_statuses
-            .with(|statuses| containers.with(|containers| sort_containers(containers, |id| statuses.get(id))))
+        statuses.with(|statuses| {
+            containers.with(|containers| {
+                sort_containers(containers, |id| statuses.get(id).and_then(|status| status.instance_status.as_ref()))
+            })
+        })
     });
 
     let add_created = Callback::new(move |created: Vec<ManagedContainer>| {
-        let running: Vec<ManagedContainer> =
-            created.iter().filter(|container| container.status == "running").cloned().collect();
         containers.update(|containers| {
             let known = |id: &str| containers.iter().any(|container| container.id == id);
             let added: Vec<_> = created.into_iter().filter(|container| !known(&container.id)).collect();
             containers.splice(0..0, added);
         });
-        refresh(running);
+        refresh.try_run(());
     });
 
     let state = Memo::new(move |_| match page.state() {
@@ -156,19 +127,21 @@ pub fn Home() -> impl IntoView {
         let container = item_by_key(move || {
             id.with_value(|id| containers.with(|containers| containers.iter().find(|c| c.id == *id).cloned()))
         });
-        let metadata = Memo::new(move |_| id.with_value(|id| metadata.get(id)));
+        let status = Memo::new(move |_| id.with_value(|id| statuses.with(|statuses| statuses.get(id).cloned())));
+        let code_status = move || status.get().and_then(|status| status.code_status);
         let title = Signal::derive(move || {
-            metadata
-                .get()
-                .and_then(|metadata| metadata.task_description)
+            code_status()
+                .and_then(|status| status.current_task_description)
+                .map(|description| description.trim().to_owned())
+                .filter(|description| !description.is_empty())
                 .unwrap_or_else(|| container.with(|container| short_name(&container.name).to_owned()))
         });
         view! {
             <ContainerCard
                 container=container
                 title=title
-                review_request=Signal::derive(move || metadata.get().and_then(|metadata| metadata.review_request))
-                instance_status=Signal::derive(move || id.with_value(|id| instance_statuses.get(id)))
+                review_request=Signal::derive(move || code_status().and_then(|status| status.review_request))
+                instance_status=Signal::derive(move || status.get().and_then(|status| status.instance_status))
                 on_removed=page.load
             />
         }

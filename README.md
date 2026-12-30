@@ -255,7 +255,7 @@ no background work is outstanding.
 
 The state lives in `/run/crc-instance-status.json` inside the container, is served
 by the container metadata server on `/api/instance-status`, proxied by the app on
-`/api/containers/:id/instance-status`, and shown as a
+`/api/containers/:id/instance-status` and `/api/containers/statuses`, and shown as a
 Working/Waiting/Waiting-on-shells/Waiting-on-agents/Finished badge in the UI
 ("Waiting on background tasks" when both kinds are outstanding).
 

@@ -65,8 +65,9 @@ pub fn ConnectionBanner() -> impl IntoView {
     let message = move || match state.get() {
         ConnectionState::Connected => None,
         ConnectionState::Refused => Some("The server refused the connection — sign in again, then reload".into_any()),
-        ConnectionState::Disconnected => Some("Connection lost — reconnecting...".into_any()),
-        ConnectionState::Stuck => Some(view! { <ReloadPrompt /> }.into_any()),
+        ConnectionState::Disconnected => {
+            Some(view! { "Connection lost — reconnecting..." <ReloadButton /> }.into_any())
+        }
     };
     move || {
         message().map(|message| {
@@ -78,9 +79,8 @@ pub fn ConnectionBanner() -> impl IntoView {
 }
 
 #[component]
-pub fn ReloadPrompt() -> impl IntoView {
+pub fn ReloadButton() -> impl IntoView {
     view! {
-        "Safari can't reconnect this page"
         <button
             on:click=move |_| window().location().reload().expect("the page may reload itself")
             class="btn btn-outline btn-warning btn-xs"

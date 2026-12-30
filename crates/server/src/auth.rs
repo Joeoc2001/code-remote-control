@@ -117,7 +117,7 @@ mod tests {
     async fn respond(token: &str, request: axum::http::request::Builder) -> Response {
         let access = AccessToken::new(token);
         Router::new()
-            .route("/api/connections", any(|| async { "served" }))
+            .route("/api/containers", any(|| async { "served" }))
             .layer(from_fn_with_state(access, require_access))
             .oneshot(request.body(Body::empty()).unwrap())
             .await
@@ -134,17 +134,17 @@ mod tests {
 
     #[tokio::test]
     async fn exchanged_for_a_host_only_cookie_opens_the_api() {
-        assert_eq!(respond(TOKEN, get("/api/connections")).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(respond(TOKEN, get("/api/containers")).await.status(), StatusCode::UNAUTHORIZED);
 
-        let response = respond(TOKEN, get("/api/connections?access_token=s3cret&page=1")).await;
+        let response = respond(TOKEN, get("/api/containers?access_token=s3cret&page=1")).await;
         assert_eq!(response.status(), StatusCode::FOUND);
-        assert_eq!(header(&response, LOCATION), "/api/connections?page=1");
+        assert_eq!(header(&response, LOCATION), "/api/containers?page=1");
         let set_cookie = header(&response, SET_COOKIE);
         assert!(set_cookie.starts_with("crc_access=s3cret; Max-Age=2592000; Path=/; Expires="));
         assert!(set_cookie.ends_with(" GMT; HttpOnly; Secure; SameSite=Lax"));
         let cookie = set_cookie.split(';').next().unwrap();
 
-        assert_eq!(respond(TOKEN, get("/api/connections").header(COOKIE, cookie)).await.status(), StatusCode::OK);
+        assert_eq!(respond(TOKEN, get("/api/containers").header(COOKIE, cookie)).await.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -159,26 +159,26 @@ mod tests {
             (COOKIE, "other=1; crc_access=s3cret", StatusCode::OK),
             (COOKIE, "crc_access=s3cret; crc_access=wrong", StatusCode::UNAUTHORIZED),
         ] {
-            let response = respond(TOKEN, get("/api/connections").header(name, value)).await;
+            let response = respond(TOKEN, get("/api/containers").header(name, value)).await;
             assert_eq!(response.status(), expected, "{value}");
         }
     }
 
     #[tokio::test]
     async fn is_not_needed_when_none_is_configured() {
-        assert_eq!(respond("", get("/api/connections")).await.status(), StatusCode::OK);
+        assert_eq!(respond("", get("/api/containers")).await.status(), StatusCode::OK);
     }
 
     #[tokio::test]
     async fn in_the_query_serves_other_methods_without_a_redirect() {
-        let response = respond(TOKEN, Request::post("/api/connections?access_token=s3cret")).await;
+        let response = respond(TOKEN, Request::post("/api/containers?access_token=s3cret")).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().contains_key(SET_COOKIE));
     }
 
     #[tokio::test]
     async fn repeated_in_the_query_is_refused() {
-        let response = respond(TOKEN, get("/api/connections?access_token=s3cret&access_token=s3cret")).await;
+        let response = respond(TOKEN, get("/api/containers?access_token=s3cret&access_token=s3cret")).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
@@ -186,9 +186,9 @@ mod tests {
     async fn with_special_characters_survives_the_cookie_round_trip() {
         let token = "a+b c/ü;=%";
         let query: String = form_urlencoded::byte_serialize(token.as_bytes()).collect();
-        let response = respond(token, get(&format!("/api/connections?access_token={query}"))).await;
-        assert_eq!(header(&response, LOCATION), "/api/connections");
+        let response = respond(token, get(&format!("/api/containers?access_token={query}"))).await;
+        assert_eq!(header(&response, LOCATION), "/api/containers");
         let cookie = header(&response, SET_COOKIE).split(';').next().unwrap().to_string();
-        assert_eq!(respond(token, get("/api/connections").header(COOKIE, cookie)).await.status(), StatusCode::OK);
+        assert_eq!(respond(token, get("/api/containers").header(COOKIE, cookie)).await.status(), StatusCode::OK);
     }
 }

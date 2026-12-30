@@ -8,14 +8,12 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade, close_code};
-use axum::http::header::{HOST, ORIGIN, USER_AGENT};
+use axum::http::header::{HOST, ORIGIN};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use bytes::Bytes;
-use crc_protocol::{
-    AppEvent, CLOSE_UNAUTHORIZED, ClientMessage, Hello, REALTIME_PATH, ServerMessage, StreamId, TerminalSize,
-};
+use crc_protocol::{AppEvent, CLOSE_UNAUTHORIZED, ClientMessage, REALTIME_PATH, ServerMessage, StreamId, TerminalSize};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
@@ -29,7 +27,6 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::agents::{ContainerHost, TerminalControl};
-use crate::connection_log::{ConnectionEntry, ConnectionEventKind, ConnectionLog};
 use crate::socket_streams::{Reservation, SocketStreams, StreamSource, relay};
 use crate::validation::is_valid_container_id;
 
@@ -65,7 +62,6 @@ struct Peer {
 struct Shared {
     authorize: Authorize,
     host: Arc<dyn ContainerHost>,
-    connections: Arc<ConnectionLog>,
     peers: Mutex<HashMap<Uuid, Arc<Peer>>>,
     tasks: TaskTracker,
     closing: CancellationToken,
@@ -110,12 +106,11 @@ impl End {
 }
 
 impl Realtime {
-    pub fn new(authorize: Authorize, host: Arc<dyn ContainerHost>, connections: Arc<ConnectionLog>) -> Self {
+    pub fn new(authorize: Authorize, host: Arc<dyn ContainerHost>) -> Self {
         Realtime {
             shared: Arc::new(Shared {
                 authorize,
                 host,
-                connections,
                 peers: Mutex::default(),
                 tasks: TaskTracker::new(),
                 closing: CancellationToken::new(),
@@ -168,14 +163,9 @@ fn is_same_origin(headers: &HeaderMap) -> bool {
     origin.is_some() && origin == target
 }
 
-fn user_agent(headers: &HeaderMap) -> Option<String> {
-    headers.get(USER_AGENT).map(|agent| String::from_utf8_lossy(agent.as_bytes()).into_owned())
-}
-
 async fn accept(State(shared): State<Arc<Shared>>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
-    let user_agent = user_agent(&headers);
     if !is_same_origin(&headers) {
-        shared.refuse("another site's page", user_agent);
+        println!("[connection] refused: another site's page");
         return StatusCode::FORBIDDEN.into_response();
     }
     if shared.closing.is_cancelled() {
@@ -191,9 +181,9 @@ async fn accept(State(shared): State<Arc<Shared>>, headers: HeaderMap, upgrade: 
             let _unfinished = unfinished;
             let (mut sink, mut messages) = socket.split();
             let code = if authorized {
-                shared.serve(&mut sink, &mut messages, user_agent).await.close_code()
+                shared.serve(&mut sink, &mut messages).await.close_code()
             } else {
-                shared.refuse("unauthorized", user_agent);
+                println!("[connection] refused: unauthorized");
                 CLOSE_UNAUTHORIZED
             };
             say_goodbye(sink, messages, code).await;
@@ -240,44 +230,13 @@ async fn send_queued(sink: &mut SplitSink<WebSocket, Message>, mut queue: Receiv
 }
 
 impl Shared {
-    fn refuse(&self, reason: &str, user_agent: Option<String>) {
-        self.connections.add(ConnectionEntry {
-            event: ConnectionEventKind::Refused,
-            socket_id: None,
-            reason: Some(reason.to_string()),
-            user_agent,
-            hello: None,
-        });
-    }
-
     async fn serve(
         self: &Arc<Self>,
         sink: &mut SplitSink<WebSocket, Message>,
         messages: &mut SplitStream<WebSocket>,
-        user_agent: Option<String>,
     ) -> End {
-        let hello = match self.closing.run_until_cancelled(receive(messages)).await {
-            Some(Ok(ClientMessage::Hello(hello))) => hello,
-            unexpected => {
-                let end = match unexpected {
-                    None => End::ShuttingDown,
-                    Some(Ok(_)) => End::Malformed(anyhow!("the first message was not a hello")),
-                    Some(Err(end)) => end,
-                };
-                self.refuse(&format!("{end} before saying hello"), user_agent);
-                return end;
-            }
-        };
-
         let id = Uuid::new_v4();
-        let describe = |event, reason: Option<String>, hello: Option<Hello>| ConnectionEntry {
-            event,
-            socket_id: Some(id.to_string()),
-            reason,
-            user_agent: user_agent.clone(),
-            hello,
-        };
-        self.connections.add(describe(ConnectionEventKind::Connect, None, Some(hello.clone())));
+        println!("[connection] connect {id}");
         let (outbox, queue) = channel(MAX_QUEUED_MESSAGES);
         let peer = Arc::new(Peer {
             outbox,
@@ -299,7 +258,7 @@ impl Shared {
             eprintln!("Disconnecting socket {id}: {err:#}");
         }
         self.peers.lock().remove(&id);
-        self.connections.add(describe(ConnectionEventKind::Disconnect, Some(end.to_string()), Some(hello)));
+        println!("[connection] disconnect {id}: {end}");
         peer.streams.close_all();
         end
     }
@@ -319,8 +278,6 @@ impl Shared {
     fn handle(&self, peer: &Arc<Peer>, message: ClientMessage) -> anyhow::Result<()> {
         let streams = &peer.streams;
         match message {
-            ClientMessage::Hello(_) => return Err(anyhow!("a second hello")),
-            ClientMessage::Heartbeat => peer.send(&ServerMessage::Heartbeat),
             ClientMessage::TerminalOpen { stream_id, container_id, size } => {
                 let size = valid_size(size)?;
                 let reserved = reserve(streams, stream_id, &container_id);

@@ -5,13 +5,6 @@ import { connect, type Socket } from "node:net";
 import { startUiStub, type UiStub } from "./helpers/ui-stub.ts";
 
 const SILENCE_LIMIT_MS = 25_000;
-const HELLO = JSON.stringify({ type: "hello", pageId: "page", pageConnections: 1, lastEnd: null, hungHandshakes: 0, hiddenMs: 0 });
-
-function maskedTextFrame(text: string): Buffer {
-  const payload = Buffer.from(text);
-  assert.ok(payload.length > 0 && payload.length < 126);
-  return Buffer.concat([Buffer.from([0x81, 0x80 | payload.length, 0, 0, 0, 0]), payload]);
-}
 
 async function connectWithoutAnsweringPings(stub: UiStub): Promise<Socket> {
   const { hostname, port } = new URL(stub.origin);
@@ -31,7 +24,6 @@ async function connectWithoutAnsweringPings(stub: UiStub): Promise<Socket> {
   );
   const [response] = (await once(socket, "data")) as [Buffer];
   assert.match(response.toString(), /^HTTP\/1\.1 101 /);
-  socket.write(maskedTextFrame(HELLO));
   await ended(stub, "connect", 5000);
   return socket;
 }
@@ -69,7 +61,6 @@ describe("the server", { concurrency: true }, () => {
     withStub(async (stub) => {
       const socket = new WebSocket(`${stub.origin.replace("http", "ws")}/api/realtime`);
       await once(socket, "open");
-      socket.send(HELLO);
       await new Promise((resolve) => setTimeout(resolve, SILENCE_LIMIT_MS + 5000));
       assert.deepEqual(stub.connections.map(({ event }) => event), ["connect"]);
       socket.close();

@@ -7,7 +7,6 @@ use crc_server::app::App;
 use crc_server::auth::AccessToken;
 use crc_server::clock::{Clock, SystemClock};
 use crc_server::config::ServerConfig;
-use crc_server::connection_log::ConnectionLog;
 use crc_server::docker::{self, DockerHost};
 use crc_server::event_bus::EventBus;
 use crc_server::forge::HttpForges;
@@ -87,14 +86,13 @@ async fn run() -> anyhow::Result<()> {
         build_id: variable_or("CRC_BUILD_ID", "unknown"),
     });
 
-    let connections = Arc::new(ConnectionLog::default());
     let authorize = {
         let access = access.clone();
         move |headers: &axum::http::HeaderMap| access.authorizes(headers)
     };
-    let realtime = Arc::new(Realtime::new(Arc::new(authorize), docker.clone(), connections.clone()));
+    let realtime = Arc::new(Realtime::new(Arc::new(authorize), docker.clone()));
     let client = client_or_api_only(&PathBuf::from(variable_or("CRC_CLIENT_DIST", "/app/client")))?;
-    let site = site(router(app), client, connections, access, &realtime);
+    let site = site(router(app), client, access, &realtime);
 
     let health_check = move || {
         let docker = docker.clone();

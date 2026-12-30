@@ -2,7 +2,7 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { InstanceStatus } from "./helpers/protocol.ts";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
-import { makeContainer } from "./helpers/container-fixture.ts";
+import { makeCodeStatus, makeContainer } from "./helpers/container-fixture.ts";
 
 const UPDATED_AT = "2026-08-30T10:00:00.000Z";
 
@@ -93,23 +93,14 @@ const BACKGROUND_CASES: Array<{ id: string; createdAt: string; status: InstanceS
 
 const stubs: Record<string, unknown> = {
   "/api/containers": [...CASES, ...BACKGROUND_CASES].map((entry) => makeContainer(entry.id, entry.createdAt)),
+  "/api/containers/statuses": Object.fromEntries(
+    [...CASES, ...BACKGROUND_CASES].map(({ id, status }) => [id, { instanceStatus: status, codeStatus: null }]),
+  ),
 };
 for (const entry of [...CASES, ...BACKGROUND_CASES]) {
   stubs[`/api/containers/${entry.id}`] = makeContainer(entry.id, entry.createdAt);
   stubs[`/api/containers/${entry.id}/instance-status`] = entry.status;
-  stubs[`/api/containers/${entry.id}/code-status`] = {
-    branch: "main",
-    commitSha: "abc123",
-    headSha: "abc123",
-    orgName: "example",
-    repoName: "repo",
-    provider: "github",
-    currentTaskDescription: "Address issue #98",
-    reviewRequest: null,
-    pipeline: null,
-    warnings: [],
-    updatedAt: UPDATED_AT, lastActivityAt: UPDATED_AT,
-  };
+  stubs[`/api/containers/${entry.id}/code-status`] = makeCodeStatus("Address issue #98");
 }
 
 describe("instance status badge", () => {

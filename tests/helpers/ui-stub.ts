@@ -9,19 +9,11 @@ import type { AppEvents, TerminalSize } from "./protocol.ts";
 
 export const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const UI_STUB_BIN = process.env.CRC_UI_STUB_BIN ?? join(repoRoot, "target/debug/ui-stub");
-const CONNECTION_PREFIX = "[connection] ";
+const CONNECTION_LINE = /^\[connection\] (connect|disconnect|refused)(?: [0-9a-f-]{36})?(?:: (.*))?$/;
 
 export interface ConnectionRecord {
   event: "connect" | "disconnect" | "refused";
-  at: string;
-  socketId: string | null;
   reason: string | null;
-  userAgent: string | null;
-  pageId?: string;
-  pageConnections?: number;
-  lastEnd?: string | null;
-  hungHandshakes?: number;
-  hiddenMs?: number;
 }
 
 export interface TerminalAttachment {
@@ -36,8 +28,6 @@ export interface StreamSources {
   openLogLines: (containerId: string) => Promise<Readable>;
 }
 
-export type RealtimeBehaviour = "served" | "hangingHandshake" | "silent";
-
 export interface UiStub {
   origin: string;
   connections: ConnectionRecord[];
@@ -46,7 +36,6 @@ export interface UiStub {
   setStub: (path: string, response: unknown) => void;
   setReachable: (reachable: boolean) => void;
   setAuthorized: (authorized: boolean) => void;
-  setRealtime: (behaviour: RealtimeBehaviour) => void;
   setHung: (path: string, hung: boolean) => void;
   setFailing: (path: string, failing: boolean) => void;
   setMissing: (path: string, missing: boolean) => void;
@@ -172,7 +161,8 @@ export async function startUiStub(
   }
 
   createInterface({ input: child.stdout }).on("line", (line) => {
-    if (line.startsWith(CONNECTION_PREFIX)) connections.push(JSON.parse(line.slice(CONNECTION_PREFIX.length)));
+    const connection = CONNECTION_LINE.exec(line);
+    if (connection) connections.push({ event: connection[1] as ConnectionRecord["event"], reason: connection[2] ?? null });
     else if (line.startsWith("{")) handle(JSON.parse(line));
   });
   const listening = () => new Promise<number>((resolve) => listeners.push(resolve));
@@ -186,7 +176,6 @@ export async function startUiStub(
     setStub: (path, response) => send("setStub", { path, response }),
     setReachable: (reachable) => send("setReachable", { reachable }),
     setAuthorized: (authorized) => send("setAuthorized", { authorized }),
-    setRealtime: (behaviour) => send("setRealtime", { behaviour }),
     setHung: (path, hung) => send("setHung", { path, hung }),
     setFailing: (path, failing) => send("setFailing", { path, failing }),
     setMissing: (path, missing) => send("setMissing", { path, missing }),

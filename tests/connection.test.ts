@@ -125,12 +125,21 @@ describe("the browser's connection to the server", () => {
       harness.setStub("/api/containers", []);
     }
     await until(() => connects().length === connectsBefore + 1, "the reconnect");
-    const [previous, latest] = connects().slice(-2);
-    assert.equal(latest.pageId, previous.pageId);
-    assert.equal(latest.pageConnections, previous.pageConnections! + 1);
-    assert.equal(latest.lastEnd, "closed with 1006");
     assert.ok(containerFetches() > fetchesBefore);
     assert.equal(await page.getByText("before-drop").count(), 0);
+  });
+
+  test("offers to reload the page while the server is unreachable", async () => {
+    const { page } = await open("/");
+    harness.setReachable(false);
+    try {
+      const reload = page.getByRole("button", { name: "Reload" });
+      await reload.waitFor();
+      harness.setReachable(true);
+      await Promise.all([page.waitForEvent("load"), reload.click()]);
+    } finally {
+      harness.setReachable(true);
+    }
   });
 
   test("stops retrying and says so when the server refuses the credentials", async () => {
@@ -143,6 +152,10 @@ describe("the browser's connection to the server", () => {
       const refusals = harness.connections().filter((record) => record.event === "refused").length;
       assert.ok(refusals > 0);
       await page.waitForTimeout(3000);
+      assert.equal(harness.connections().filter((record) => record.event === "refused").length, refusals);
+
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.waitForTimeout(1500);
       assert.equal(harness.connections().filter((record) => record.event === "refused").length, refusals);
     } finally {
       harness.setAuthorized(true);

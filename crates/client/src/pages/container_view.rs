@@ -1,4 +1,4 @@
-use crc_protocol::{ContainerCodeStatus, ForgeProvider, ManagedContainer};
+use crc_protocol::{ContainerCodeStatus, ForgeProvider, InstanceStatus, ManagedContainer};
 use leptos::logging::error;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -12,7 +12,7 @@ use crate::components::container_card::{TrashIcon, short_name};
 use crate::components::feedback::Spinner;
 use crate::components::link::Link;
 use crate::components::terminal::Terminal;
-use crate::hooks::{every_while_visible, use_polled_container_data};
+use crate::hooks::use_poll;
 
 const INSTANCE_STATUS_REFRESH_INTERVAL_MS: u32 = 5000;
 const CODE_STATUS_REFRESH_INTERVAL_MS: u32 = 30_000;
@@ -114,17 +114,26 @@ pub fn ContainerView() -> impl IntoView {
     let page_error = RwSignal::new(None::<String>);
     let killing = RwSignal::new(false);
 
-    let instance_statuses = use_polled_container_data(
-        Signal::derive(move || container.get().into_iter().collect()),
-        async |id| api::fetch_container_instance_status(id).await.map(Some),
-        INSTANCE_STATUS_REFRESH_INTERVAL_MS,
-    );
-    let instance_status =
-        Signal::derive(move || container.with(|c| c.as_ref().and_then(|c| instance_statuses.get(&c.id))));
-    Effect::new(move |_| {
-        if let Some(container) = container.get() {
-            instance_statuses.refresh.run(vec![container]);
+    let instance_status = RwSignal::new(None::<InstanceStatus>);
+    let refresh_instance_status = use_poll(INSTANCE_STATUS_REFRESH_INTERVAL_MS, move || async move {
+        let Some(running) = container.try_get_untracked().flatten().filter(|container| container.status == "running")
+        else {
+            return;
+        };
+        let result = api::fetch_container_instance_status(running.id.clone()).await;
+        if id.try_get_untracked().is_none_or(|current| current != running.id) {
+            return;
         }
+        match result {
+            Ok(status) => instance_status.set(Some(status)),
+            Err(error) if error.unanswered => {}
+            Err(_) => instance_status.set(None),
+        }
+    });
+    Effect::new(move |_| {
+        container.track();
+        instance_status.set(None);
+        refresh_instance_status.run(());
     });
 
     let refresh_code_status = async move |container_id: String| {
@@ -160,16 +169,8 @@ pub fn ContainerView() -> impl IntoView {
             loading.set(false);
         });
     });
-    let polling_code_status = StoredValue::new(false);
-    every_while_visible(CODE_STATUS_REFRESH_INTERVAL_MS, move || {
-        if polling_code_status.get_value() {
-            return;
-        }
-        polling_code_status.set_value(true);
-        spawn_local(async move {
-            refresh_code_status(id.get_untracked()).await;
-            polling_code_status.try_set_value(false);
-        });
+    use_poll(CODE_STATUS_REFRESH_INTERVAL_MS, move || async move {
+        refresh_code_status(id.get_untracked()).await;
     });
 
     let delete_container = move |_| {

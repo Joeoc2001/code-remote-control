@@ -10,19 +10,16 @@ use std::task::{Context, Poll};
 
 use anyhow::{Context as _, anyhow, bail};
 use async_trait::async_trait;
-use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{FromRequest, Request, State};
+use axum::extract::Request;
 use axum::http::StatusCode;
-use axum::middleware::{Next, from_fn_with_state};
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::routing::any;
 use axum::serve::Listener;
 use axum::{Json, Router};
 use bytes::Bytes;
-use crc_protocol::{AppEvent, ManagedContainer, REALTIME_PATH, TerminalSize};
+use crc_protocol::{AppEvent, ManagedContainer, TerminalSize};
 use crc_server::agents::{ContainerHost, LogLines, TerminalAttachment, TerminalControl};
 use crc_server::auth::AccessToken;
-use crc_server::connection_log::ConnectionLog;
 use crc_server::event_bus::EventBus;
 use crc_server::realtime::Realtime;
 use crc_server::server::{serve, site};
@@ -45,7 +42,6 @@ enum Command {
     SetStub { path: String, response: Value },
     SetReachable { reachable: bool },
     SetAuthorized { authorized: bool },
-    SetRealtime { behaviour: RealtimeBehaviour },
     SetHung { path: String, hung: bool },
     SetFailing { path: String, failing: bool },
     SetMissing { path: String, missing: bool },
@@ -55,15 +51,6 @@ enum Command {
     TerminalEnd { terminal: u64, error: Option<String> },
     LogLines { log: u64, lines: Vec<String> },
     LogEnd { log: u64, error: Option<String> },
-}
-
-#[derive(Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum RealtimeBehaviour {
-    #[default]
-    Served,
-    HangingHandshake,
-    Silent,
 }
 
 #[derive(Serialize)]
@@ -324,21 +311,6 @@ fn stubbed_api(stubs: Arc<Stubs>) -> Router {
     Router::new().route("/api/{*path}", any(respond))
 }
 
-async fn misbehave(State(behaviour): State<Arc<Mutex<RealtimeBehaviour>>>, request: Request, next: Next) -> Response {
-    if request.uri().path() != REALTIME_PATH {
-        return next.run(request).await;
-    }
-    let behaviour = *behaviour.lock();
-    match behaviour {
-        RealtimeBehaviour::Served => next.run(request).await,
-        RealtimeBehaviour::HangingHandshake => std::future::pending().await,
-        RealtimeBehaviour::Silent => {
-            let upgrade = WebSocketUpgrade::from_request(request, &()).await.expect("the client opens a WebSocket");
-            upgrade.on_upgrade(|mut socket| async move { while let Some(Ok(_)) = socket.recv().await {} })
-        }
-    }
-}
-
 struct Running {
     port: u16,
     server: JoinHandle<anyhow::Result<()>>,
@@ -349,11 +321,9 @@ struct Stub {
     client: Option<Router>,
     access: Arc<AccessToken>,
     authorized: Arc<AtomicBool>,
-    connections: Arc<ConnectionLog>,
     driver: Arc<Driver>,
     events: EventBus,
     network: Arc<Network>,
-    realtime: Arc<Mutex<RealtimeBehaviour>>,
     stubs: Arc<Stubs>,
 }
 
@@ -363,14 +333,9 @@ impl Stub {
             let (access, authorized) = (self.access.clone(), self.authorized.clone());
             move |headers: &axum::http::HeaderMap| authorized.load(Ordering::Relaxed) && access.authorizes(headers)
         };
-        let realtime = Arc::new(Realtime::new(
-            Arc::new(authorize),
-            Arc::new(DrivenHost(self.driver.clone())),
-            self.connections.clone(),
-        ));
+        let realtime = Arc::new(Realtime::new(Arc::new(authorize), Arc::new(DrivenHost(self.driver.clone()))));
         let api = stubbed_api(self.stubs.clone());
-        let site = site(api, self.client.clone(), self.connections.clone(), self.access.clone(), &realtime)
-            .layer(from_fn_with_state(self.realtime.clone(), misbehave));
+        let site = site(api, self.client.clone(), self.access.clone(), &realtime);
         let listener =
             CuttableListener { listener: TcpListener::bind(("127.0.0.1", port)).await?, network: self.network.clone() };
         let port = listener.local_addr()?.port();
@@ -395,7 +360,6 @@ impl Stub {
             }
             Command::SetReachable { reachable } => self.network.set_reachable(reachable),
             Command::SetAuthorized { authorized } => self.authorized.store(authorized, Ordering::Relaxed),
-            Command::SetRealtime { behaviour } => *self.realtime.lock() = behaviour,
             Command::SetHung { path, hung } => set_member(&self.stubs.hung, path, hung),
             Command::SetFailing { path, failing } => set_member(&self.stubs.failing, path, failing),
             Command::SetMissing { path, missing } => set_member(&self.stubs.missing, path, missing),
@@ -417,11 +381,9 @@ async fn main() -> anyhow::Result<()> {
         client,
         access: AccessToken::new(std::env::var("CRC_ACCESS_TOKEN").unwrap_or_default()),
         authorized: Arc::new(AtomicBool::new(true)),
-        connections: Arc::default(),
         driver: Arc::default(),
         events: EventBus::default(),
         network: Arc::default(),
-        realtime: Arc::default(),
         stubs: Arc::default(),
     };
     let mut running = stub.listen(0).await?;

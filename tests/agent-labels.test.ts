@@ -2,35 +2,23 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { Page } from "playwright";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
-import { makeContainer } from "./helpers/container-fixture.ts";
+import { makeContainer, makeStatuses } from "./helpers/container-fixture.ts";
 
 const CLAUDE_CONTAINER = makeContainer("a", "2026-01-01T00:00:00.000Z");
 const ANTIGRAVITY_CONTAINER = { ...makeContainer("b", "2026-01-02T00:00:00.000Z"), agent: "antigravity" as const };
 const CONFIGS = { configurations: [{ name: "default", agent: "claude" }, { name: "gemini", agent: "antigravity" }] };
 
 function stubs(): Record<string, unknown> {
+  const statuses = makeStatuses("working");
   const result: Record<string, unknown> = {
     "/api/containers": [CLAUDE_CONTAINER, ANTIGRAVITY_CONTAINER],
     "/api/configs": CONFIGS,
+    "/api/containers/statuses": { [CLAUDE_CONTAINER.id]: statuses, [ANTIGRAVITY_CONTAINER.id]: statuses },
   };
   for (const container of [CLAUDE_CONTAINER, ANTIGRAVITY_CONTAINER]) {
     result[`/api/containers/${container.id}`] = container;
-    result[`/api/containers/${container.id}/code-status`] = {
-      branch: "main",
-      commitSha: "0000000",
-      headSha: "0000000",
-      orgName: null,
-      repoName: null,
-      provider: "github",
-      currentTaskDescription: null,
-      createdIssueUrl: null,
-      isMaterialChange: null,
-      reviewRequest: null,
-      pipeline: null,
-      warnings: [],
-      updatedAt: "2026-01-01T00:00:00.000Z",
-    };
-    result[`/api/containers/${container.id}/instance-status`] = { state: "working", updatedAt: null, lastActivityAt: null };
+    result[`/api/containers/${container.id}/code-status`] = statuses.codeStatus;
+    result[`/api/containers/${container.id}/instance-status`] = statuses.instanceStatus;
   }
   return result;
 }

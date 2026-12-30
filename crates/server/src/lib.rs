@@ -12,8 +12,6 @@ pub mod clock;
 #[cfg(feature = "server")]
 pub mod config;
 #[cfg(feature = "server")]
-pub mod connection_log;
-#[cfg(feature = "server")]
 pub mod container_exec;
 #[cfg(feature = "server")]
 pub mod docker;

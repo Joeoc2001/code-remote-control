@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import type { Page } from "playwright";
 import type { InstanceState } from "./helpers/protocol.ts";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
-import { makeContainer } from "./helpers/container-fixture.ts";
+import { makeContainer, makeStatuses } from "./helpers/container-fixture.ts";
 
+const STATUSES = "/api/containers/statuses";
 const CONTAINERS = [
   makeContainer("a", "2026-01-01T00:00:00.000Z"),
   makeContainer("b", "2026-01-02T00:00:00.000Z"),
@@ -24,34 +25,14 @@ const INITIAL_STATES: Record<string, InstanceState> = {
   g: "working",
 };
 
-function instanceStatus(state: InstanceState) {
-  return { state, updatedAt: null, lastActivityAt: null };
-}
-
-function stubs(): Record<string, unknown> {
-  const result: Record<string, unknown> = { "/api/containers": CONTAINERS };
-  for (const container of CONTAINERS) {
-    result[`/api/containers/${container.id}/code-status`] = {
-      branch: "main",
-      commitSha: "0000000",
-      headSha: "0000000",
-      orgName: null,
-      repoName: null,
-      currentTaskDescription: null,
-      reviewRequest: null,
-    };
-  }
-  for (const [id, state] of Object.entries(INITIAL_STATES)) {
-    result[`/api/containers/${id}/instance-status`] = instanceStatus(state);
-  }
-  return result;
-}
+const statuses = (states: Record<string, InstanceState>) =>
+  Object.fromEntries(Object.entries(states).map(([id, state]) => [id, makeStatuses(state)]));
 
 describe("containers page order", () => {
   let harness: ClientAppHarness;
 
   before(async () => {
-    harness = await startClientApp(stubs());
+    harness = await startClientApp({ "/api/containers": CONTAINERS, [STATUSES]: statuses(INITIAL_STATES) });
   });
 
   after(async () => {
@@ -92,17 +73,34 @@ describe("containers page order", () => {
       await page.goto(`${harness.origin}/`, { waitUntil: "domcontentloaded" });
       await waitForOrder(page, ["f", "a", "d", "g", "e", "b", "c"]);
 
-      harness.setStub("/api/containers/b/instance-status", instanceStatus("waiting"));
+      harness.setStub(STATUSES, statuses({ ...INITIAL_STATES, b: "waiting" }));
       harness.sendEvent("container-updated", CONTAINERS[1]);
       await waitForOrder(page, ["f", "b", "a", "d", "g", "e", "c"]);
 
-      harness.setStub("/api/containers/f/instance-status", instanceStatus("working"));
+      harness.setStub(STATUSES, statuses({ ...INITIAL_STATES, b: "waiting", f: "working" }));
       harness.sendEvent("container-updated", CONTAINERS[5]);
       await waitForOrder(page, ["b", "a", "d", "g", "f", "e", "c"]);
     } finally {
       await page.close();
-      harness.setStub("/api/containers/b/instance-status", instanceStatus("working"));
-      harness.setStub("/api/containers/f/instance-status", instanceStatus("waiting"));
+      harness.setStub(STATUSES, statuses(INITIAL_STATES));
+    }
+  });
+
+  test("titles a card with its agent's task, and drops a stopped container's status at once", async () => {
+    const page = await harness.browser.newPage();
+    const describedStatuses = { ...statuses(INITIAL_STATES), f: makeStatuses("waiting", "  Fix the build\n") };
+    harness.setStub(STATUSES, describedStatuses);
+    try {
+      await page.goto(`${harness.origin}/`, { waitUntil: "domcontentloaded" });
+      await waitForOrder(page, ["Fix the build", "a", "d", "g", "e", "b", "c"]);
+
+      harness.setHung(STATUSES, true);
+      harness.sendEvent("container-updated", { ...CONTAINERS[5], status: "exited" });
+      await waitForOrder(page, ["a", "d", "g", "e", "b", "f", "c"]);
+    } finally {
+      await page.close();
+      harness.setHung(STATUSES, false);
+      harness.setStub(STATUSES, statuses(INITIAL_STATES));
     }
   });
 
