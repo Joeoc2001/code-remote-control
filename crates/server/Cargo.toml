@@ -10,11 +10,6 @@ path = "src/main.rs"
 required-features = ["server"]
 
 [[bin]]
-name = "ui-stub"
-path = "src/bin/ui-stub.rs"
-required-features = ["server"]
-
-[[bin]]
 name = "crc-agent"
 path = "src/bin/crc-agent.rs"
 
@@ -73,6 +68,7 @@ url = { version = "2", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 
 [dev-dependencies]
+regex = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 

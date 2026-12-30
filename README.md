@@ -839,13 +839,16 @@ cargo build -p crc-server --bins
 ## Tests
 
 ```
-cargo test --workspace
-npm ci
-npx playwright install chromium
-npm test
+cargo test --workspace --exclude crc-ui-tests
+cargo run -p crc-ui-tests --example install-browsers -- chromium webkit
+cargo test -p crc-ui-tests -- --test-threads 8
 ```
 
-The Rust tests cover the server, `crc-agent`, the shared logic and the client's
-own logic. `npm test` needs the build above, plus `tmux`: it drives the client in a
-real browser against the real live-update code, and covers the container
-session/restart logic and the agent hooks for both harnesses.
+The first command covers the server, `crc-agent`, the shared logic, the client's own
+logic, the container session/restart logic and the agent hooks for both harnesses.
+`crc-ui-tests` needs the build above: it drives the client in a real browser against the
+real live-update code. Both need `tmux`.
+
+The browser tests run in Chromium unless `CRC_BROWSER=webkit` is set; CI runs both.
+WebKit is Safari's engine, but its Linux build has neither iOS's networking nor its
+suspension of background pages, so check changes to reconnecting on a real iPhone too.

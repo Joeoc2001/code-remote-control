@@ -38,6 +38,28 @@ const MAX_QUEUED_MESSAGES: usize = 4096;
 const MAX_TERMINAL_DIMENSION: u16 = 1000;
 
 pub type Authorize = Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>;
+pub type Observe = Arc<dyn Fn(ConnectionEvent) + Send + Sync>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionEvent {
+    Connected(Uuid),
+    Disconnected { id: Uuid, reason: String },
+    Refused(&'static str),
+}
+
+impl Display for ConnectionEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConnectionEvent::Connected(id) => write!(f, "connect {id}"),
+            ConnectionEvent::Disconnected { id, reason } => write!(f, "disconnect {id}: {reason}"),
+            ConnectionEvent::Refused(reason) => write!(f, "refused: {reason}"),
+        }
+    }
+}
+
+pub fn log_connection(event: ConnectionEvent) {
+    println!("[connection] {event}");
+}
 
 struct Terminal {
     control: Arc<dyn TerminalControl>,
@@ -62,6 +84,7 @@ struct Peer {
 struct Shared {
     authorize: Authorize,
     host: Arc<dyn ContainerHost>,
+    observe: Observe,
     peers: Mutex<HashMap<Uuid, Arc<Peer>>>,
     tasks: TaskTracker,
     closing: CancellationToken,
@@ -106,11 +129,12 @@ impl End {
 }
 
 impl Realtime {
-    pub fn new(authorize: Authorize, host: Arc<dyn ContainerHost>) -> Self {
+    pub fn new(authorize: Authorize, host: Arc<dyn ContainerHost>, observe: Observe) -> Self {
         Realtime {
             shared: Arc::new(Shared {
                 authorize,
                 host,
+                observe,
                 peers: Mutex::default(),
                 tasks: TaskTracker::new(),
                 closing: CancellationToken::new(),
@@ -165,7 +189,7 @@ fn is_same_origin(headers: &HeaderMap) -> bool {
 
 async fn accept(State(shared): State<Arc<Shared>>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
     if !is_same_origin(&headers) {
-        println!("[connection] refused: another site's page");
+        (shared.observe)(ConnectionEvent::Refused("another site's page"));
         return StatusCode::FORBIDDEN.into_response();
     }
     if shared.closing.is_cancelled() {
@@ -183,7 +207,7 @@ async fn accept(State(shared): State<Arc<Shared>>, headers: HeaderMap, upgrade: 
             let code = if authorized {
                 shared.serve(&mut sink, &mut messages).await.close_code()
             } else {
-                println!("[connection] refused: unauthorized");
+                (shared.observe)(ConnectionEvent::Refused("unauthorized"));
                 CLOSE_UNAUTHORIZED
             };
             say_goodbye(sink, messages, code).await;
@@ -236,7 +260,7 @@ impl Shared {
         messages: &mut SplitStream<WebSocket>,
     ) -> End {
         let id = Uuid::new_v4();
-        println!("[connection] connect {id}");
+        (self.observe)(ConnectionEvent::Connected(id));
         let (outbox, queue) = channel(MAX_QUEUED_MESSAGES);
         let peer = Arc::new(Peer {
             outbox,
@@ -258,7 +282,7 @@ impl Shared {
             eprintln!("Disconnecting socket {id}: {err:#}");
         }
         self.peers.lock().remove(&id);
-        println!("[connection] disconnect {id}: {end}");
+        (self.observe)(ConnectionEvent::Disconnected { id, reason: end.to_string() });
         peer.streams.close_all();
         end
     }
@@ -467,6 +491,15 @@ fn valid_size(size: TerminalSize) -> anyhow::Result<TerminalSize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_event_reads_as_one_log_line_with_its_reason() {
+        let id = Uuid::nil();
+        let disconnected = ConnectionEvent::Disconnected { id, reason: End::Silent.to_string() };
+        assert_eq!(ConnectionEvent::Connected(id).to_string(), format!("connect {id}"));
+        assert_eq!(disconnected.to_string(), format!("disconnect {id}: nothing received for 25 s"));
+        assert_eq!(ConnectionEvent::Refused("unauthorized").to_string(), "refused: unauthorized");
+    }
 
     #[test]
     fn terminal_sizes_out_of_range_are_rejected() {

@@ -239,7 +239,7 @@ mod tests {
     }
 
     fn realtime() -> Realtime {
-        Realtime::new(Arc::new(|_| true), Arc::new(NoContainers))
+        Realtime::new(Arc::new(|_| true), Arc::new(NoContainers), Arc::new(|_| {}))
     }
 
     async fn shut_down_during_a_response(site: Router) -> (anyhow::Result<()>, Duration, String) {
