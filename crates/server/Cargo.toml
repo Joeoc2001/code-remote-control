@@ -73,6 +73,7 @@ url = { version = "2", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 
 [dev-dependencies]
+regex = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 

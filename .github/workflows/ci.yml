@@ -50,6 +50,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+
       - run: cargo test --workspace --locked
 
   client:
@@ -125,7 +128,7 @@ jobs:
 
       - run: chmod +x target/debug/ui-stub
 
-      - run: npm run test:browser
+      - run: npm test
         env:
           CRC_CLIENT_DIST: ${{ runner.temp }}/client-dist
 
@@ -142,26 +145,3 @@ jobs:
       - run: npm ci
 
       - run: npm run typecheck
-
-  shell:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - run: rustup toolchain install
-
-      - uses: Swatinem/rust-cache@v2
-
-      - run: cargo build --locked --package crc-server --no-default-features --bin crc-agent
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
-
-      - run: npm ci
-
-      - run: npm run test:shell

@@ -6,9 +6,7 @@
   },
   "scripts": {
     "typecheck": "tsc -p tests",
-    "test": "npm run test:shell && npm run test:browser",
-    "test:shell": "node --test tests/*.test.js tests/container-instance-status.test.ts tests/instance-status-hooks.test.ts",
-    "test:browser": "node --test $(grep -lE 'client-app-harness|playwright|ui-stub' tests/*.test.ts)"
+    "test": "node --test $(grep -lE 'client-app-harness|playwright|ui-stub' tests/*.test.ts)"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
