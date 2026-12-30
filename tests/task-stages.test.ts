@@ -1,34 +1,16 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import type { Task, TaskAttempt } from "./helpers/protocol.js";
-import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
-import { makeTask } from "./helpers/task-fixture.js";
-
-function attempt(step: TaskAttempt["step"], startedAt: string, finishedAt: string): TaskAttempt {
-  return {
-    step,
-    containerId: null,
-    headShaBefore: null,
-    diffHashBefore: null,
-    startedAt,
-    finishedAt,
-    finishedObservation: null,
-    error: null,
-    pokeCount: 0,
-    lastPokedAt: null,
-    resumedAt: null,
-    isMaterial: null,
-    closureNotice: null,
-  };
-}
+import type { Task } from "./helpers/protocol.ts";
+import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
+import { makeAttempt, makeTask } from "./helpers/task-fixture.ts";
 
 const secondStageTask: Task = {
   ...makeTask("s", "waiting_ci", "2026-01-01T00:00:00.000Z"),
   reviewRequest: { id: "13", url: "https://example.test/pull/13", sourceBranch: "stage-2" },
   attempts: [
-    attempt("implement", "2026-01-01T00:00:00.000Z", "2026-01-01T00:10:00.000Z"),
-    attempt("review", "2026-01-01T00:20:00.000Z", "2026-01-01T00:25:00.000Z"),
-    attempt("implement", "2026-01-01T02:00:00.000Z", "2026-01-01T02:10:00.000Z"),
+    makeAttempt({ step: "implement", startedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T00:10:00.000Z" }),
+    makeAttempt({ step: "review", startedAt: "2026-01-01T00:20:00.000Z", finishedAt: "2026-01-01T00:25:00.000Z" }),
+    makeAttempt({ step: "implement", startedAt: "2026-01-01T02:00:00.000Z", finishedAt: "2026-01-01T02:10:00.000Z" }),
   ],
   completedStages: [
     {

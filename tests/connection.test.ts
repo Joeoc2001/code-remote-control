@@ -2,8 +2,8 @@ import { after, afterEach, before, beforeEach, describe, test } from "node:test"
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import type { Page } from "playwright";
-import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
-import { makeContainer } from "./helpers/container-fixture.js";
+import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
+import { makeContainer } from "./helpers/container-fixture.ts";
 
 const BANNER = "Connection lost — reconnecting...";
 const CONTAINER_ID = "c".repeat(64);

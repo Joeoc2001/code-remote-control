@@ -103,6 +103,7 @@ impl Default for SimulatedForge {
     }
 }
 
+#[derive(Default)]
 pub struct WorldState {
     pub simulated: Option<SimulatedForge>,
     pub now: Instant,
@@ -533,52 +534,13 @@ impl Harness {
     pub fn in_dir(state_dir: TempDir, tasks: impl IntoIterator<Item = Task>) -> Self {
         let world = Arc::new(World {
             state: Mutex::new(WorldState {
-                simulated: None,
                 now: parse_iso(fixtures::NOW).unwrap(),
                 config_file: config_file(),
-                errors: HashMap::new(),
-                list_error_for: None,
-                hooks: HashMap::new(),
-                deps: None,
-                containers: IndexMap::new(),
-                task_containers: Vec::new(),
-                instance_status: HashMap::new(),
-                code_status: HashMap::new(),
                 log_tail: "captured log tail".into(),
-                log_batches: Vec::new(),
-                metadata_status: None,
-                refused_prompts: HashMap::new(),
-                unremovable: HashMap::new(),
-                snapshot: Vec::new(),
-                single_items: HashMap::new(),
                 repos: Some(Vec::new()),
-                work_items: Vec::new(),
-                approvals: Vec::new(),
-                closing_references: Vec::new(),
                 diff_hash: Some("diff-hash-1".into()),
                 main_tip_sha: "main-tip".into(),
-                merge_changes_tree: false,
-                trees: HashMap::new(),
-                forge_approved_at: HashMap::new(),
-                created: Vec::new(),
-                launched: Vec::new(),
-                image_pulls: 0,
-                logs_opened: Vec::new(),
-                status_fetches: Vec::new(),
-                removed: Vec::new(),
-                pokes: Vec::new(),
-                rebased: Vec::new(),
-                merged: Vec::new(),
-                retargeted: Vec::new(),
-                restacked: Vec::new(),
-                approved: Vec::new(),
-                unapproved: Vec::new(),
-                tree_comparisons: Vec::new(),
-                diff_hash_fetches: Vec::new(),
-                closing_reference_fetches: Vec::new(),
-                review_request_listings: Vec::new(),
-                single_fetches: Vec::new(),
-                approval_listings: Vec::new(),
+                ..WorldState::default()
             }),
         });
         let bus = Arc::new(EventBus::default());

@@ -1,10 +1,10 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { Locator, Page, Route } from "playwright";
-import type { CreateWatchedRepoRequest, Task, TaskStep, UpdateWatchedRepoRequest, WatchedRepo } from "./helpers/protocol.js";
-import { TASK_STEPS } from "./helpers/protocol.js";
-import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
-import { makeTask } from "./helpers/task-fixture.js";
+import type { CreateWatchedRepoRequest, Task, TaskStep, UpdateWatchedRepoRequest, WatchedRepo } from "./helpers/protocol.ts";
+import { TASK_STEPS } from "./helpers/protocol.ts";
+import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
+import { makeTask } from "./helpers/task-fixture.ts";
 
 const allSteps = (configName: string) =>
   Object.fromEntries(TASK_STEPS.map((step) => [step, configName])) as Record<TaskStep, string>;

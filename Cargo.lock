@@ -516,6 +516,7 @@ dependencies = [
  "crc-protocol",
  "futures",
  "gloo-events",
+ "gloo-net",
  "gloo-timers",
  "js-sys",
  "leptos",

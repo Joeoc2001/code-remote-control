@@ -1,9 +1,9 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { Page, Route } from "playwright";
-import type { ConfigTemplate, CreateTaskFromTextRequest, QuickPrompt, SaveConfigTemplateRequest, TaskStep } from "./helpers/protocol.js";
-import { builtInTemplatesFor, startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
-import { makeTask } from "./helpers/task-fixture.js";
+import type { ConfigTemplate, CreateTaskFromTextRequest, QuickPrompt, SaveConfigTemplateRequest, TaskStep } from "./helpers/protocol.ts";
+import { builtInTemplatesFor, startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
+import { makeTask } from "./helpers/task-fixture.ts";
 
 const CONFIGS = [
   { name: "default", agent: "claude" },

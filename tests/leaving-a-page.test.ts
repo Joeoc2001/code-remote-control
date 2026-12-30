@@ -1,8 +1,8 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { Page, Request, Route } from "playwright";
-import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
-import { makeContainer } from "./helpers/container-fixture.js";
+import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
+import { makeContainer } from "./helpers/container-fixture.ts";
 
 describe("leaving a page while a request is in flight", () => {
   let harness: ClientAppHarness;

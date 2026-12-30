@@ -1,9 +1,9 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { Page } from "playwright";
-import type { InstanceState } from "./helpers/protocol.js";
-import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
-import { makeContainer } from "./helpers/container-fixture.js";
+import type { InstanceState } from "./helpers/protocol.ts";
+import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
+import { makeContainer } from "./helpers/container-fixture.ts";
 
 const CONTAINERS = [
   makeContainer("a", "2026-01-01T00:00:00.000Z"),

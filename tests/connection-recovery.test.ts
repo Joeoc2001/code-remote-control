@@ -1,8 +1,8 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { Page } from "playwright";
-import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
-import { makeContainer } from "./helpers/container-fixture.js";
+import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
+import { makeContainer } from "./helpers/container-fixture.ts";
 
 const CREATED_AT = "2026-01-01T00:00:00.000Z";
 const STUCK = "Safari can't reconnect this page";
@@ -150,7 +150,7 @@ describe("a page whose connection is in trouble", { concurrency: 8 }, () => {
   for (const [path, api, content] of [
     ["/", "/api/containers", "already-loaded"],
     ["/tasks", "/api/tasks", "No tasks yet"],
-    ["/tasks/task-1", "/api/tasks/task-1", "Example work item"],
+    ["/tasks/task-1", "/api/tasks/task-1", "Task task-1"],
     ["/quick-prompts", "/api/quick-prompts", "No quick-prompts yet"],
     ["/watched-repos", "/api/watched-repos", "No watched repositories yet"],
   ]) {
@@ -214,7 +214,7 @@ describe("a page whose connection is in trouble", { concurrency: 8 }, () => {
     withApp({}, async (harness, page) => {
       const task = "/api/tasks/task-1";
       await page.goto(`${harness.origin}/tasks/task-1`, { waitUntil: "networkidle" });
-      await page.getByText("Example work item").first().waitFor();
+      await page.getByText("Task task-1").first().waitFor();
       harness.setReachable(false);
       harness.setMissing(task, true);
       harness.setReachable(true);

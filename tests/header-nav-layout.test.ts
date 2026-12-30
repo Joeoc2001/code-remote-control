@@ -1,7 +1,7 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { Page } from "playwright";
-import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
+import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
 
 const VIEWPORTS = [
   { name: "small phone", width: 320, height: 568 },

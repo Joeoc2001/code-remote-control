@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { finished, type Duplex, type Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import type { AppEvents, TerminalSize } from "./protocol.js";
+import type { AppEvents, TerminalSize } from "./protocol.ts";
 
 export const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const UI_STUB_BIN = process.env.CRC_UI_STUB_BIN ?? join(repoRoot, "target/debug/ui-stub");

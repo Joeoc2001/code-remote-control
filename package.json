@@ -1,16 +1,18 @@
 {
   "name": "code-remote-control",
   "private": true,
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
     "typecheck": "tsc -p tests",
     "test": "npm run test:shell && npm run test:browser",
-    "test:shell": "node --import tsx --test tests/*.test.js tests/container-instance-status.test.ts tests/instance-status-hooks.test.ts",
-    "test:browser": "node --import tsx --test $(grep -lE 'client-app-harness|playwright|ui-stub' tests/*.test.ts)"
+    "test:shell": "node --test tests/*.test.js tests/container-instance-status.test.ts tests/instance-status-hooks.test.ts",
+    "test:browser": "node --test $(grep -lE 'client-app-harness|playwright|ui-stub' tests/*.test.ts)"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "playwright": "^1.62.1",
-    "tsx": "^4.19.0",
     "typescript": "^5.7.0"
   }
 }

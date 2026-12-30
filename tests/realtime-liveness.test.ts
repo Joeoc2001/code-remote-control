@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { connect, type Socket } from "node:net";
-import { startUiStub, type UiStub } from "./helpers/ui-stub.js";
+import { startUiStub, type UiStub } from "./helpers/ui-stub.ts";
 
 const SILENCE_LIMIT_MS = 25_000;
 const HELLO = JSON.stringify({ type: "hello", pageId: "page", pageConnections: 1, lastEnd: null, hungHandshakes: 0, hiddenMs: 0 });

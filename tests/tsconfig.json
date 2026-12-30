@@ -15,7 +15,10 @@
     "types": [
       "node"
     ],
-    "allowJs": true
+    "allowJs": true,
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true
   },
   "include": [
     "**/*.ts"

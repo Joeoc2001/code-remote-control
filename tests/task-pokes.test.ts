@@ -1,27 +1,8 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import type { Task, TaskAttempt } from "./helpers/protocol.js";
-import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
-import { makeTask } from "./helpers/task-fixture.js";
-
-function attempt(overrides: Partial<TaskAttempt>): TaskAttempt {
-  return {
-    step: "implement",
-    containerId: null,
-    headShaBefore: null,
-    diffHashBefore: null,
-    startedAt: "2026-01-01T00:00:00.000Z",
-    finishedAt: "2026-01-01T00:10:00.000Z",
-    finishedObservation: null,
-    error: null,
-    pokeCount: 0,
-    lastPokedAt: null,
-    resumedAt: null,
-    isMaterial: null,
-    closureNotice: null,
-    ...overrides,
-  };
-}
+import type { Task } from "./helpers/protocol.ts";
+import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
+import { makeAttempt, makeTask } from "./helpers/task-fixture.ts";
 
 const lastPokedAt = new Date(Date.now() - 10 * 60_000 - 5_000).toISOString();
 
@@ -30,8 +11,8 @@ const pokedTask: Task = {
   activeContainerId: "c0ffee",
   activeStep: "fix_ci",
   attempts: [
-    attempt({ step: "implement" }),
-    attempt({
+    makeAttempt({ step: "implement" }),
+    makeAttempt({
       step: "fix_ci",
       containerId: "c0ffee",
       startedAt: "2026-01-01T01:00:00.000Z",

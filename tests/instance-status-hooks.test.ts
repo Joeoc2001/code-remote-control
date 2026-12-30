@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { INSTANCE_STATES, writeInstanceStatus } from "./helpers/crc-agent.js";
 
-const settings = JSON.parse(readFileSync(path.join(__dirname, "..", "fixtures", "claude-settings.template.json"), "utf-8"));
+const settings = JSON.parse(readFileSync(new URL("../fixtures/claude-settings.template.json", import.meta.url), "utf-8"));
 const hooks: Record<string, Array<{ matcher?: string; hooks: Array<{ command: string; timeout?: number }> }>> = settings.hooks;
 
 function statesWrittenBy(event: string, matcher?: string): string[] {

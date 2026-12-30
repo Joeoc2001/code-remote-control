@@ -1,9 +1,9 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { Page } from "playwright";
-import type { ContainerHealth, ManagedContainer } from "./helpers/protocol.js";
-import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.js";
-import { makeContainer } from "./helpers/container-fixture.js";
+import type { ContainerHealth, ManagedContainer } from "./helpers/protocol.ts";
+import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
+import { makeContainer } from "./helpers/container-fixture.ts";
 
 const CASES: { id: string; health: ContainerHealth; title: string }[] = [
   { id: "no-gpu", health: { container: "running", agent: "healthy", gpu: "none" }, title: "Running · agent ready" },
