@@ -14,8 +14,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/protocol/Cargo.toml ./crates/protocol/
 COPY crates/server/Cargo.toml ./crates/server/
 COPY crates/client/Cargo.toml ./crates/client/
-RUN mkdir crates/protocol/src crates/server/src crates/client/src \
-  && touch crates/protocol/src/lib.rs crates/server/src/lib.rs crates/client/src/lib.rs \
+COPY crates/ui-tests/Cargo.toml ./crates/ui-tests/
+RUN mkdir crates/protocol/src crates/server/src crates/client/src crates/ui-tests/src \
+  && touch crates/protocol/src/lib.rs crates/server/src/lib.rs crates/client/src/lib.rs crates/ui-tests/src/lib.rs \
   && cargo build --release --locked --target x86_64-unknown-linux-musl --package crc-server --lib \
   && rm -r crates
 
@@ -39,8 +40,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/protocol/Cargo.toml ./crates/protocol/
 COPY crates/server/Cargo.toml ./crates/server/
 COPY crates/client/Cargo.toml ./crates/client/
-RUN mkdir crates/protocol/src crates/server/src crates/client/src \
-  && touch crates/protocol/src/lib.rs crates/server/src/lib.rs crates/client/src/lib.rs \
+COPY crates/ui-tests/Cargo.toml ./crates/ui-tests/
+RUN mkdir crates/protocol/src crates/server/src crates/client/src crates/ui-tests/src \
+  && touch crates/protocol/src/lib.rs crates/server/src/lib.rs crates/client/src/lib.rs crates/ui-tests/src/lib.rs \
   && cargo build --profile client --locked --target wasm32-unknown-unknown --package crc-client --lib \
   && rm -r crates
 

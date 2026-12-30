@@ -13,7 +13,7 @@ use crc_server::forge::HttpForges;
 use crc_server::forge::github::{GITHUB_API_BASE, GithubForge};
 use crc_server::forge::gitlab::GitlabForge;
 use crc_server::forge::http::{ForgeTokens, LoadConfigurations};
-use crc_server::realtime::Realtime;
+use crc_server::realtime::{Realtime, log_connection};
 use crc_server::routes::router;
 use crc_server::server::{BackgroundLoop, OnShutdown, client_or_api_only, listen, serve, shutdown_signal, site};
 use crc_server::tasks::Deps;
@@ -90,7 +90,7 @@ async fn run() -> anyhow::Result<()> {
         let access = access.clone();
         move |headers: &axum::http::HeaderMap| access.authorizes(headers)
     };
-    let realtime = Arc::new(Realtime::new(Arc::new(authorize), docker.clone()));
+    let realtime = Arc::new(Realtime::new(Arc::new(authorize), docker.clone(), Arc::new(log_connection)));
     let client = client_or_api_only(&PathBuf::from(variable_or("CRC_CLIENT_DIST", "/app/client")))?;
     let site = site(router(app), client, access, &realtime);
 

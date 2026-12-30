@@ -12,11 +12,12 @@ The repo is composed of 2 docker container definitions:
 
 These can both be found in `./docker`.
 
-The Rust code is a workspace of three crates in `./crates`:
+The Rust code is a workspace of four crates in `./crates`:
 
-- `protocol` — Types and logic shared by the other two: configuration schema, container and task shapes, WebSocket messages, agent prompts and release logic.
-- `server` — Two binaries. `crc-server` manages Docker containers, schedules tasks, relays terminals and logs over a WebSocket, and integrates with GitHub/GitLab. `crc-agent` runs *inside* each `env` container: `crc-agent serve` is the metadata server (`/api/code-status`, `/api/instance-status`), and `crc-agent hook …` is what both agent harnesses call from their hooks. `crc-agent` is built without the `server` feature so it stays small. The files and env each harness needs at container creation are in `src/harness`. A third binary, `ui-stub`, serves the client to the browser specs with stubbed API replies and the real realtime code.
+- `protocol` — Types and logic shared by the others: configuration schema, container and task shapes, WebSocket messages, agent prompts and release logic.
+- `server` — Two binaries. `crc-server` manages Docker containers, schedules tasks, relays terminals and logs over a WebSocket, and integrates with GitHub/GitLab. `crc-agent` runs *inside* each `env` container: `crc-agent serve` is the metadata server (`/api/code-status`, `/api/instance-status`), and `crc-agent hook …` is what both agent harnesses call from their hooks. `crc-agent` is built without the `server` feature so it stays small. The files and env each harness needs at container creation are in `src/harness`.
 - `client` — Leptos frontend, compiled to wasm by Trunk. The WebSocket reconnects through `leptos-use-websocket` after it closes, and `src/realtime.rs` opens a fresh one whenever the page becomes visible. `docker/client-build.sh install-assets` downloads xterm.js and daisyUI into the untracked `vendor/`, checked against the checksums pinned in that script; no npm is needed to build it.
+- `ui-tests` — Tests of the live-update connection and of the client in a real browser, driven by `playwright-rs`. Each test starts its own `Stub` server, which serves the client with stubbed API replies and the real realtime code, and fails if the page makes a request it did not stub.
 
 `fixtures/parity` holds inputs and outputs recorded from the TypeScript implementation this replaced; Rust tests replay them.
 
@@ -34,12 +35,12 @@ docker/client-build.sh install-tools ~/.local/bin
 docker/client-build.sh install-assets
 docker/client-build.sh build crates/client/dist
 cargo build -p crc-server --bins
-cargo test --workspace
-npm ci
-npm run typecheck && npm test
+cargo test --workspace --exclude crc-ui-tests
+cargo run -p crc-ui-tests --example install-browsers -- chromium webkit
+cargo test -p crc-ui-tests -- --test-threads 8
 ```
 
-`npm test` runs the browser specs and the shell and hook tests in `tests/`, which stay in TypeScript and JavaScript. They use the binaries in `target/debug` and the client in `crates/client/dist`.
+The `crc-ui-tests` run uses the client in `crates/client/dist` (or `CRC_CLIENT_DIST`) and the browser named by `CRC_BROWSER`: `chromium`, the default, or `webkit`. The container script and hook tests are in `crates/server/tests/agent_container`.
 
 # Repo rules:
 - Do not add superfluous comments. Your code should be self-documenting — ideally your code should contain no comments at all.

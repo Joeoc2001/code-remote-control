@@ -10,11 +10,6 @@ path = "src/main.rs"
 required-features = ["server"]
 
 [[bin]]
-name = "ui-stub"
-path = "src/bin/ui-stub.rs"
-required-features = ["server"]
-
-[[bin]]
 name = "crc-agent"
 path = "src/bin/crc-agent.rs"
 
