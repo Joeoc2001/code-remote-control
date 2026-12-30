@@ -4,10 +4,10 @@ import { createServer, get } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Page, Route } from "playwright";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
-import { makeContainer } from "./helpers/container-fixture.ts";
+import { makeContainer, makeStatuses } from "./helpers/container-fixture.ts";
 
 const CONTAINER = makeContainer("listed", "2026-01-01T00:00:00.000Z");
-const STATUS_PATH = `/api/containers/${CONTAINER.id}/instance-status`;
+const STATUS_PATH = "/api/containers/statuses";
 
 const ABORTED = /timed out|abort/i;
 
@@ -24,7 +24,7 @@ describe("requests that fail", () => {
   before(async () => {
     harness = await startClientApp({
       "/api/containers": [CONTAINER],
-      [STATUS_PATH]: { state: "working", updatedAt: "2026-01-01T00:00:00.000Z", lastActivityAt: "2026-01-01T00:00:00.000Z" },
+      [STATUS_PATH]: { [CONTAINER.id]: makeStatuses("working") },
     });
   });
 

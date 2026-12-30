@@ -11,7 +11,6 @@ const ACCESS_TOKEN = "s3cret";
 const CONTAINER_ID = "a".repeat(64);
 const SIZE = { cols: 80, rows: 24 };
 const UNAUTHORIZED = 4401;
-const HELLO: ClientMessage = { type: "hello", pageId: "page", pageConnections: 1, lastEnd: null, hungHandshakes: 0, hiddenMs: 0 };
 
 class Client {
   readonly socket: WebSocket;
@@ -113,10 +112,8 @@ async function start({ accessToken, ...streams }: Partial<StreamSources> & { acc
   return stub;
 }
 
-async function connected(headers?: Record<string, string>, hello: ClientMessage = HELLO): Promise<Client> {
+async function connected(headers?: Record<string, string>): Promise<Client> {
   const client = new Client(headers);
-  await once(client.socket, "open");
-  client.send(hello);
   await until(() => client.of("welcome").length === 1 || client.closeCode !== null, "the welcome");
   assert.equal(client.closeCode, null);
   return client;
@@ -155,7 +152,6 @@ describe("handshake", () => {
     for (const headers of [{}, { authorization: "Bearer wrong" }, { cookie: "crc_access=wrong" }]) {
       const client = new Client(headers as Record<string, string>);
       await once(client.socket, "open");
-      client.send(HELLO);
       client.send({ type: "terminal-open", streamId: 1, containerId: CONTAINER_ID, size: SIZE });
       assert.equal(await client.closed, UNAUTHORIZED);
       assert.deepEqual(client.received, []);
@@ -171,20 +167,18 @@ describe("handshake", () => {
   });
 
   it("is accepted with the cookie the access token was exchanged for", async () => {
-    await start({ accessToken: ACCESS_TOKEN });
-    assert.equal((await fetch(`${url}/api/connections`)).status, 401);
-    const exchange = await fetch(`${url}/api/connections?access_token=${ACCESS_TOKEN}&page=1`, { redirect: "manual" });
+    (await start({ accessToken: ACCESS_TOKEN })).setStub("/api/containers", []);
+    assert.equal((await fetch(`${url}/api/containers`)).status, 401);
+    const exchange = await fetch(`${url}/api/containers?access_token=${ACCESS_TOKEN}&page=1`, { redirect: "manual" });
     assert.equal(exchange.status, 302);
-    assert.equal(exchange.headers.get("location"), "/api/connections?page=1");
+    assert.equal(exchange.headers.get("location"), "/api/containers?page=1");
     const setCookie = exchange.headers.get("set-cookie")!;
     assert.doesNotMatch(setCookie, /domain/i);
     assert.match(setCookie, /HttpOnly/);
     const cookie = setCookie.split(";")[0];
 
     await connected({ cookie });
-    const records = (await (await fetch(`${url}/api/connections`, { headers: { cookie } })).json()) as unknown[];
-    assert.equal(records.length, 1);
-    assert.deepEqual(records, stub!.connections);
+    assert.equal((await fetch(`${url}/api/containers`, { headers: { cookie } })).status, 200);
   });
 
   it("is refused from another site's page before the upgrade", async () => {
@@ -212,16 +206,6 @@ describe("handshake", () => {
     response.resume();
     assert.equal(response.statusCode, 403);
     await connected({ origin: url });
-  });
-
-  it("is dropped when the first message is not a hello", async () => {
-    await start();
-    const client = new Client();
-    await once(client.socket, "open");
-    client.send({ type: "terminal-open", streamId: 1, containerId: CONTAINER_ID, size: SIZE });
-    await client.closed;
-    await until(() => stub!.connections.length === 1, "the refusal");
-    assert.deepEqual([events(), terminals.length], [["refused"], 0]);
   });
 });
 
@@ -267,19 +251,6 @@ describe("the connection log", () => {
     return stub!.connections.find(({ event }) => event === "disconnect")!.reason;
   };
 
-  it("names the user agent, the page and how its last connection ended", async () => {
-    await start();
-    const page = { pageId: "p1", pageConnections: 3, lastEnd: "closed with 1006", hungHandshakes: 1, hiddenMs: 1500 };
-    const client = await connected({ "user-agent": "test agent" }, { type: "hello", ...page });
-    client.socket.close();
-    await until(() => stub!.connections.length === 2, "the disconnect");
-    const [connect, disconnect] = stub!.connections.map(({ at, socketId, ...record }) => record);
-    assert.deepEqual(connect, { event: "connect", reason: null, userAgent: "test agent", ...page });
-    assert.deepEqual(disconnect, { ...connect, event: "disconnect", reason: "closed by the client with 1005" });
-    assert.ok(stub!.connections[0].socketId);
-    assert.equal(stub!.connections[0].socketId, stub!.connections[1].socketId);
-  });
-
   for (const [how, reason, end] of [
     ["the client closes the connection", /^closed by the client with 3000$/, (client) => client.socket.close(3000)],
     ["the network drops", /^connection lost: /, () => stub!.setReachable(false)],
@@ -301,15 +272,6 @@ describe("a restarting server", () => {
     await stub!.restart();
     assert.equal(await client.closed, 1012);
     await connected();
-  });
-
-  it("does not tell a client whose handshake it interrupts to give up", async () => {
-    await start();
-    const joining = new Client();
-    await once(joining.socket, "open");
-    await stub!.restart();
-    assert.equal(await joining.closed, 1012);
-    assert.deepEqual(events(), ["refused"]);
   });
 });
 
@@ -502,7 +464,6 @@ describe("malformed messages", () => {
     JSON.stringify({ type: "terminal-open", streamId: 1, containerId: CONTAINER_ID }),
     JSON.stringify({ type: "terminal-input", streamId: 1, data: { data: "x" } }),
     JSON.stringify({ type: "toString" }),
-    JSON.stringify(HELLO),
     "not JSON",
     new Uint8Array([1, 2, 3]),
     "x".repeat(1_000_001),

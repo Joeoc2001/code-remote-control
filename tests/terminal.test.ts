@@ -140,6 +140,19 @@ describe("the terminal page, attached to a real tmux session", () => {
     await page.close();
   });
 
+  test("re-attaches on returning to the page, leaving one tmux client that still takes input", async () => {
+    const page = await openTerminal();
+    await screen(page).getByText("agent ready").waitFor();
+    const requestsBefore = attachRequests;
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await until(() => attachRequests === requestsBefore + 1 && clients().length === 1, "the terminal to be re-attached");
+
+    await screen(page).getByText("agent ready").waitFor();
+    await page.keyboard.type("typed after returning");
+    await screen(page).getByText("typed after returning").waitFor();
+    await page.close();
+  });
+
   test("says why the terminal is unavailable and picks the session up once it is back", async () => {
     const page = await openTerminal();
     await screen(page).getByText("agent ready").waitFor();

@@ -22,7 +22,6 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 use crate::auth::{AccessToken, require_access};
-use crate::connection_log::{ConnectionLog, connections_router};
 use crate::realtime::Realtime;
 use crate::static_files::client_files;
 
@@ -81,21 +80,14 @@ pub fn client_or_api_only(dist: &Path) -> anyhow::Result<Option<Router>> {
     Ok(None)
 }
 
-pub fn site(
-    api: Router,
-    client: Option<Router>,
-    connections: Arc<ConnectionLog>,
-    access: Arc<AccessToken>,
-    realtime: &Realtime,
-) -> Router {
+pub fn site(api: Router, client: Option<Router>, access: Arc<AccessToken>, realtime: &Realtime) -> Router {
     let elsewhere = move |request: Request| async move {
         match client {
             Some(client) if !request.uri().path().starts_with("/api/") => client.oneshot(request).await.into_response(),
             Some(_) | None => api_not_found().await,
         }
     };
-    let routes = connections_router(connections)
-        .merge(api)
+    let routes = api
         .method_not_allowed_fallback(api_not_found)
         .fallback(elsewhere)
         .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES))
@@ -247,7 +239,7 @@ mod tests {
     }
 
     fn realtime() -> Realtime {
-        Realtime::new(Arc::new(|_| true), Arc::new(NoContainers), Arc::default())
+        Realtime::new(Arc::new(|_| true), Arc::new(NoContainers))
     }
 
     async fn shut_down_during_a_response(site: Router) -> (anyhow::Result<()>, Duration, String) {
@@ -419,7 +411,7 @@ mod tests {
 
     async fn respond(client: Option<Router>, method: Method, path: &str) -> (StatusCode, String) {
         let api = Router::new().route("/api/tasks", get(|| async { "tasks" }));
-        let site = site(api, client, Arc::default(), AccessToken::new(""), &realtime());
+        let site = site(api, client, AccessToken::new(""), &realtime());
         let request = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
         let response = site.oneshot(request).await.unwrap();
         let status = response.status();
@@ -433,7 +425,6 @@ mod tests {
         let not_found = r#"{"error":"Not found"}"#;
         for (client, method, path, status, body) in [
             (client(), Method::GET, "/api/tasks", StatusCode::OK, "tasks"),
-            (client(), Method::GET, "/api/connections", StatusCode::OK, "[]"),
             (client(), Method::PUT, "/api/tasks", StatusCode::NOT_FOUND, not_found),
             (client(), Method::GET, "/api/unknown", StatusCode::NOT_FOUND, not_found),
             (client(), Method::GET, "/tasks", StatusCode::OK, "client"),

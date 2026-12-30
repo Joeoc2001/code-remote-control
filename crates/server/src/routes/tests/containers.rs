@@ -285,6 +285,41 @@ async fn caches_the_instance_status_for_2_seconds() {
 }
 
 #[tokio::test]
+async fn gives_the_statuses_of_every_running_container_at_once() {
+    let api = with_container("running");
+    api.harness.edit(|world| {
+        for (id, name, status) in [(OTHER_ID, "crc-unreachable", "running"), ("aaaaaaaaaaaa", "crc-stopped", "exited")]
+        {
+            world.containers.insert(id.into(), container(id, name, status));
+        }
+    });
+    let instance_status = fixtures::instance_status(InstanceState::Working, Some(fixtures::NOW));
+    let expected = json!({
+        CONTAINER_ID: { "instanceStatus": instance_status, "codeStatus": code_status(None) },
+        OTHER_ID: { "instanceStatus": null, "codeStatus": null },
+    });
+    api.get("/api/containers/statuses").await.assert(200, expected);
+
+    api.harness.fail(Op::ListContainers, "docker is down");
+    api.get("/api/containers/statuses").await.assert_error(500, "Failed to fetch container statuses");
+}
+
+#[tokio::test]
+async fn shares_its_caches_between_one_container_and_all_of_them() {
+    let api = with_container("running");
+    api.get(&format!("{TARGET}/code-status")).await;
+    api.get(&format!("{TARGET}/instance-status")).await;
+    api.get("/api/containers/statuses").await;
+    assert_eq!(api.harness.read(|world| world.status_fetches.len()), 2);
+    api.harness.advance(TimeDelta::seconds(2));
+    api.get("/api/containers/statuses").await;
+    assert_eq!(api.harness.read(|world| world.status_fetches.len()), 3);
+    api.harness.advance(TimeDelta::seconds(28));
+    api.get("/api/containers/statuses").await;
+    assert_eq!(api.harness.read(|world| world.status_fetches.len()), 5);
+}
+
+#[tokio::test]
 async fn distinguishes_missing_stopped_refusing_and_unreachable_containers() {
     let api = with_container("exited");
     for (suffix, op, failure) in [

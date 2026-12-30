@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import type { Page } from "playwright";
 import type { ContainerHealth, ManagedContainer } from "./helpers/protocol.ts";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
-import { makeContainer } from "./helpers/container-fixture.ts";
+import { makeContainer, makeStatuses } from "./helpers/container-fixture.ts";
 
 const CASES: { id: string; health: ContainerHealth; title: string }[] = [
   { id: "no-gpu", health: { container: "running", agent: "healthy", gpu: "none" }, title: "Running · agent ready" },
@@ -21,25 +21,15 @@ function containerFor(id: string, health: ContainerHealth): ManagedContainer {
 
 function stubs(): Record<string, unknown> {
   const containers = CASES.map(({ id, health }) => containerFor(id, health));
-  const result: Record<string, unknown> = { "/api/containers": containers };
+  const statuses = makeStatuses("working");
+  const result: Record<string, unknown> = {
+    "/api/containers": containers,
+    "/api/containers/statuses": Object.fromEntries(containers.map(({ id }) => [id, statuses])),
+  };
   for (const container of containers) {
     result[`/api/containers/${container.id}`] = container;
-    result[`/api/containers/${container.id}/code-status`] = {
-      branch: "main",
-      commitSha: "0000000",
-      headSha: "0000000",
-      orgName: null,
-      repoName: null,
-      provider: "github",
-      currentTaskDescription: null,
-      createdIssueUrl: null,
-      isMaterialChange: null,
-      reviewRequest: null,
-      pipeline: null,
-      warnings: [],
-      updatedAt: "2026-01-01T00:00:00.000Z",
-    };
-    result[`/api/containers/${container.id}/instance-status`] = { state: "working", updatedAt: null, lastActivityAt: null };
+    result[`/api/containers/${container.id}/code-status`] = statuses.codeStatus;
+    result[`/api/containers/${container.id}/instance-status`] = statuses.instanceStatus;
   }
   return result;
 }

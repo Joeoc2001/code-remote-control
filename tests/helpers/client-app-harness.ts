@@ -18,6 +18,7 @@ export function builtInTemplatesFor(configs: Array<Pick<ConfigSummary, "name">>)
 
 const apiStubs: Record<string, unknown> = {
   "/api/containers": [],
+  "/api/containers/statuses": {},
   "/api/tasks": [],
   "/api/quick-prompts": [],
   "/api/watched-repos": [],
@@ -37,7 +38,6 @@ export interface ClientAppHarness {
   connections: () => ConnectionRecord[];
   setReachable: (reachable: boolean) => void;
   setAuthorized: UiStub["setAuthorized"];
-  setRealtime: UiStub["setRealtime"];
   setHung: UiStub["setHung"];
   setFailing: UiStub["setFailing"];
   setMissing: UiStub["setMissing"];
@@ -75,7 +75,6 @@ export async function startClientApp(
     connections: () => server.connections,
     setReachable: server.setReachable,
     setAuthorized: server.setAuthorized,
-    setRealtime: server.setRealtime,
     setHung: server.setHung,
     setFailing: server.setFailing,
     setMissing: server.setMissing,

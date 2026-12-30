@@ -14,15 +14,6 @@ describe("container card layout", () => {
   before(async () => {
     harness = await startClientApp({
       "/api/containers": [CONTAINER],
-      "/api/containers/a/code-status": {
-        branch: "main",
-        commitSha: "0000000",
-        headSha: "0000000",
-        orgName: null,
-        repoName: null,
-        currentTaskDescription: null,
-        reviewRequest: null,
-      },
     });
   });
 

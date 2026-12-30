@@ -1,7 +1,5 @@
-use std::collections::HashMap;
 use std::future::Future;
 
-use crc_protocol::ManagedContainer;
 use gloo_events::EventListener;
 use gloo_timers::callback::{Interval, Timeout};
 use leptos::prelude::*;
@@ -170,88 +168,29 @@ pub fn every_while_visible(interval_ms: u32, action: impl Fn() + 'static) {
     });
 }
 
-pub struct Polled<T: Send + Sync + 'static> {
-    data: RwSignal<HashMap<String, T>>,
-    pub refresh: Callback<Vec<ManagedContainer>>,
-    pub poll: Callback<Vec<ManagedContainer>>,
-}
-
-impl<T: Send + Sync + 'static> Clone for Polled<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T: Send + Sync + 'static> Copy for Polled<T> {}
-
-impl<T: Clone + PartialEq + Send + Sync + 'static> Polled<T> {
-    pub fn get(&self, id: &str) -> Option<T> {
-        self.data.with(|data| data.get(id).cloned())
-    }
-
-    pub fn with<R>(&self, read: impl FnOnce(&HashMap<String, T>) -> R) -> R {
-        self.data.with(read)
-    }
-}
-
-pub fn use_polled_container_data<T, F>(
-    containers: Signal<Vec<ManagedContainer>>,
-    fetcher: impl Fn(String) -> F + Copy + Send + Sync + 'static,
+pub fn use_poll<F: Future<Output = ()> + 'static>(
     interval_ms: u32,
-) -> Polled<T>
-where
-    T: Clone + PartialEq + Send + Sync + 'static,
-    F: Future<Output = api::Result<Option<T>>> + 'static,
-{
-    let data = RwSignal::new(HashMap::new());
-    let started = StoredValue::new(0_u32);
-    let pending = StoredValue::new(HashMap::<String, u32>::new());
-    let refresh = Callback::new(move |to_refresh: Vec<ManagedContainer>| {
-        for id in to_refresh.into_iter().filter(|c| c.status == "running").map(|c| c.id) {
-            let attempt = started.get_value() + 1;
-            started.set_value(attempt);
-            pending.update_value(|pending| _ = pending.insert(id.clone(), attempt));
-            spawn_local(async move {
-                let result = fetcher(id.clone()).await;
-                let is_latest = pending
-                    .try_update_value(|pending| pending.get(&id) == Some(&attempt) && pending.remove(&id).is_some());
-                if is_latest != Some(true) {
-                    return;
-                }
-                match result {
-                    Ok(Some(value)) => data.update(|data| _ = data.insert(id, value)),
-                    Err(error) if error.unanswered => {}
-                    Ok(None) | Err(_) => data.update(|data| _ = data.remove(&id)),
-                }
-            });
+    fetch: impl Fn() -> F + Send + Sync + 'static,
+) -> Callback<()> {
+    let pending = StoredValue::new(false);
+    let poll = Callback::new(move |()| {
+        if pending.get_value() {
+            return;
         }
-    });
-
-    let poll = Callback::new(move |to_poll: Vec<ManagedContainer>| {
-        let idle = pending
-            .with_value(|pending| to_poll.into_iter().filter(|c| !pending.contains_key(&c.id)).collect::<Vec<_>>());
-        if !idle.is_empty() {
-            refresh.run(idle);
-        }
-    });
-
-    Effect::new(move |_| {
-        containers.with(|containers| {
-            let running = |id: &String| containers.iter().any(|c| c.id == *id && c.status == "running");
-            if data.with_untracked(|data| data.keys().any(|id| !running(id))) {
-                data.update(|data| data.retain(|id, _| running(id)));
-            }
+        pending.set_value(true);
+        let fetching = fetch();
+        spawn_local(async move {
+            fetching.await;
+            pending.try_set_value(false);
         });
     });
-
-    let poll_all = move || poll.run(containers.get_untracked());
-    every_while_visible(interval_ms, poll_all);
+    every_while_visible(interval_ms, move || poll.run(()));
     keep_until_cleanup(EventListener::new(&document(), "visibilitychange", move |_| {
         if !document().hidden() {
-            poll_all();
+            poll.run(());
         }
     }));
-    Polled { data, refresh, poll }
+    poll
 }
 
 pub fn item_by_key<T: Clone + PartialEq + Send + Sync + 'static>(

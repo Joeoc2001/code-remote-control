@@ -10,11 +10,11 @@ use axum::{Json, Router};
 use chrono::TimeDelta;
 use crc_protocol::time::Instant;
 use crc_protocol::{
-    ConfigSummary, ConfigSummaryFile, ContainerCodeStatus, CreateContainerRequest, CreateContainersRequest,
-    CreateContainersResponse, InstanceState, InstanceStatus, ManagedContainer, PromptError, RemovalError,
-    ResolvedConfigFile, ResolvedEnvironmentConfig,
+    ConfigSummary, ConfigSummaryFile, ContainerCodeStatus, ContainerStatuses, CreateContainerRequest,
+    CreateContainersRequest, CreateContainersResponse, InstanceState, InstanceStatus, ManagedContainer, PromptError,
+    RemovalError, ResolvedConfigFile, ResolvedEnvironmentConfig,
 };
-use futures_util::future::join_all;
+use futures_util::future::{join, join_all};
 use futures_util::{Stream, StreamExt, stream};
 use http::StatusCode;
 use http::header::{CACHE_CONTROL, CONNECTION, CONTENT_TYPE};
@@ -67,6 +67,7 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/api/containers", get(list_containers).post(create_container).delete(remove_containers))
         .route("/api/containers/many", post(create_containers))
+        .route("/api/containers/statuses", get(get_statuses))
         .route("/api/containers/{id}", get(get_container).delete(remove_container))
         .route("/api/containers/{id}/logs", get(stream_logs))
         .route("/api/containers/{id}/code-status", get(get_code_status))
@@ -158,6 +159,10 @@ async fn create_containers(State(routes): Routes, JsonBody(request): JsonBody<Cr
     Ok((status, Json(response)).into_response())
 }
 
+fn or_log<T>(container: &ManagedContainer, fetched: anyhow::Result<T>) -> Option<T> {
+    fetched.inspect_err(|err| eprintln!("Could not fetch a status of container {}: {err:?}", container.name)).ok()
+}
+
 impl ContainerRoutes {
     async fn instance_status(&self, container: &ManagedContainer) -> anyhow::Result<InstanceStatus> {
         let deps = &self.app.deps;
@@ -169,17 +174,20 @@ impl ContainerRoutes {
         Ok(status)
     }
 
+    async fn code_status(&self, container: &ManagedContainer) -> anyhow::Result<ContainerCodeStatus> {
+        let deps = &self.app.deps;
+        if let Some(cached) = self.code_statuses.get(&container.id, deps.now()) {
+            return Ok(cached);
+        }
+        let status = deps.agents.fetch_code_status(&container.name).await?;
+        self.code_statuses.put(&container.id, status.clone(), deps.now());
+        Ok(status)
+    }
+
     async fn is_finished(&self, container: &ManagedContainer) -> bool {
-        if container.status != "running" {
-            return false;
-        }
-        match self.instance_status(container).await {
-            Ok(status) => status.state == InstanceState::Finished,
-            Err(err) => {
-                eprintln!("Could not fetch instance status for container {}: {err:?}", container.name);
-                false
-            }
-        }
+        container.status == "running"
+            && or_log(container, self.instance_status(container).await)
+                .is_some_and(|status| status.state == InstanceState::Finished)
     }
 
     async fn finished_containers(&self, containers: Vec<ManagedContainer>) -> Vec<ManagedContainer> {
@@ -255,18 +263,27 @@ async fn stream_logs(State(routes): Routes, Path(id): Path<String>) -> ApiResult
     Ok((headers, Body::from_stream(log_events(lines))).into_response())
 }
 
+async fn get_statuses(State(routes): Routes) -> ApiResult<Json<HashMap<String, ContainerStatuses>>> {
+    let containers = routes.app.host.list_containers().await.or_fail("Failed to fetch container statuses")?;
+    let running = containers.into_iter().filter(|container| container.status == "running");
+    let fetched = running.map(|container| async {
+        let (instance_status, code_status) =
+            join(routes.instance_status(&container), routes.code_status(&container)).await;
+        let statuses = ContainerStatuses {
+            instance_status: or_log(&container, instance_status),
+            code_status: or_log(&container, code_status),
+        };
+        (container.id, statuses)
+    });
+    Ok(Json(join_all(fetched).await.into_iter().collect()))
+}
+
 async fn get_code_status(State(routes): Routes, Path(id): Path<String>) -> ApiResult<Json<ContainerCodeStatus>> {
-    let deps = &routes.app.deps;
     let container = find_running_container(&routes.app, &id).await?;
-    if let Some(cached) = routes.code_statuses.get(&id, deps.now()) {
-        return Ok(Json(cached));
-    }
-    let status = deps
-        .agents
-        .fetch_code_status(&container.name)
+    let status = routes
+        .code_status(&container)
         .await
         .map_err(|err| metadata_failure(err, "Failed to fetch container code status"))?;
-    routes.code_statuses.put(&id, status.clone(), deps.now());
     Ok(Json(status))
 }
 

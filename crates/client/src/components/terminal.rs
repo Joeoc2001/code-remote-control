@@ -10,7 +10,7 @@ use web_sys::{HtmlDocument, HtmlElement, ResizeObserver};
 
 use crate::browser::keep_until_cleanup;
 use crate::components::feedback::ConnectionNotice;
-use crate::components::layout::ReloadPrompt;
+use crate::components::layout::ReloadButton;
 use crate::hooks::use_connection_state;
 use crate::js;
 use crate::realtime::{ConnectionState, TerminalConnection, TerminalEvent, connect_terminal};
@@ -261,8 +261,7 @@ pub fn Terminal(container_id: String) -> impl IntoView {
 
     let notice = move || match connection.get() {
         ConnectionState::Refused => Some("The server refused the connection — sign in again, then reload".into_any()),
-        ConnectionState::Disconnected => Some("Reconnecting…".into_any()),
-        ConnectionState::Stuck => Some(view! { <ReloadPrompt /> }.into_any()),
+        ConnectionState::Disconnected => Some(view! { "Reconnecting…" <ReloadButton /> }.into_any()),
         ConnectionState::Connected => unavailable.get().map(|reason| format!("{reason} — retrying…").into_any()),
     };
 

@@ -26,55 +26,22 @@ pub type StreamId = u32;
 pub const REALTIME_PATH: &str = "/api/realtime";
 pub const CLOSE_UNAUTHORIZED: u16 = 4401;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Hello {
-    pub page_id: String,
-    pub page_connections: u32,
-    pub last_end: Option<String>,
-    pub hung_handshakes: u32,
-    pub hidden_ms: u64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", rename_all_fields = "camelCase")]
 pub enum ClientMessage {
-    Hello(Hello),
-    #[default]
-    Heartbeat,
-    TerminalOpen {
-        stream_id: StreamId,
-        container_id: String,
-        size: TerminalSize,
-    },
-    TerminalInput {
-        stream_id: StreamId,
-        data: String,
-    },
-    TerminalResize {
-        stream_id: StreamId,
-        size: TerminalSize,
-    },
-    TerminalClose {
-        stream_id: StreamId,
-    },
-    LogsOpen {
-        stream_id: StreamId,
-        container_id: String,
-    },
-    LogsClose {
-        stream_id: StreamId,
-    },
-    Received {
-        stream_id: StreamId,
-    },
+    TerminalOpen { stream_id: StreamId, container_id: String, size: TerminalSize },
+    TerminalInput { stream_id: StreamId, data: String },
+    TerminalResize { stream_id: StreamId, size: TerminalSize },
+    TerminalClose { stream_id: StreamId },
+    LogsOpen { stream_id: StreamId, container_id: String },
+    LogsClose { stream_id: StreamId },
+    Received { stream_id: StreamId },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", rename_all_fields = "camelCase")]
 pub enum ServerMessage {
     Welcome,
-    Heartbeat,
     App(Box<AppEvent>),
     TerminalOpened {
         stream_id: StreamId,
@@ -137,19 +104,7 @@ mod tests {
     #[test]
     fn client_messages_survive_the_wire() {
         let container_id = || "abc".to_string();
-        let hello = Hello {
-            page_id: "p1".into(),
-            page_connections: 2,
-            last_end: Some("closed with 1006".into()),
-            hung_handshakes: 1,
-            hidden_ms: 1500,
-        };
         for (message, wire) in [
-            (
-                ClientMessage::Hello(hello),
-                json!({ "type": "hello", "pageId": "p1", "pageConnections": 2, "lastEnd": "closed with 1006", "hungHandshakes": 1, "hiddenMs": 1500 }),
-            ),
-            (ClientMessage::default(), json!({ "type": "heartbeat" })),
             (
                 ClientMessage::TerminalOpen { stream_id: 1, container_id: container_id(), size: SIZE },
                 json!({ "type": "terminal-open", "streamId": 1, "containerId": "abc", "size": { "cols": 80, "rows": 24 } }),
@@ -178,7 +133,6 @@ mod tests {
     fn server_messages_survive_the_wire() {
         for (message, wire) in [
             (ServerMessage::Welcome, json!({ "type": "welcome" })),
-            (ServerMessage::Heartbeat, json!({ "type": "heartbeat" })),
             (
                 ServerMessage::App(Box::new(AppEvent::TaskRemoved(RemovedId { id: "t".into() }))),
                 json!({ "type": "app", "event": "task-removed", "payload": { "id": "t" } }),

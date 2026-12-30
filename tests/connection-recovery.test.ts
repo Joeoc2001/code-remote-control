@@ -1,14 +1,18 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import type { Page } from "playwright";
+import type { Page, Request } from "playwright";
 import { startClientApp, type ClientAppHarness } from "./helpers/client-app-harness.ts";
-import { makeContainer } from "./helpers/container-fixture.ts";
+import { makeContainer, makeStatuses } from "./helpers/container-fixture.ts";
 
 const CREATED_AT = "2026-01-01T00:00:00.000Z";
-const STUCK = "Safari can't reconnect this page";
 const STALE = "Couldn't refresh this page";
 const CONTAINERS = { "/api/containers": [makeContainer("already-loaded", CREATED_AT, "exited")] };
-const SILENCE_LIMIT_MS = 13_000;
+const STATUSES = "/api/containers/statuses";
+const RUNNING = Array.from({ length: 17 }, (_, index) => makeContainer(`running-${index}`, CREATED_AT, "running"));
+const MANY_RUNNING = {
+  "/api/containers": RUNNING,
+  [STATUSES]: Object.fromEntries(RUNNING.map(({ id }) => [id, makeStatuses("working")])),
+};
 
 async function until(condition: () => boolean, what: string, timeoutMs = 10_000): Promise<number> {
   const started = Date.now();
@@ -47,61 +51,6 @@ function socketsOpened(page: Page): () => number {
 }
 
 describe("a page whose connection is in trouble", { concurrency: 8 }, () => {
-  test("replaces hanging handshakes, then offers to reload, and recovers by itself once they work", () =>
-    withApp({}, async (harness, page) => {
-      const sockets = socketsOpened(page);
-      harness.setRealtime("hangingHandshake");
-      await page.goto(harness.origin);
-      const reload = page.getByRole("button", { name: "Reload" });
-      await until(() => sockets() === 2, "the second handshake", SILENCE_LIMIT_MS + 2000);
-      assert.equal(await reload.count(), 0);
-      await until(() => sockets() === 3, "the third handshake", SILENCE_LIMIT_MS + 2000);
-      await page.getByText(STUCK).waitFor({ timeout: 5000 });
-
-      harness.setRealtime("served");
-      await until(() => connects(harness).length === 1, "the connection", SILENCE_LIMIT_MS + 2000);
-      await page.getByText(STUCK).waitFor({ state: "detached" });
-      const [connect] = connects(harness);
-      assert.equal(connect.lastEnd, "the handshake hung");
-      assert.ok(connect.hungHandshakes! >= 2);
-    }));
-
-  test("reloads when asked to", () =>
-    withApp({}, async (harness, page) => {
-      harness.setRealtime("hangingHandshake");
-      await page.goto(harness.origin);
-      const reload = page.getByRole("button", { name: "Reload" });
-      await reload.waitFor();
-      harness.setRealtime("served");
-      await Promise.all([page.waitForEvent("load"), reload.click()]);
-      await until(() => connects(harness).length === 1, "the connection");
-      assert.equal(connects(harness)[0].pageConnections, 1);
-    }));
-
-  test("does not offer to reload while the server does not answer other requests either", () =>
-    withApp({}, async (harness, page) => {
-      const sockets = socketsOpened(page);
-      harness.setRealtime("hangingHandshake");
-      harness.setFailing("/api/build-info", true);
-      await page.goto(harness.origin);
-      await until(() => sockets() === 3, "the third handshake", 2 * SILENCE_LIMIT_MS + 2000);
-      await page.waitForTimeout(1000);
-      assert.equal(await page.getByRole("button", { name: "Reload" }).count(), 0);
-      await page.getByText("Connection lost — reconnecting...").waitFor();
-    }));
-
-  test("replaces an open connection that went silent", () =>
-    withApp({}, async (harness, page) => {
-      harness.setRealtime("silent");
-      const opened = page.waitForEvent("websocket");
-      await page.goto(harness.origin);
-      await opened;
-      harness.setRealtime("served");
-      await until(() => connects(harness).length === 1, "the replacement", SILENCE_LIMIT_MS + 1500);
-      assert.equal(connects(harness)[0].lastEnd, "the server went silent");
-      assert.equal(connects(harness)[0].pageConnections, 2);
-    }));
-
   test("keeps a healthy connection however long nothing happens", () =>
     withApp({}, async (harness, page) => {
       await page.goto(harness.origin);
@@ -110,42 +59,25 @@ describe("a page whose connection is in trouble", { concurrency: 8 }, () => {
       assert.deepEqual(harness.connections().map(({ event }) => event), ["connect"]);
     }));
 
-  test("keeps a fresh connection on returning to the page", () =>
-    withApp({}, async (harness, page) => {
-      await page.goto(harness.origin);
+  test("opens one fresh connection on returning to the page, which carries what happens next", () =>
+    withApp(CONTAINERS, async (harness, page) => {
+      const sockets = socketsOpened(page);
+      await page.goto(harness.origin, { waitUntil: "networkidle" });
       await until(() => connects(harness).length === 1, "the connection");
       await setHidden(page, true);
       await page.waitForTimeout(500);
+      assert.equal(sockets(), 1);
+      harness.setStub("/api/containers", [makeContainer("changed-meanwhile", CREATED_AT, "exited")]);
       await setHidden(page, false);
-      await page.evaluate(() => {
-        window.dispatchEvent(new Event("pageshow"));
-        window.dispatchEvent(new Event("online"));
-      });
-      await page.waitForTimeout(2000);
-      assert.deepEqual(harness.connections().map(({ event }) => event), ["connect"]);
+      await until(() => connects(harness).length === 2, "the fresh connection", 900);
+      await page.getByText("changed-meanwhile").first().waitFor();
+      harness.sendEvent("container-updated", makeContainer("delivered-live", CREATED_AT, "exited"));
+      await page.getByText("delivered-live").first().waitFor();
+      await page.waitForTimeout(2500);
+      assert.equal(sockets(), 2);
+      assert.deepEqual(harness.connections().map(({ event }) => event).sort(), ["connect", "connect", "disconnect"]);
+      assert.equal(await page.getByText("Connection lost").count(), 0);
     }));
-
-  for (const [how, comeBack] of [
-    ["becomes visible", (page: Page) => setHidden(page, false)],
-    ["is shown again", (page: Page) => announce(page, "pageshow")],
-    ["is back online", (page: Page) => announce(page, "online")],
-  ] as const) {
-    test(`replaces a stale connection at once when the page ${how}`, () =>
-      withApp({}, async (harness, page) => {
-        harness.setRealtime("silent");
-        await page.goto(harness.origin);
-        await setHidden(page, true);
-        await page.waitForTimeout(14_000);
-        assert.deepEqual(harness.connections(), []);
-        harness.setRealtime("served");
-        await comeBack(page);
-        const took = await until(() => connects(harness).length === 1, "the replacement");
-        assert.ok(took < 900, `took ${took} ms`);
-        const [connect] = connects(harness);
-        assert.equal(connect.lastEnd, "stale when the page returned");
-        assert.ok(connect.hiddenMs! >= 13_000 && connect.hiddenMs! < 20_000, `hidden for ${connect.hiddenMs} ms`);
-      }));
-  }
 
   for (const [path, api, content] of [
     ["/", "/api/containers", "already-loaded"],
@@ -181,35 +113,6 @@ describe("a page whose connection is in trouble", { concurrency: 8 }, () => {
       await page.getByText("already-loaded").first().waitFor();
     }));
 
-  test("shows what changed while its hello was on the way to the server", () =>
-    withApp(CONTAINERS, async (harness, page) => {
-      let holding = false;
-      const held: Array<() => void> = [];
-      await page.routeWebSocket("**/api/realtime", (socket) => {
-        const server = socket.connectToServer();
-        socket.onMessage((message) => {
-          if (holding) held.push(() => server.send(message));
-          else server.send(message);
-        });
-      });
-      await page.goto(harness.origin, { waitUntil: "networkidle" });
-      await page.getByText("already-loaded").first().waitFor();
-      await until(() => connects(harness).length === 1, "the connection");
-
-      holding = true;
-      harness.setReachable(false);
-      harness.setReachable(true);
-      await until(() => held.length > 0, "the hello");
-      await page.waitForTimeout(1000);
-      assert.equal(connects(harness).length, 1);
-      harness.setStub("/api/containers", [makeContainer("changed-meanwhile", CREATED_AT, "exited")]);
-      holding = false;
-      for (const release of held) release();
-      await until(() => connects(harness).length === 2, "the reconnect");
-      await page.getByText("changed-meanwhile").first().waitFor({ timeout: 5000 });
-      assert.equal(await page.getByText("already-loaded").count(), 0);
-    }));
-
   test("leaves a task that was deleted while the page was disconnected", () =>
     withApp({}, async (harness, page) => {
       const task = "/api/tasks/task-1";
@@ -236,91 +139,55 @@ describe("a page whose connection is in trouble", { concurrency: 8 }, () => {
       assert.equal(page.url(), `${harness.origin}/tasks/task-1`);
     }));
 
-  test("keeps updating one container's badge while another's request hangs and times out", () => {
-    const [hung, healthy] = ["hung", "healthy"].map((id) => makeContainer(id, CREATED_AT, "running"));
-    const statusPath = ({ id }: { id: string }) => `/api/containers/${id}/instance-status`;
-    const status = (state: string) => ({ state, updatedAt: null, lastActivityAt: null });
-    const described = { currentTaskDescription: "A task", warnings: [] };
-    return withApp(
-      {
-        "/api/containers": [hung, healthy],
-        [statusPath(hung)]: status("working"),
-        [statusPath(healthy)]: status("working"),
-        [`/api/containers/${hung.id}/code-status`]: described,
-        [`/api/containers/${healthy.id}/code-status`]: described,
-      },
-      async (harness, page) => {
-        let timedOut = 0;
-        page.on("requestfailed", (request) => {
-          if (request.url().endsWith(statusPath(hung))) timedOut += 1;
-        });
-        harness.setHung(statusPath(hung), true);
-        await page.goto(harness.origin);
-        const working = page.getByText("Working", { exact: true });
-        const waiting = page.getByText("Waiting", { exact: true });
-        await working.first().waitFor({ timeout: 3000 });
-        assert.equal(timedOut, 0);
+  test("deletes at once while the statuses of 17 containers hang", () =>
+    withApp(MANY_RUNNING, async (harness, page) => {
+      harness.setHung(STATUSES, true);
+      await page.goto(harness.origin);
+      await page.getByText("running-0").first().waitFor();
+      await until(() => connects(harness).length === 1, "the connection");
+      await setHidden(page, true);
+      await setHidden(page, false);
+      await until(() => connects(harness).length === 2, "the fresh connection");
+      harness.setReachable(false);
+      harness.setReachable(true);
+      await until(() => connects(harness).length === 3, "the reconnect");
+      await page.getByRole("button", { name: "Delete All" }).click();
+      const dialog = page.getByRole("dialog");
+      const started = Date.now();
+      await dialog.getByRole("button", { name: "Delete All" }).click();
+      await dialog.waitFor({ state: "detached" });
+      const took = Date.now() - started;
+      assert.ok(took < 1000, `took ${took} ms`);
+    }));
 
-        harness.setStub(statusPath(healthy), status("waiting"));
-        await waiting.first().waitFor({ timeout: 7000 });
-        assert.equal(timedOut, 0);
-
-        await page.evaluate(() => {
-          const seen = window as unknown as { reverted: boolean };
-          seen.reverted = false;
-          new MutationObserver(() => {
-            seen.reverted ||= [...document.querySelectorAll("span")].some((span) => span.textContent === "Working");
-          }).observe(document.body, { childList: true, subtree: true, characterData: true });
-        });
-        await until(() => timedOut > 0, "the time-out", 15_000);
-        await page.waitForTimeout(1000);
-        assert.equal(await page.evaluate(() => (window as unknown as { reverted: boolean }).reverted), false);
-        assert.ok(await waiting.first().isVisible());
-      },
-    );
-  });
-
-  test("times out a hung request, and does not pile up polls behind it", () => {
-    const running = makeContainer("polled", CREATED_AT, "running");
-    const status = `/api/containers/${running.id}/instance-status`;
-    return withApp(
-      {
-        "/api/containers": [running],
-        [status]: { state: "working", updatedAt: null, lastActivityAt: null },
-        [`/api/containers/${running.id}/code-status`]: { currentTaskDescription: "A task", warnings: [] },
-      },
-      async (harness, page) => {
-        let pending = 0;
-        let mostPending = 0;
-        let timedOut = 0;
-        page.on("request", (request) => {
-          if (request.url().endsWith("/instance-status")) mostPending = Math.max(mostPending, (pending += 1));
-        });
-        page.on("requestfinished", (request) => {
-          if (request.url().endsWith("/instance-status")) pending -= 1;
-        });
-        page.on("requestfailed", (request) => {
-          if (!request.url().endsWith("/instance-status")) return;
-          pending -= 1;
-          timedOut += 1;
-        });
-        await page.goto(harness.origin, { waitUntil: "networkidle" });
-        const badge = page.getByText("Working", { exact: true }).first();
-        await badge.waitFor();
-        await until(() => pending === 0, "the first polls");
-        mostPending = 0;
-        harness.setHung(status, true);
-        await until(() => timedOut === 1, "the time-out", 20_000);
-        assert.equal(mostPending, 1);
-        assert.ok(await badge.isVisible());
-      },
-    );
-  });
+  test("asks for every status in one request, and does not pile up polls behind one that hangs", () =>
+    withApp(MANY_RUNNING, async (harness, page) => {
+      let pending = 0;
+      let mostPending = 0;
+      let timedOut = 0;
+      const isPoll = (request: Request) => request.url().includes("status");
+      page.on("request", (request) => {
+        if (isPoll(request)) mostPending = Math.max(mostPending, (pending += 1));
+      });
+      page.on("requestfinished", (request) => {
+        if (isPoll(request)) pending -= 1;
+      });
+      page.on("requestfailed", (request) => {
+        if (!isPoll(request)) return;
+        pending -= 1;
+        timedOut += 1;
+      });
+      await page.goto(harness.origin, { waitUntil: "networkidle" });
+      const badges = page.getByText("Working", { exact: true });
+      await badges.nth(RUNNING.length - 1).waitFor();
+      harness.setHung(STATUSES, true);
+      await until(() => pending === 1, "the hung poll");
+      await setHidden(page, true);
+      await setHidden(page, false);
+      await until(() => connects(harness).length === 2, "the fresh connection");
+      harness.sendEvent("container-updated", RUNNING[0]);
+      await until(() => timedOut === 1, "the time-out", 20_000);
+      assert.equal(mostPending, 1);
+      assert.equal(await badges.count(), RUNNING.length);
+    }));
 });
-
-async function announce(page: Page, event: string): Promise<void> {
-  await page.evaluate((event) => {
-    Object.defineProperty(document, "hidden", { configurable: true, value: false });
-    window.dispatchEvent(new Event(event));
-  }, event);
-}

@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::fmt::Display;
 
 use crc_protocol::{
     ApprovalRequest, AttachTaskRequest, AttachableReviewRequest, ConfigSummary, ConfigSummaryFile, ConfigTemplate,
-    ContainerCodeStatus, CreateContainerRequest, CreateContainersRequest, CreateContainersResponse,
+    ContainerCodeStatus, ContainerStatuses, CreateContainerRequest, CreateContainersRequest, CreateContainersResponse,
     CreateQuickPromptRequest, CreateTaskFromTextRequest, CreateTasksRequest, CreateTasksResponse, InstanceStatus,
     ManagedContainer, PhaseRequest, QuickPrompt, QuickPromptPatch, ReleaseCandidateRequest, RemovalErrors, RepoRef,
     RepoReviewRequest, RepoSource, RepoWorkItem, SaveConfigTemplateRequest, Task, TaskConfigChoice, TaskPatch,
@@ -139,6 +140,10 @@ struct Items<T> {
 
 pub async fn fetch_containers() -> Result<Vec<ManagedContainer>> {
     get("/containers").await
+}
+
+pub async fn fetch_container_statuses() -> Result<HashMap<String, ContainerStatuses>> {
+    get("/containers/statuses").await
 }
 
 pub async fn fetch_container(id: &str) -> Result<ManagedContainer> {

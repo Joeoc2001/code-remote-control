@@ -323,7 +323,6 @@ export interface TerminalSize {
 
 export type ServerMessage =
   | { type: "welcome" }
-  | { type: "heartbeat" }
   | { [Type in keyof AppEvents]: { type: "app"; event: Type; payload: AppEvents[Type] } }[keyof AppEvents]
   | { type: "terminal-opened"; streamId: number }
   | { type: "logs-opened"; streamId: number }
@@ -334,8 +333,6 @@ export type ServerMessage =
   | { type: "log-lines"; streamId: number; lines: string[] };
 
 export type ClientMessage =
-  | { type: "hello"; pageId: string; pageConnections: number; lastEnd: string | null; hungHandshakes: number; hiddenMs: number }
-  | { type: "heartbeat" }
   | { type: "terminal-open"; streamId: number; containerId: string; size: TerminalSize }
   | { type: "terminal-input"; streamId: number; data: string }
   | { type: "terminal-resize"; streamId: number; size: TerminalSize }

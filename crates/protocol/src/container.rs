@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::AgentKind;
+use crate::metadata::{ContainerCodeStatus, InstanceStatus};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -45,6 +46,13 @@ pub struct ManagedContainer {
     pub status: String,
     pub health: ContainerHealth,
     pub created_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerStatuses {
+    pub instance_status: Option<InstanceStatus>,
+    pub code_status: Option<ContainerCodeStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
