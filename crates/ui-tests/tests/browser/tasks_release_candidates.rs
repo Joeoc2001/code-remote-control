@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use chrono::{SecondsFormat, TimeDelta, Utc};
@@ -150,6 +151,18 @@ async fn layout(page: &Page) -> Vec<String> {
     stack(page).eval(describe).await
 }
 
+async fn comes_to_be_laid_out(page: &Page, expected: &[&str]) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let shown = layout(page).await;
+        if shown == expected {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the stack reads {shown:?}, not {expected:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[test]
 fn filters_to_a_repository_and_shows_its_stack_above_the_other_tasks_base_first() {
     with_tasks(async |app| {
@@ -198,7 +211,7 @@ fn draws_the_threshold_line_under_the_slice_and_moves_it_as_the_members_settle_c
         let release_now = page.test_id("release-now");
         assert_eq!(status.content().await, "Nothing to release: #1 is not approved and ready");
         let nothing = "--- Nothing is releasable yet: a release starts from #1 ---";
-        assert_eq!(layout(page).await, [nothing, "held: #1 Task 1", "held: #2 Task 2", "held: #3 Task 3"]);
+        comes_to_be_laid_out(page, &[nothing, "held: #1 Task 1", "held: #2 Task 2", "held: #3 Task 3"]).await;
         assert_eq!(release_now.content().await, "Release immediately");
         assert!(release_now.is_disabled().await);
 
@@ -211,14 +224,14 @@ fn draws_the_threshold_line_under_the_slice_and_moves_it_as_the_members_settle_c
         let cooldown = "(15 minute cooldown after the latest approval)";
         assert_eq!(status.content().await, format!("#1–#3 release together at {ready_at} {cooldown}"));
         let all = "--- Released together: #1–#3 above this line ---";
-        assert_eq!(layout(page).await, ["in: #1 Task 1", "in: #2 Task 2", "in: #3 Task 3", all]);
+        comes_to_be_laid_out(page, &["in: #1 Task 1", "in: #2 Task 2", "in: #3 Task 3", all]).await;
         assert!(!release_now.is_disabled().await);
 
         update(app, Task { phase: TaskPhase::WaitingCi, ..second() });
         status.comes_to_have("data-status", "waiting_for_terminal").await;
         assert_eq!(status.content().await, "#1 held: waiting for #2 to settle");
         let only_first = "--- Released together: #1 above this line · held below ---";
-        assert_eq!(layout(page).await, ["in: #1 Task 1", only_first, "held: #2 Task 2", "held: #3 Task 3"]);
+        comes_to_be_laid_out(page, &["in: #1 Task 1", only_first, "held: #2 Task 2", "held: #3 Task 3"]).await;
         assert!(!release_now.is_disabled().await);
 
         update(app, second());
@@ -226,14 +239,14 @@ fn draws_the_threshold_line_under_the_slice_and_moves_it_as_the_members_settle_c
         page.test_id("release-threshold").comes_to_have("data-slice-size", "2").await;
         assert_eq!(status.content().await, format!("#1–#2 release together at {ready_at} {cooldown}"));
         let first_two = "--- Released together: #1–#2 above this line · held below ---";
-        assert_eq!(layout(page).await, ["in: #1 Task 1", "in: #2 Task 2", first_two, "held: #3 Task 3"]);
+        comes_to_be_laid_out(page, &["in: #1 Task 1", "in: #2 Task 2", first_two, "held: #3 Task 3"]).await;
 
         update(app, releasing(approved, &approved_at));
         update(app, releasing(second(), &approved_at));
         status.comes_to_have("data-status", "releasing").await;
         assert_eq!(status.content().await, "Releasing…");
         let now_releasing = "--- Releasing now: #1–#2 above this line · held below ---";
-        assert_eq!(layout(page).await, ["in: #1 Task 1", "in: #2 Task 2", now_releasing, "held: #3 Task 3"]);
+        comes_to_be_laid_out(page, &["in: #1 Task 1", "in: #2 Task 2", now_releasing, "held: #3 Task 3"]).await;
         assert!(release_now.is_disabled().await);
     });
 }
@@ -242,7 +255,7 @@ fn draws_the_threshold_line_under_the_slice_and_moves_it_as_the_members_settle_c
 fn puts_the_line_below_a_fully_releasable_cooled_down_chain_and_says_it_releases_on_the_next_check() {
     with_repo("example/other", async |_, page| {
         assert_eq!(status(page).content().await, "#1 releases on the next check");
-        assert_eq!(layout(page).await, ["in: #7 Task 7", "--- Released together: #1 above this line ---"]);
+        comes_to_be_laid_out(page, &["in: #7 Task 7", "--- Released together: #1 above this line ---"]).await;
         assert!(!page.test_id("release-now").is_disabled().await);
     });
 }
@@ -254,7 +267,7 @@ fn draws_the_line_between_the_slice_and_the_held_members_visibly_separating_them
         update(app, in_state(second(), ReleaseState::Blocked));
         status(page).comes_to_have("data-status", "ready").await;
         let line = "--- Released together: #1 above this line · held below ---";
-        assert_eq!(layout(page).await, ["in: #1 Task 1", line, "held: #2 Task 2", "held: #3 Task 3"]);
+        comes_to_be_laid_out(page, &["in: #1 Task 1", line, "held: #2 Task 2", "held: #3 Task 3"]).await;
 
         let line = page.test_id("release-threshold");
         assert!(line.is_visible().await);
