@@ -493,6 +493,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_connection_event_reads_as_one_log_line_with_its_reason() {
+        let id = Uuid::nil();
+        let disconnected = ConnectionEvent::Disconnected { id, reason: End::Silent.to_string() };
+        assert_eq!(ConnectionEvent::Connected(id).to_string(), format!("connect {id}"));
+        assert_eq!(disconnected.to_string(), format!("disconnect {id}: nothing received for 25 s"));
+        assert_eq!(ConnectionEvent::Refused("unauthorized").to_string(), "refused: unauthorized");
+    }
+
+    #[test]
     fn terminal_sizes_out_of_range_are_rejected() {
         for (cols, rows, expected) in [(80, 24, true), (1000, 1, true), (0, 24, false), (80, 1001, false)] {
             assert_eq!(valid_size(TerminalSize { cols, rows }).is_ok(), expected, "{cols}x{rows}");
