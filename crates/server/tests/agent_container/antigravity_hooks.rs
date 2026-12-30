@@ -191,7 +191,7 @@ fn a_claude_code_stop_is_still_blocked_not_continued_and_allowed_silently() {
 
 #[test]
 fn fails_loudly_when_started_for_an_unknown_harness() {
-    agent_hook(&["git-hygiene", "--harness", "codex"], &[], "{}")
+    agent_hook(&["git-hygiene", "--harness", "codex"], &[], "")
         .failed_with("--harness expects one of claude, antigravity, got 'codex'");
 }
 
